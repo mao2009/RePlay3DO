@@ -160,6 +160,22 @@ impl Cdrom {
         !self.status_fifo.is_empty()
     }
 
+    /// Number of bytes waiting in the data FIFO (diagnostics/tests).
+    pub fn queued_bytes(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Side-effect free status read: no FIFO is consumed.
+    pub fn peek_status(&self) -> u32 {
+        if let Some(s) = self.status_fifo.front() {
+            *s as u32
+        } else if self.has_data() {
+            STATUS_DATA_AVAILABLE
+        } else {
+            self.status
+        }
+    }
+
     /// Read a CD-ROM register.
     pub fn read(&mut self, offset: u32, media: &mut MediaManager) -> u32 {
         match offset {
@@ -279,6 +295,7 @@ impl Cdrom {
         self.command_name = match cmd {
             0x00 => "TEST UNIT READY",
             0x03 => "REQUEST SENSE",
+            0x06 => "MODE SENSE(6)",
             0x08 => "READ(6)",
             0x12 => "INQUIRY",
             0x1B => "START STOP UNIT",
@@ -291,7 +308,7 @@ impl Cdrom {
         .to_string();
         // Remaining bytes of a 6-byte or 10-byte CDB.
         self.expected_params = match cmd {
-            0x08 | 0x00 | 0x03 | 0x12 | 0x1B | 0x1E => 5,
+            0x08 | 0x00 | 0x03 | 0x06 | 0x12 | 0x1B | 0x1E => 5,
             0x25 | 0x28 | 0x43 => 9,
             _ => 0,
         };
@@ -316,6 +333,13 @@ impl Cdrom {
                 self.out.push_back(self.sense);
                 self.out.extend(std::iter::repeat_n(0, 17));
                 self.sense = SENSE_NONE;
+                self.push_status(SCSI_STATUS_GOOD);
+            }
+            0x06 => {
+                // MODE SENSE(6): minimal header, no block descriptor.
+                let alloc = self.params.get(3).copied().unwrap_or(4) as usize;
+                let resp = [0x03u8, 0x00, 0x00, 0x00];
+                self.out.extend(resp.into_iter().take(alloc));
                 self.push_status(SCSI_STATUS_GOOD);
             }
             0x12 => {
@@ -572,6 +596,29 @@ mod tests {
         assert_eq!(out[0], 0);
         assert_eq!(out[1], 1);
         assert_eq!(cd.stats.sectors_read, 1);
+    }
+
+    #[test]
+    fn peek_status_does_not_consume_the_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write_command(&[0x12], &mut media);
+        cd.write_param(&[0, 0, 0, 36, 0], &mut media);
+        assert!(cd.has_status());
+        let _ = cd.peek_status();
+        assert!(cd.has_status(), "peeking must not pop the status FIFO");
+    }
+
+    #[test]
+    fn mode_sense_returns_a_minimal_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write_command(&[0x06], &mut media);
+        cd.write_param(&[0, 0, 0, 4, 0], &mut media);
+        let out = drain(&mut cd, &mut media);
+        assert_eq!(out, vec![3, 0, 0, 0]);
     }
 
     #[test]

@@ -193,3 +193,63 @@ committed diff; its findings were checked against the code by the Supervisor
 before fixing. Residual risk recorded: a crafted save-state length prefix may
 still cause a large allocation; serde's cautious size hint and the 64 MiB input
 limit bound it, but no fuzz test was run.
+
+## Round 3 verification (boot attempt)
+
+Date: 2026-12-22
+Base HEAD: `ce2f142`
+
+### Reference material (not committed)
+
+Opera Boot ROM: `/tmp/opera-boot.bin`, 131072 bytes, md5
+`ad43f7905ba53da48c0b8d9643fb8cec`, sha256
+`6cbd0664c36e64c315b699b43dfc27c176597ef8f393279f199986fa5b6ba3bb`
+(matches `opera_boot.h`), GPL-2.0-only, project `trapexit/opera-boot`. It was
+used only as a local test ROM; it is not in the repository or the artifacts.
+
+Reference emulator: the existing `opera-test-harness` and
+`opera_libretro.so` in the rorqual worktree. A **copy** of that worktree in
+`/tmp/opera-ref` was instrumented with a PC trace for observation; the
+original worktree was not modified.
+
+### Boot stages reached by RePlay3DO
+
+| Stage | State |
+|---|---|
+| Boot ROM load | PASS (user-supplied ROM) |
+| CPU instruction execution | PASS |
+| Hardware initialization | PARTIAL (stack from MSYSBITS, CLIO, VDL counters, XBUS helper) |
+| CD-ROM access | Commands issued: 0 |
+| Disc recognition | Not reached |
+| OS load | Not reached |
+| OS control transfer | Not reached |
+| Game start | Not reached |
+
+### First divergence
+
+At trace index 29642 (before the cycle fix) the VCNT delay loop branched
+differently; after the MSYSBITS and cycle-model fixes the boot runs much
+further. The remaining gap is measured by PC-set comparison: after 600 frames
+RePlay3DO visits 201 distinct PCs, all in the Boot ROM, while Opera visits
+1245 including the DRAM CD/XBUS routines. Opera's frame-600 save state
+contains the loaded 3DO OS (`CD001`, `Sherry`, `Operator` strings), proving the
+reference loads the disc OS. RePlay3DO does not yet.
+
+### Corrections made this round
+
+* MADAM `MSYSBITS` reports the memory configuration (`(DRAM MiB << 4) | VRAM MiB`).
+* ROM instruction fetch costs 17 cycles (matching Opera's 35/2 model).
+* Live `VCNT`/`HCNT` scanline counters and the `VINT` compare interrupt.
+* XBUS DMA path (CLIO 0x304 -> MADAM 0x540/0x544 -> memory, completion bit in
+  CLIO 0x400, FIQ 29).
+* CR-R2-02: side-effect free `peek8` for debugger/MCP memory reads.
+* CR-R2-03: ZMD media selection restored before any machine state is replaced.
+* CR-R2-04: sandbox tests for symlink escapes and dangling symlinks.
+* CD-ROM `MODE SENSE(6)` added. `0x83` is not a standard CDB and remains
+  unidentified; it is handled as unsupported with an illegal-request sense
+  rather than guessed.
+
+### Quality gates (round 3)
+
+Build, release build, 70 tests, fmt, clippy (warnings only), CLI/MCP smoke tests,
+libretro build, Analyzer runs and copyright/license checks - see the final report.

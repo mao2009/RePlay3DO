@@ -60,6 +60,7 @@ pub struct BusStats {
     pub overlay_disabled_by_pc: Option<u32>,
     pub last_unmapped_read: u32,
     pub last_unmapped_write: u32,
+    pub xbus_dmas: u64,
 }
 
 /// The machine's memory and peripheral bus.
@@ -118,6 +119,44 @@ impl DeviceBus {
 
     pub fn dram(&self) -> &[u8] {
         &self.ram[..DRAM_SIZE]
+    }
+
+    /// Side-effect free byte read for debuggers and MCP clients.
+    ///
+    /// Unlike `Bus::read8` this never pops FIFOs, starts DMA or otherwise
+    /// changes device state.
+    pub fn peek8(&mut self, addr: u32) -> u8 {
+        if self.rom_overlay && addr < ROM_BASE {
+            let w = self.rom_word(addr & !3);
+            return (w >> ((3 - (addr & 3)) * 8)) as u8;
+        }
+        if (addr as usize) < RAM_SIZE {
+            return self.ram[addr as usize];
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            return self.nvram.read(i);
+        }
+        match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr);
+                (w >> ((3 - (addr & 3)) * 8)) as u8
+            }
+            0x032 => self.input.read(addr - SPORT_BASE) as u8,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> ((3 - (addr & 3)) * 8)) as u8
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                if (0x500..0x600).contains(&off) {
+                    self.cdrom.peek_status() as u8
+                } else {
+                    let w = self.clio.peek_raw(off & !3);
+                    (w >> ((3 - (addr & 3)) * 8)) as u8
+                }
+            }
+            _ => 0xFF,
+        }
     }
 
     fn rom_word(&self, addr: u32) -> u32 {
@@ -205,6 +244,43 @@ impl DeviceBus {
         }
     }
 
+    /// Copy the CD-ROM data FIFO into memory, as the 3DO XBUS DMA does.
+    ///
+    /// Target address and length come from the MADAM DMA registers 0x540 and
+    /// 0x544. Completion clears the CLIO DMA enable bit, sets the DMA done bit
+    /// in CLIO 0x400 and raises the FIQ used by the operating system.
+    fn xbus_dma(&mut self) {
+        let target = self.madam.peek(0x540) & 0x00FF_FFFF;
+        let length = self.madam.peek(0x544) as i32;
+        self.clio.poke(0x304, 0);
+        self.clio.regs[(0x304 / 4) as usize] &= !0x0010_0000;
+        self.clio.regs[(0x400 / 4) as usize] &= !0x80;
+        if length < 0 {
+            return;
+        }
+        let mut remaining = (length as u32).wrapping_add(4);
+        let mut addr = target;
+        while remaining >= 4 {
+            let b3 = self.cdrom.read_data_byte(&mut self.media) as u8;
+            let b2 = self.cdrom.read_data_byte(&mut self.media) as u8;
+            let b1 = self.cdrom.read_data_byte(&mut self.media) as u8;
+            let b0 = self.cdrom.read_data_byte(&mut self.media) as u8;
+            let a = addr as usize;
+            if a + 4 <= self.ram.len() {
+                self.ram[a] = b3;
+                self.ram[a + 1] = b2;
+                self.ram[a + 2] = b1;
+                self.ram[a + 3] = b0;
+            }
+            addr = addr.wrapping_add(4);
+            remaining -= 4;
+        }
+        self.madam.poke(0x544, 0xFFFF_FFFC);
+        self.clio.regs[(0x400 / 4) as usize] |= 0x80;
+        self.clio.raise_interrupt(1 << 29);
+        self.stats.xbus_dmas += 1;
+    }
+
     fn write_word(&mut self, addr: u32, value: u32) {
         let addr = addr & !3;
         if (addr as usize) < DRAM_SIZE && self.rom_overlay {
@@ -262,6 +338,10 @@ impl DeviceBus {
                         ClioEvent::None => {}
                         ClioEvent::SoftReset => self.reset_request = Some(ResetKind::Soft),
                         ClioEvent::DipirReset => self.reset_request = Some(ResetKind::Dipir),
+                    }
+                    // XBUS DMA is driven by the CLIO DMA enable register.
+                    if off == 0x304 && value & 0x0010_0000 != 0 {
+                        self.xbus_dma();
                     }
                 }
             }
@@ -438,6 +518,18 @@ impl Bus for DeviceBus {
         self.read_word(addr & !3)
     }
 
+    fn fetch_cycles(&mut self, addr: u32) -> u32 {
+        // No instruction cache on the 3DO: ROM fetches dominate the cost.
+        if self.rom_overlay && addr < ROM_BASE {
+            17
+        } else {
+            match addr >> 20 {
+                0x030 | 0x060 => 17,
+                _ => 1,
+            }
+        }
+    }
+
     fn tick(&mut self, cycles: u32) {
         self.clio.tick(cycles);
     }
@@ -472,6 +564,31 @@ mod tests {
         assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3344);
         b.write16(MADAM_BASE + 0x00A, 0xBBCC);
         assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_BBCC);
+    }
+
+    #[test]
+    fn peek8_does_not_consume_cdrom_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 4]).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        let mut b = DeviceBus::new(BiosImage::absent(), media, Nvram::new());
+        b.cdrom.write_command(&[0x28], &mut b.media);
+        b.cdrom
+            .write_param(&[0, 0, 0, 0, 1, 0, 0, 1, 0], &mut b.media);
+        // Nothing is fetched until the FIFO is actually read.
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        let _ = b.peek8(CLIO_BASE + 0x580);
+        assert_eq!(b.cdrom.queued_bytes(), 0, "peek must not fetch a sector");
+        // A real read fetches the sector and pops one byte.
+        let _ = b.read8(CLIO_BASE + 0x580);
+        let before = b.cdrom.queued_bytes();
+        assert_eq!(before, 2047);
+        let _ = b.peek8(CLIO_BASE + 0x580);
+        assert_eq!(b.cdrom.queued_bytes(), before, "peek must not pop");
+        let _ = b.read8(CLIO_BASE + 0x580);
+        assert_eq!(b.cdrom.queued_bytes(), before - 1);
     }
 
     #[test]

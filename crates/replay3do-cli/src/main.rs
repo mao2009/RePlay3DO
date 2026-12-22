@@ -135,6 +135,15 @@ struct RunArgs {
     /// Wall-clock timeout in seconds.
     #[arg(long)]
     timeout: Option<u64>,
+    /// Record this many program counters for divergence analysis.
+    #[arg(long)]
+    trace_pc: Option<usize>,
+    /// Where to write the PC trace.
+    #[arg(long, default_value = "pc_trace.txt")]
+    trace_file: PathBuf,
+    /// Write the set of distinct PCs executed to this file.
+    #[arg(long)]
+    trace_unique: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -361,6 +370,12 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         Some(p) => load_input_script(p)?,
         None => Vec::new(),
     };
+    if let Some(limit) = args.trace_pc {
+        machine.enable_pc_trace(limit);
+    }
+    if args.trace_unique.is_some() {
+        machine.enable_pc_set();
+    }
     let mut disc_iter = disc_events.into_iter().peekable();
     let mut script_iter = script.into_iter().peekable();
     let start = Instant::now();
@@ -399,9 +414,23 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         machine.save_state(path)?;
     }
     if let Some(path) = &args.dump_ram {
-        std::fs::write(path, machine.bus.dram())?;
+        std::fs::write(path, &machine.bus.ram)?;
     }
     machine.save_nvram_if_dirty()?;
+    if let Some(path) = &args.trace_unique {
+        let mut text = String::new();
+        for pc in &machine.pc_set {
+            text.push_str(&format!("{pc:08x}\n"));
+        }
+        std::fs::write(path, text)?;
+    }
+    if args.trace_pc.is_some() {
+        let mut text = String::with_capacity(machine.pc_trace.len() * 26);
+        for (pc, sp, lr) in &machine.pc_trace {
+            text.push_str(&format!("{pc:08x} {sp:08x} {lr:08x}\n"));
+        }
+        std::fs::write(&args.trace_file, text)?;
+    }
 
     let perf = machine.performance();
     let summary = json!({
@@ -419,6 +448,11 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         "cel_pixels": perf.cel_pixels,
         "unmapped_reads": perf.unmapped_reads,
         "unmapped_writes": perf.unmapped_writes,
+        "cdrom_commands": perf.cdrom_commands,
+        "cdrom_sectors": perf.cdrom_sectors,
+        "cdrom_last_command": perf.cdrom_last_command,
+        "cdrom_unsupported": perf.cdrom_unsupported,
+        "xbus_dmas": perf.xbus_dmas,
         "registers": machine.registers(),
         "logs": machine.logs.iter().rev().take(10).collect::<Vec<_>>(),
     });
@@ -636,6 +670,11 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
             "cel_pixels": perf.cel_pixels,
             "unmapped_reads": perf.unmapped_reads,
             "unmapped_writes": perf.unmapped_writes,
+        "cdrom_commands": perf.cdrom_commands,
+        "cdrom_sectors": perf.cdrom_sectors,
+        "cdrom_last_command": perf.cdrom_last_command,
+        "cdrom_unsupported": perf.cdrom_unsupported,
+        "xbus_dmas": perf.xbus_dmas,
         },
     }));
 

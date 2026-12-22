@@ -79,6 +79,13 @@ pub struct ClioStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clio {
     pub regs: Vec<u32>,
+    /// CPU cycles per scanline (set by the machine).
+    pub cycles_per_line: u32,
+    /// Scanlines per field (NTSC).
+    pub lines_per_field: u16,
+    pub line_accum: u32,
+    pub vcnt: u16,
+    pub hcnt: u32,
     pub dsp: Dsp,
     pub timer_counter: [u32; TIMER_COUNT],
     pub timer_accum: [u32; TIMER_COUNT],
@@ -96,6 +103,11 @@ impl Clio {
     pub fn new() -> Self {
         Self {
             regs: vec![0; CLIO_REG_COUNT],
+            cycles_per_line: 795,
+            lines_per_field: 262,
+            line_accum: 0,
+            vcnt: 0,
+            hcnt: 0,
             dsp: Dsp::new(),
             timer_counter: [0; TIMER_COUNT],
             timer_accum: [0; TIMER_COUNT],
@@ -106,6 +118,9 @@ impl Clio {
 
     pub fn reset(&mut self) {
         self.regs.fill(0);
+        self.line_accum = 0;
+        self.vcnt = 0;
+        self.hcnt = 0;
         self.dsp.reset();
         self.timer_counter = [0; TIMER_COUNT];
         self.timer_accum = [0; TIMER_COUNT];
@@ -127,6 +142,15 @@ impl Clio {
 
     pub fn peek(&mut self, offset: u32) -> u32 {
         match offset {
+            REG_HCNT => return (self.hcnt & HCNT_MASK) as u32,
+            REG_VCNT => {
+                return (self.vcnt as u32 & VCNT_MASK)
+                    | if self.vcnt as u32 >= self.lines_per_field as u32 / 2 {
+                        VCNT_FIELD
+                    } else {
+                        0
+                    }
+            }
             REG_INT0_PENDING => self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK),
             REG_INT1_PENDING => self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK),
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_read(),
@@ -235,8 +259,11 @@ impl Clio {
                 }
             }
             REG_VINT0 | REG_VINT1 => self.set_reg(offset, value & VINT_MASK),
-            REG_HCNT => self.set_reg(offset, value & HCNT_MASK),
-            REG_VCNT => self.set_reg(offset, value & (VCNT_MASK | VCNT_FIELD)),
+            REG_HCNT | REG_VCNT => {
+                // Live counters are read-only; ignore writes but keep the
+                // last written value for state compatibility.
+                self.set_reg(offset, value);
+            }
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_write(value),
             REG_DSP_RESET => self.dsp.reset(),
             REG_DSP_START_STOP => self.dsp.set_running(value > 0),
@@ -249,6 +276,16 @@ impl Clio {
     pub fn tick(&mut self, ticks: u32) {
         self.cpu_ticks += ticks as u64;
         self.dsp.tick(ticks);
+        // Scanline timing: the display counters the boot ROM polls.
+        self.hcnt = self.hcnt.saturating_add(ticks);
+        while self.hcnt >= self.cycles_per_line {
+            self.hcnt -= self.cycles_per_line;
+            self.vcnt = (self.vcnt + 1) % self.lines_per_field.max(1);
+            let vint = (self.reg(REG_VINT0) & VINT_MASK) as u16;
+            if self.vcnt == vint {
+                self.raise_vdl_interrupt();
+            }
+        }
         for i in 0..TIMER_COUNT {
             let base = REG_TIMER_BASE + (i as u32) * 16;
             let control = self.reg(base);

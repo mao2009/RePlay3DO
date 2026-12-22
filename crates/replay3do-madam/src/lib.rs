@@ -102,6 +102,9 @@ impl Madam {
     pub fn new() -> Self {
         let mut regs = vec![0u32; MADAM_REGISTER_COUNT];
         regs[(REG_ID / 4) as usize] = MADAM_ID_GREEN_HARDWARE;
+        // Memory configuration: high nibble DRAM MiB, low nibble VRAM MiB.
+        // The boot ROM derives its stack pointer from these bits.
+        regs[(REG_MSYSBITS / 4) as usize] = (2 << 4) | 1;
         Self {
             regs,
             plut: vec![0; PLUT_ENTRIES],
@@ -117,10 +120,17 @@ impl Madam {
         }
     }
 
+    /// Set the memory-size bits reported in `MSYSBITS`.
+    pub fn set_memory_config(&mut self, dram_mb: u32, vram_mb: u32) {
+        self.regs[(REG_MSYSBITS / 4) as usize] = ((dram_mb & 0xF) << 4) | (vram_mb & 0xF);
+    }
+
     pub fn reset(&mut self) {
         let id = self.regs[(REG_ID / 4) as usize];
+        let msys = self.regs[(REG_MSYSBITS / 4) as usize];
         self.regs.fill(0);
         self.regs[(REG_ID / 4) as usize] = id;
+        self.regs[(REG_MSYSBITS / 4) as usize] = msys;
         self.plut.fill(0);
         self.cel_pending = false;
         self.display_base = 0;
@@ -492,6 +502,8 @@ mod tests {
         assert_eq!(m.peek(REG_ID), MADAM_ID_GREEN_HARDWARE);
         m.poke(REG_MCTL, 0x1234_5678);
         assert_eq!(m.peek(REG_MCTL), 0x1234_5678);
+        // 2 MiB DRAM + 1 MiB VRAM.
+        assert_eq!(m.peek(REG_MSYSBITS), 0x21);
     }
 
     #[test]

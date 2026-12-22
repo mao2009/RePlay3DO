@@ -15,6 +15,21 @@ actually verified from what is expected but unverified.
 | libretro core builds and exports the ABI | `libreplay3do_libretro.so`, 25 `retro_*` symbols |
 | Performance (release, this host) | ~153 fps for the headless test workload |
 
+## Boot status (round 3)
+
+Using the local Opera Boot ROM (not bundled) RePlay3DO loads and executes the
+real Boot ROM, but does not yet load the in-disc 3DO OS. The Opera reference
+emulator does load the OS from the same disc by frame 600 (its RAM contains
+Portfolio strings and `CD001`). No game boot is claimed.
+
+| Stage | RePlay3DO | Opera reference |
+|---|---|---|
+| Boot ROM runs | yes | yes |
+| Hardware init | partial | yes |
+| CD-ROM commands | none observed | yes |
+| In-disc OS loaded | no | yes (frame 600) |
+| Game start | no | verified in earlier sessions |
+
 ## Not verified
 
 | Item | Status | Reason |

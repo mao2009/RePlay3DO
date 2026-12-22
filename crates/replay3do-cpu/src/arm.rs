@@ -335,17 +335,18 @@ impl Arm60 {
         }
         if self.fiq_line && !self.flag(FLAG_F) {
             self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4);
-            self.cycles += 1;
-            bus.tick(1);
+            self.cycles += 4;
+            bus.tick(4);
             return StepResult::Executed;
         }
         if self.irq_line && !self.flag(FLAG_I) {
             self.enter_exception(VECTOR_IRQ, Mode::Irq, 4);
-            self.cycles += 1;
-            bus.tick(1);
+            self.cycles += 4;
+            bus.tick(4);
             return StepResult::Executed;
         }
         let pc = self.r[15];
+        let cost = bus.fetch_cycles(pc).max(1);
         let insn = bus.fetch32(pc & !3);
         self.last_pc = pc;
         self.branched = false;
@@ -353,9 +354,9 @@ impl Arm60 {
         if !self.branched {
             self.r[15] = pc.wrapping_add(4);
         }
-        self.cycles += 1;
+        self.cycles += cost as u64;
         self.stats.instructions += 1;
-        bus.tick(1);
+        bus.tick(cost);
         StepResult::Executed
     }
 

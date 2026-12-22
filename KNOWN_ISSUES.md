@@ -14,7 +14,7 @@ class.
 | KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
 | KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
 | KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
-| KI-006 | High | Timing | Video is rendered at field end and one VDL interrupt is raised per field; there is no line-accurate VDL/DMA scheduler. | Not implemented |
+| KI-006 | High | Timing | VCNT/HCNT scanline counters and the VINT compare interrupt are implemented, but video is still rendered at field end and there is no line-accurate VDL/DMA scheduler. | Partial |
 | KI-007 | Medium | CPU | No prefetch/data abort generation, no coprocessor support (raises undefined), cycle counts are approximate (one cycle per instruction plus bus waits). | Partial |
 | KI-008 | Medium | CPU | Conditional 1111 (NV) is treated as never. ARMv3 has no Thumb/BX; those encodings are not specially diagnosed. | Partial |
 | KI-009 | Medium | CHD | CD CHD sector reads are implemented via `chd-rs`, but the embedded track table is not parsed: one data track covers the image and audio-track byte order is unhandled. Not verified with a real CHD in this environment. | Partial |
@@ -35,8 +35,8 @@ class.
 
 | ID | Severity | Area | Description |
 |---|---|---|---|
-| KI-017 | High | BIOS | No 3DO BIOS or compatible Boot ROM is available in the environment: BIOS boot and video output are `BLOCKED_ENVIRONMENT`. |
-| KI-018 | High | Games | No commercial game has been verified to boot. |
+| KI-017 | High | BIOS | The Opera Boot ROM is available locally (not committed), so boot code runs, but no OS load or video output is verified yet. |
+| KI-018 | High | Games | No commercial game has been verified to boot. Opera loads the 3DO OS from the Psychic Detective disc by frame 600; RePlay3DO does not reach that point. |
 | KI-019 | Medium | Disc swap | Auto/no/manual reset policies are implemented and tested at the API level; the Psychic Detective 1->2->3->1 gameplay path has not been reproduced. |
 | KI-020 | Low | DSP clock | The DAC cadence uses a 25 MHz-derived tick constant while the machine feeds 12.5 MHz ARM cycles (~22 kHz effective). The 3DO DSP clock topology is unconfirmed; recorded as an open question, not guessed. |
 
@@ -46,6 +46,8 @@ class.
 |---|---|---|---|
 | KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
 | KI-023 | Low | Save state | A crafted state can still request a large allocation from a length prefix; serde's cautious size hint and the 64 MiB input cap bound it, but it has not been fuzzed. |
+| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and initializes hardware, but stays in Boot ROM delay/fill loops where Opera reaches the DRAM CD/XBUS routines. The first true divergence is not isolated yet. |
+| KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; CD-ROM command handling is therefore unexercised by real boot code. |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
 
 ## Reporting

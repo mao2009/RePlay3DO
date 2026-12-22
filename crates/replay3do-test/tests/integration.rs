@@ -250,6 +250,47 @@ fn media_referenced_paths_are_confined_to_the_root() {
 }
 
 #[test]
+fn sandbox_rejects_symlink_escapes() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.iso");
+    std::fs::write(&secret, vec![0u8; 2048]).unwrap();
+    // Symlink inside the root pointing outside it.
+    let link = root.path().join("escape.iso");
+    symlink(&secret, &link).unwrap();
+    let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+    manager.set_allowed_root(Some(root.path().to_path_buf()));
+    let cue = root.path().join("escape.cue");
+    std::fs::write(
+        &cue,
+        format!(
+            "FILE \"{}\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+            link.display()
+        ),
+    )
+    .unwrap();
+    assert!(
+        manager.open(&cue).is_err(),
+        "symlink escape must be rejected"
+    );
+
+    // Dangling symlink inside the root: canonicalization fails, also rejected.
+    let dangling = root.path().join("dangling.iso");
+    symlink(outside.path().join("missing.iso"), &dangling).unwrap();
+    let cue2 = root.path().join("dangling.cue");
+    std::fs::write(
+        &cue2,
+        format!(
+            "FILE \"{}\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+            dangling.display()
+        ),
+    )
+    .unwrap();
+    assert!(manager.open(&cue2).is_err());
+}
+
+#[test]
 fn zmd_garbage_is_an_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.zmd");

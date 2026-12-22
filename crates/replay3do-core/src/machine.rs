@@ -96,6 +96,11 @@ pub struct Performance {
     pub cel_pixels: u64,
     pub unmapped_reads: u64,
     pub unmapped_writes: u64,
+    pub cdrom_commands: u64,
+    pub cdrom_sectors: u64,
+    pub cdrom_last_command: u8,
+    pub cdrom_unsupported: u64,
+    pub xbus_dmas: u64,
 }
 
 /// The emulated 3DO.
@@ -109,6 +114,13 @@ pub struct Machine {
     pub audio: Vec<i16>,
     pub logs: Vec<String>,
     pub bios: BiosImage,
+    /// Bounded PC trace, used to find the first divergence.
+    /// (pc, sp, lr) trace; a ring buffer once the limit is reached.
+    pub pc_trace: std::collections::VecDeque<(u32, u32, u32)>,
+    pub pc_trace_limit: usize,
+    /// Every distinct PC executed (bounded by the address space).
+    pub pc_set: std::collections::BTreeSet<u32>,
+    pub pc_set_enabled: bool,
     last_frame_cycles: u64,
 }
 
@@ -138,6 +150,10 @@ impl Machine {
             audio: Vec::new(),
             logs: Vec::new(),
             bios,
+            pc_trace: std::collections::VecDeque::new(),
+            pc_trace_limit: 0,
+            pc_set: std::collections::BTreeSet::new(),
+            pc_set_enabled: false,
             last_frame_cycles: 0,
         };
         machine.log(format!("RePlay3DO {}", env!("CARGO_PKG_VERSION")));
@@ -151,6 +167,18 @@ impl Machine {
             machine.log("no disc inserted".to_string());
         }
         Ok(machine)
+    }
+
+    /// Record up to `limit` upcoming program counters.
+    pub fn enable_pc_trace(&mut self, limit: usize) {
+        self.pc_trace.clear();
+        self.pc_trace_limit = limit;
+    }
+
+    /// Record the set of distinct program counters from now on.
+    pub fn enable_pc_set(&mut self) {
+        self.pc_set.clear();
+        self.pc_set_enabled = true;
     }
 
     pub fn log(&mut self, message: String) {
@@ -230,9 +258,6 @@ impl Machine {
                 ..Default::default()
             });
         }
-        // Approximate vertical-display interrupt: one per field. Line-accurate
-        // VDL scheduling is a known issue (KI-006).
-        self.bus.clio.raise_vdl_interrupt();
         let start = self.cpu.cycles;
         let mut target = start + CYCLES_PER_FRAME;
         let mut executed = 0u64;
@@ -241,6 +266,16 @@ impl Machine {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
                 self.reset();
                 target = self.cpu.cycles + CYCLES_PER_FRAME;
+            }
+            if self.pc_set_enabled {
+                self.pc_set.insert(self.cpu.pc());
+            }
+            if self.pc_trace_limit > 0 {
+                if self.pc_trace.len() >= self.pc_trace_limit {
+                    self.pc_trace.pop_front();
+                }
+                self.pc_trace
+                    .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
             self.cpu.irq_line = self.bus.clio.irq_line();
             self.cpu.fiq_line = self.bus.clio.fiq_line();
@@ -297,6 +332,16 @@ impl Machine {
             if let Some(_kind) = self.bus.reset_request.take() {
                 self.reset();
                 break;
+            }
+            if self.pc_set_enabled {
+                self.pc_set.insert(self.cpu.pc());
+            }
+            if self.pc_trace_limit > 0 {
+                if self.pc_trace.len() >= self.pc_trace_limit {
+                    self.pc_trace.pop_front();
+                }
+                self.pc_trace
+                    .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
             self.cpu.irq_line = self.bus.clio.irq_line();
             self.cpu.fiq_line = self.bus.clio.fiq_line();
@@ -357,9 +402,9 @@ impl Machine {
     /// Read memory bytes. Reads are non-destructive and allowed outside debug
     /// mode, but MCP servers restrict the address range separately.
     pub fn read_memory(&mut self, address: u32, length: usize) -> Vec<u8> {
-        use replay3do_cpu::Bus;
+        // Side-effect free: MMIO FIFOs are not consumed by a debug read.
         (0..length)
-            .map(|i| self.bus.read8(address.wrapping_add(i as u32)) as u8)
+            .map(|i| self.bus.peek8(address.wrapping_add(i as u32)))
             .collect()
     }
 
@@ -407,6 +452,11 @@ impl Machine {
             cel_pixels: self.bus.madam.stats.cel_pixels,
             unmapped_reads: self.bus.stats.unmapped_reads,
             unmapped_writes: self.bus.stats.unmapped_writes,
+            cdrom_commands: self.bus.cdrom.stats.commands,
+            cdrom_sectors: self.bus.cdrom.stats.sectors_read,
+            cdrom_last_command: self.bus.cdrom.stats.last_command,
+            cdrom_unsupported: self.bus.cdrom.stats.unsupported_commands,
+            xbus_dmas: self.bus.stats.xbus_dmas,
         }
     }
 
@@ -491,13 +541,18 @@ impl Machine {
         // Reopen media first: it is the only fallible step, so a failure
         // leaves the current machine untouched.
         let policy = SwapPolicy::parse(&state.swap_policy).unwrap_or(SwapPolicy::AutoReset);
-        let media = MediaManager::from_paths(
+        let mut media = MediaManager::from_paths(
             state.media_paths.clone(),
             state.media_index,
             state.media_ejected,
             policy,
             self.bus.media.allowed_root().cloned(),
         )?;
+        if media.has_disc() && state.media_selection > 0 {
+            // Restore the ZMD media selection before touching the machine so
+            // a failure leaves the current state intact.
+            media.select_media(state.media_selection)?;
+        }
 
         if state.rom_crc32 != self.bios.crc32 {
             self.log("warning: save state was created with a different BIOS".to_string());
@@ -517,11 +572,6 @@ impl Machine {
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
         self.bus.media = media;
-        if self.bus.media.has_disc() && state.media_selection > 0 {
-            if let Err(e) = self.bus.media.select_media(state.media_selection) {
-                self.log(format!("warning: could not restore media selection: {e}"));
-            }
-        }
         self.log("save state loaded".to_string());
         Ok(())
     }

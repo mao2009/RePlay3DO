@@ -18,6 +18,14 @@ pub trait Bus {
         self.read32(addr)
     }
 
+    /// Cost, in ARM cycles, of fetching one instruction from `addr`.
+    ///
+    /// The 3DO has no instruction cache: a fetch from ROM is much slower than
+    /// from DRAM (Opera models ROM at 35/2 and RAM at 1 cycle units).
+    fn fetch_cycles(&mut self, _addr: u32) -> u32 {
+        1
+    }
+
     /// Account for memory wait states. The default bus is zero-wait.
     fn tick(&mut self, _cycles: u32) {}
 }

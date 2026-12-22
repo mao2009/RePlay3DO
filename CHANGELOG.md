@@ -59,6 +59,22 @@ emulator.
 * Analyzer-rs: architecture/documentation/knowledge-base/quality-scope
   contracts added and run.
 
+### Round 3 (boot attempt, same version)
+
+* Found and used the real Opera Boot ROM (`trapexit/opera-boot`, GPL-2.0-only)
+  for local verification; it is not committed.
+* Fixed MADAM `MSYSBITS` memory-size reporting, which corrupted the boot stack.
+* Added region-based instruction fetch cost (17 cycles from ROM), matching the
+  reference instruction rate.
+* Added live VCNT/HCNT scanline counters and the VINT compare interrupt.
+* Added the XBUS DMA path (CLIO 0x304, MADAM 0x540/0x544, done bit + FIQ).
+* Added side-effect free `peek8` for MCP/debugger memory reads.
+* Restored ZMD media selection before replacing machine state; sandbox tests
+  for symlink escapes.
+* CD-ROM MODE SENSE(6).
+* Established with the reference emulator that the OS on the Psychic Detective
+  disc loads by frame 600 in Opera; RePlay3DO does not reach it yet.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction
