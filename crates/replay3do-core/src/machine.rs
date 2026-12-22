@@ -7,7 +7,7 @@ use replay3do_media::{DiscToc, MediaManager, ResetAction, SwapPolicy, SwapReport
 use serde::Serialize;
 
 use crate::bios::BiosImage;
-use crate::bus::{DeviceBus, ResetKind, DRAM_SIZE, RAM_SIZE};
+use crate::bus::{DeviceBus, ResetKind, RAM_SIZE};
 use crate::nvram::Nvram;
 use crate::savestate::{read_state, write_state, SaveState, StateError};
 
@@ -280,8 +280,7 @@ impl Machine {
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
             self.bus.current_pc = self.cpu.pc();
-            self.cpu.irq_line = self.bus.clio.irq_line();
-            self.cpu.fiq_line = self.bus.clio.fiq_line();
+            self.update_interrupt_lines();
             if self.cpu.step(&mut self.bus) == StepResult::Halted {
                 break;
             }
@@ -300,6 +299,18 @@ impl Machine {
             instructions: executed,
             paused: false,
         })
+    }
+
+    /// Deliver peripheral interrupts to the CLIO controller and the CPU.
+    ///
+    /// The CD-ROM device exposes an edge flag; CLIO latches it in INT0 bit 2
+    /// until the guest acknowledges it through the 0x44 clear register.
+    fn update_interrupt_lines(&mut self) {
+        if self.bus.cdrom.take_interrupt() {
+            self.bus.clio.raise_cdrom_interrupt();
+        }
+        self.cpu.irq_line = self.bus.clio.irq_line();
+        self.cpu.fiq_line = self.bus.clio.fiq_line();
     }
 
     fn end_frame(&mut self) {
@@ -344,8 +355,7 @@ impl Machine {
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
             self.bus.current_pc = self.cpu.pc();
-            self.cpu.irq_line = self.bus.clio.irq_line();
-            self.cpu.fiq_line = self.bus.clio.fiq_line();
+            self.update_interrupt_lines();
             if self.cpu.step(&mut self.bus) == StepResult::Halted {
                 break;
             }
@@ -356,8 +366,7 @@ impl Machine {
 
     pub fn step_instruction(&mut self) -> u64 {
         self.bus.current_pc = self.cpu.pc();
-        self.cpu.irq_line = self.bus.clio.irq_line();
-        self.cpu.fiq_line = self.bus.clio.fiq_line();
+        self.update_interrupt_lines();
         self.cpu.step(&mut self.bus);
         1
     }
@@ -585,5 +594,58 @@ impl Machine {
     /// Whether a reset was requested by the emulated hardware.
     pub fn pending_reset(&self) -> Option<ResetKind> {
         self.bus.reset_request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use replay3do_clio::{INT_CDROM, REG_INT0_CLEAR, REG_INT0_MASK, REG_INT0_PENDING};
+    use replay3do_cpu::{Mode, FLAG_F, VECTOR_FIQ};
+
+    fn machine() -> Machine {
+        Machine::new(MachineConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn cdrom_interrupt_reaches_the_cpu_as_fiq() {
+        let mut m = machine();
+        m.cpu.cpsr &= !FLAG_F;
+        m.bus.clio.poke(REG_INT0_MASK, INT_CDROM);
+        m.bus.cdrom.interrupt_pending = true;
+        m.step_instruction();
+        assert!(m.bus.clio.fiq_line());
+        assert_eq!(m.cpu.mode, Mode::Fiq);
+        assert_eq!(m.cpu.r[15], VECTOR_FIQ);
+    }
+
+    #[test]
+    fn masked_cdrom_interrupt_is_latched_but_not_taken() {
+        let mut m = machine();
+        m.cpu.cpsr &= !FLAG_F;
+        m.bus.cdrom.interrupt_pending = true;
+        m.step_instruction();
+        assert_eq!(m.bus.clio.peek_raw(REG_INT0_PENDING) & INT_CDROM, INT_CDROM);
+        assert!(!m.bus.clio.fiq_line());
+        assert_ne!(m.cpu.mode, Mode::Fiq);
+        // Unmasking lets the latched request through.
+        m.bus.clio.poke(REG_INT0_MASK, INT_CDROM);
+        m.step_instruction();
+        assert_eq!(m.cpu.mode, Mode::Fiq);
+    }
+
+    #[test]
+    fn acknowledging_cdrom_interrupt_clears_the_clio_line() {
+        let mut m = machine();
+        m.bus.clio.poke(REG_INT0_MASK, INT_CDROM);
+        m.bus.cdrom.interrupt_pending = true;
+        m.update_interrupt_lines();
+        assert!(m.bus.clio.fiq_line());
+        assert!(
+            !m.bus.cdrom.interrupt_pending,
+            "device flag consumed on delivery"
+        );
+        m.bus.clio.poke(REG_INT0_CLEAR, INT_CDROM);
+        assert!(!m.bus.clio.fiq_line());
     }
 }

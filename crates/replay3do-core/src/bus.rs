@@ -28,7 +28,40 @@ pub const VRAM_SIZE: usize = 1024 * 1024;
 pub const RAM_SIZE: usize = DRAM_SIZE + VRAM_SIZE;
 pub const ROM_SIZE: usize = 2 * 1024 * 1024;
 pub const NVRAM_SIZE: usize = 32 * 1024;
-pub const UNMAPPED_READ: u32 = 0xBADACCE5;
+
+/// Value returned for a read from an address with no mapped device.
+///
+/// This is RePlay3DO's own representation, not a hardware-defined value: an
+/// unterminated bus reads as all ones, which is also what the byte and halfword
+/// paths already return (`0xFF` / `0xFFFF`). Its top nibble is the ARM "never"
+/// condition, so if it is fetched as an instruction it is always undefined
+/// rather than accidentally executable. Diagnostics use
+/// [`BusStats::unmapped_reads`], not this value.
+pub const UNMAPPED_READ: u32 = 0xFFFF_FFFF;
+
+/// XBUS/CD-ROM DMA enable bit in CLIO `0x304`.
+const CLIO_XBUS_DMA_ENABLE: u32 = 0x0010_0000;
+/// XBUS DMA done bit in CLIO `0x400`.
+const CLIO_XBUS_DMA_DONE: u32 = 0x80;
+/// FIQ pending bit raised when an XBUS DMA finishes.
+const CLIO_FIQ_XBUS_DMA: u32 = 1 << 29;
+/// MADAM register holding the XBUS DMA target address.
+const MADAM_DMA_ADDRESS: u32 = 0x540;
+/// MADAM register holding the XBUS DMA byte count minus four.
+const MADAM_DMA_LENGTH: u32 = 0x544;
+/// Length register value written when a DMA transfer finishes.
+const DMA_LENGTH_DONE: u32 = 0xFFFF_FFFC;
+
+/// Provisional ROM instruction-fetch cost in ARM cycles.
+///
+/// The ARM60 runs at 12.5 MHz, half of the 25 MHz system clock, and has no
+/// instruction cache, so ROM fetches dominate boot timing. Exact ROM wait
+/// states are not documented in this repository; this keeps the
+/// reference-observed `35/2 = 17.5` figure rounded down to 17. It is a
+/// provisional RePlay3DO timing model, not a hardware-confirmed value.
+const ROM_FETCH_CYCLES: u32 = 17;
+/// Fetch cost for RAM and other regions with no modelled wait states.
+const FAST_FETCH_CYCLES: u32 = 1;
 
 pub const MADAM_BASE: u32 = 0x0330_0000;
 pub const CLIO_BASE: u32 = 0x0340_0000;
@@ -191,6 +224,13 @@ impl DeviceBus {
         }
     }
 
+    /// Record and return the value for a read from an unmapped address.
+    fn unmapped_read(&mut self, addr: u32) -> u32 {
+        self.stats.unmapped_reads += 1;
+        self.stats.last_unmapped_read = addr;
+        UNMAPPED_READ
+    }
+
     fn ram_word(&self, addr: u32) -> u32 {
         let a = addr as usize;
         let s = &self.ram[a..a + 4];
@@ -255,7 +295,7 @@ impl DeviceBus {
                     self.stats.nvram_accesses += 1;
                     self.nvram.read(i) as u32
                 } else {
-                    UNMAPPED_READ
+                    self.unmapped_read(addr)
                 }
             }
             0x032 => {
@@ -275,35 +315,40 @@ impl DeviceBus {
                     self.clio.peek(off)
                 }
             }
-            _ => {
-                self.stats.unmapped_reads += 1;
-                self.stats.last_unmapped_read = addr;
-                UNMAPPED_READ
-            }
+            _ => self.unmapped_read(addr),
         }
     }
 
     /// Copy the CD-ROM data FIFO into memory, as the 3DO XBUS DMA does.
     ///
     /// Target address and length come from the MADAM DMA registers 0x540 and
-    /// 0x544. Completion clears the CLIO DMA enable bit, sets the DMA done bit
-    /// in CLIO 0x400 and raises the FIQ used by the operating system.
+    /// 0x544. The length register counts bytes minus four, so 0 transfers one
+    /// word and a negative value transfers none. The transfer is clamped to
+    /// the RAM window: an out-of-range target performs no writes and a target
+    /// near the end transfers only the words that fit, leaving the rest of the
+    /// FIFO intact.
+    ///
+    /// Completion clears the XBUS enable bit, sets the XBUS done bit in CLIO
+    /// 0x400, writes `0xFFFFFFFC` to the length register and raises the FIQ
+    /// used by the operating system. Completion is reported even for a
+    /// zero-word transfer so the guest is not left waiting.
     fn xbus_dma(&mut self) {
-        let target = self.madam.peek(0x540) & 0x00FF_FFFF;
-        let length = self.madam.peek(0x544) as i32;
-        self.clio.poke(0x304, 0);
-        self.clio.regs[(0x304 / 4) as usize] &= !0x0010_0000;
-        self.clio.regs[(0x400 / 4) as usize] &= !0x80;
-        if length < 0 {
-            return;
-        }
+        let target = self.madam.peek(MADAM_DMA_ADDRESS) & 0x00FF_FFFF;
+        let length = self.madam.peek(MADAM_DMA_LENGTH) as i32;
+        // Acknowledge only this channel; other DMA enable bits stay set.
+        self.clio.regs[(0x304 / 4) as usize] &= !CLIO_XBUS_DMA_ENABLE;
+        self.clio.regs[(0x400 / 4) as usize] &= !CLIO_XBUS_DMA_DONE;
         let max_words = if (target as usize) < self.ram.len() {
             ((self.ram.len() - target as usize) / 4) as u32
         } else {
             0
         };
-        let words = (length as u32).wrapping_add(4) / 4;
-        let words = words.min(max_words);
+        let requested_words = if length < 0 {
+            0
+        } else {
+            (length as u32).wrapping_add(4) / 4
+        };
+        let words = requested_words.min(max_words);
         let mut addr = target;
         for _ in 0..words {
             let b3 = self.cdrom.read_data_byte(&mut self.media) as u8;
@@ -311,17 +356,15 @@ impl DeviceBus {
             let b1 = self.cdrom.read_data_byte(&mut self.media) as u8;
             let b0 = self.cdrom.read_data_byte(&mut self.media) as u8;
             let a = addr as usize;
-            if a + 4 <= self.ram.len() {
-                self.ram[a] = b3;
-                self.ram[a + 1] = b2;
-                self.ram[a + 2] = b1;
-                self.ram[a + 3] = b0;
-            }
-            addr = addr.wrapping_add(4);
+            self.ram[a] = b3;
+            self.ram[a + 1] = b2;
+            self.ram[a + 2] = b1;
+            self.ram[a + 3] = b0;
+            addr += 4;
         }
-        self.madam.poke(0x544, 0xFFFF_FFFC);
-        self.clio.regs[(0x400 / 4) as usize] |= 0x80;
-        self.clio.raise_interrupt(1 << 29);
+        self.madam.poke(MADAM_DMA_LENGTH, DMA_LENGTH_DONE);
+        self.clio.regs[(0x400 / 4) as usize] |= CLIO_XBUS_DMA_DONE;
+        self.clio.raise_interrupt(CLIO_FIQ_XBUS_DMA);
         self.stats.xbus_dmas += 1;
     }
 
@@ -447,7 +490,7 @@ impl Bus for DeviceBus {
                     }
                 }
             }
-            _ => 0xFF,
+            _ => self.unmapped_read(addr) & 0xFF,
         }
     }
 
@@ -496,7 +539,7 @@ impl Bus for DeviceBus {
                     }
                 }
             }
-            _ => 0xFFFF,
+            _ => self.unmapped_read(addr) & 0xFFFF,
         }
     }
 
@@ -599,11 +642,11 @@ impl Bus for DeviceBus {
     fn fetch_cycles(&mut self, addr: u32) -> u32 {
         // No instruction cache on the 3DO: ROM fetches dominate the cost.
         if self.rom_overlay && addr < ROM_BASE {
-            17
+            ROM_FETCH_CYCLES
         } else {
             match addr >> 20 {
-                0x030 | 0x060 => 17,
-                _ => 1,
+                0x030 | 0x060 => ROM_FETCH_CYCLES,
+                _ => FAST_FETCH_CYCLES,
             }
         }
     }
@@ -625,6 +668,28 @@ mod tests {
             MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
             Nvram::new(),
         )
+    }
+
+    /// Bus with a mounted 20-sector ISO whose bytes follow `index % 251`.
+    fn iso_bus() -> (DeviceBus, tempfile::TempDir, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let image: Vec<u8> = (0..2048 * 20).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&iso, &image).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        (
+            DeviceBus::new(BiosImage::absent(), media, Nvram::new()),
+            dir,
+            image,
+        )
+    }
+
+    /// Queue a one-sector READ packet for LBA 0 on the XBUS command FIFO.
+    fn request_one_sector(b: &mut DeviceBus) {
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
     }
 
     #[test]
@@ -726,6 +791,24 @@ mod tests {
     }
 
     #[test]
+    fn unmapped_reads_return_open_bus_and_are_counted() {
+        let mut b = bus();
+        // 0x03100000 is below the NVRAM window and the diagnostic port.
+        assert_eq!(b.read32(0x0310_0000), UNMAPPED_READ);
+        assert_eq!(b.stats.unmapped_reads, 1);
+        assert_eq!(b.stats.last_unmapped_read, 0x0310_0000);
+        // Entirely unmapped region: word, halfword and byte views agree.
+        assert_eq!(b.read32(0x0400_0000), UNMAPPED_READ);
+        assert_eq!(b.read16(0x0400_0000), 0xFFFF);
+        assert_eq!(b.read8(0x0400_0000), 0xFF);
+        assert_eq!(b.fetch32(0x0500_0000), UNMAPPED_READ);
+        assert_eq!(b.stats.unmapped_reads, 5);
+        // The representation is the ARM "never" condition, so a fetch of it
+        // can never decode as an executable instruction.
+        assert_eq!(UNMAPPED_READ >> 28, 0xF);
+    }
+
+    #[test]
     fn rom_sub_word_reads_after_overlay() {
         let mut b = bus();
         b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
@@ -744,12 +827,106 @@ mod tests {
     }
 
     #[test]
-    fn xbus_dma_with_a_huge_length_is_bounded() {
-        let mut b = bus();
-        b.madam.poke(0x540, 0xFFFF_FFFF); // target outside RAM
-        b.madam.poke(0x544, 0x7FFF_FFFF); // huge length
+    fn xbus_dma_transfers_fifo_to_ram_and_completes() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 8); // byte count - 4: three words
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE | 0x4000_0000);
+
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &image[..12],
+            "FIFO bytes land in order"
+        );
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            DMA_LENGTH_DONE,
+            "length register is updated"
+        );
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "completion bit is set"
+        );
+        assert_ne!(
+            b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA,
+            0,
+            "completion raises the XBUS FIQ"
+        );
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize] & CLIO_XBUS_DMA_ENABLE,
+            0,
+            "XBUS enable is acknowledged"
+        );
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize] & 0x4000_0000,
+            0x4000_0000,
+            "other DMA enable bits are preserved"
+        );
+        assert_eq!(b.cdrom.queued_bytes(), 2048 - 12, "FIFO is consumed");
+        assert_eq!(b.stats.xbus_dmas, 1);
+    }
+
+    #[test]
+    fn xbus_dma_stops_at_the_end_of_ram() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, (RAM_SIZE - 8) as u32);
+        b.madam.poke(MADAM_DMA_LENGTH, 0x100); // 65 words requested
         b.xbus_dma();
-        assert_eq!(b.clio.regs[(0x400 / 4) as usize] & 0x80, 0x80);
+
+        assert_eq!(&b.ram[RAM_SIZE - 8..], &image[..8], "only two words fit");
+        assert_eq!(
+            b.cdrom.queued_bytes(),
+            2048 - 8,
+            "only those words are popped"
+        );
+        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+    }
+
+    #[test]
+    fn xbus_dma_with_an_out_of_range_target_reads_nothing() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, RAM_SIZE as u32);
+        b.madam.poke(MADAM_DMA_LENGTH, 0x7FFF_FFFF);
+        b.xbus_dma();
+
+        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // The sector is still queued: the first data byte is the first byte.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[0] as u32);
+    }
+
+    #[test]
+    fn xbus_dma_with_no_words_still_completes() {
+        let mut b = bus();
+        for byte in &mut b.ram[0x1000..0x1010] {
+            *byte = 0xAA;
+        }
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 0xFFFF_FFFC); // -4: zero words
+        b.xbus_dma();
+
+        assert!(
+            b.ram[0x1000..0x1010].iter().all(|&x| x == 0xAA),
+            "no writes"
+        );
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
     }
 
     #[test]

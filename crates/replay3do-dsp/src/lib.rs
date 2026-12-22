@@ -9,8 +9,19 @@
 //!   by the operand tags it requests.
 //!
 //! Implemented ALU operations: all 16 ALU codes (pass, negate, add, subtract,
-//! +/- 0x1000, NOT/AND/NAND/OR/NOR/XOR/XNOR), the barrel shifter subset,
-//! zero/negative/carry/overflow flags and writeback of the result.
+//! +/- 0x1000 rounding, NOT/AND/NAND/OR/NOR/XOR/XNOR), the full 32-position
+//! barrel shifter, zero/negative/carry/overflow flags and writeback of the
+//! result. The shifter selector is five bits wide: the four `BS` bits with
+//! `ALU` bit 3 as the most significant bit, or an operand-supplied value when
+//! `BS == 8`. See `Shift` for the position table.
+//!
+//! The ALU is modelled as a 32-bit two's-complement accumulator. 16-bit ALU and
+//! multiplier registers are sign-extended into its high half. Carry is the
+//! unsigned carry-out (no-borrow for subtraction) and overflow is signed
+//! overflow; both are computed from the operands with the standard bit-level
+//! identities, not from the native integer type. `zero` only inspects the high
+//! 16-bit integer field. Behaviour that is not confirmed by hardware
+//! documentation is marked *provisional* in the comments below.
 //!
 //! Not implemented (known issue): conditional branches (BRCONDTAB), the
 //! register-file mapping (`REGCONV`/`RMAP`), multiplier pipeline exactness and
@@ -308,33 +319,11 @@ impl Dsp {
         let muxa = (aif >> 10) & 3;
         let m2sel = (aif >> 12) & 1;
 
-        // Which operands does this instruction request? The order is fixed:
+        // Fetch the operands this instruction requests, in the fixed order
         // MULT1, MULT2, ALU1, ALU2, BS.
-        let mut req = [false; 5];
-        match muxa {
-            3 => {
-                req[0] = true;
-                req[1] = m2sel == 1;
-            }
-            1 => req[2] = true,
-            2 => req[3] = true,
-            _ => {}
-        }
-        match muxb {
-            1 => req[2] = true,
-            2 => req[3] = true,
-            3 => {
-                req[0] = true;
-                req[1] = m2sel == 1;
-            }
-            _ => {}
-        }
-        if bs == 8 {
-            req[4] = true;
-        }
-
         let mut writeback = None;
-        for (slot, requested) in req.iter().enumerate() {
+        let mut shift_operand = None;
+        for (slot, requested) in operand_requests(bs, muxa, muxb, m2sel).iter().enumerate() {
             if !requested {
                 continue;
             }
@@ -345,140 +334,284 @@ impl Dsp {
                 1 => self.mult2 = value,
                 2 => self.alu1 = value,
                 3 => self.alu2 = value,
-                _ => self.dmem_write(0x3F0, value), // BS operand register
+                _ => shift_operand = Some(value),
             }
             if wb.is_some() {
                 writeback = wb;
             }
         }
 
-        let y = self.accumulator;
-        let aop: i32 = match muxa {
-            0 => y,
-            1 => (self.alu1 as i32) << 16,
-            2 => (self.alu2 as i32) << 16,
-            _ => {
-                if m2sel == 0 {
-                    self.mult1 as i16 as i32 * ((y >> 15) & !1)
-                } else {
-                    self.mult1 as i16 as i32 * self.mult2 as i16 as i32 * 2
-                }
-            }
-        };
-        let bop: i32 = match muxb {
-            0 => y,
-            1 => (self.alu1 as i32) << 16,
-            2 => (self.alu2 as i32) << 16,
-            _ => {
-                if m2sel == 0 {
-                    self.mult1 as i16 as i32 * (y >> 15) & !1
-                } else {
-                    self.mult1 as i16 as i32 * self.mult2 as i16 as i32 * 2
-                }
-            }
-        };
+        // The carry flag is both an input (carry-in forms of ADD/SUB) and an
+        // output of this instruction, so snapshot it first.
+        let carry_in = self.flags.carry;
+        let (aop, bop) = self.alu_operands(alu, muxa, muxb, m2sel, carry_in);
+        let (result, carry, overflow) = alu_result(alu, aop, bop);
 
-        let mut carry = false;
-        let mut overflow = false;
-        let result: i32 = match alu {
-            0 | 8 => aop,
-            1 => {
-                let r = 0i32.wrapping_sub(bop);
-                carry = sub_carry(0, bop, r);
-                overflow = sub_overflow(0, bop, r);
-                r
-            }
-            2 | 3 => {
-                let r = aop.wrapping_add(bop);
-                carry = add_carry(aop, bop, r);
-                overflow = add_overflow(aop, bop, r);
-                r
-            }
-            4 | 5 => {
-                let r = aop.wrapping_sub(bop);
-                carry = sub_carry(aop, bop, r);
-                overflow = sub_overflow(aop, bop, r);
-                r
-            }
-            6 => {
-                let r = aop.wrapping_add(0x1000);
-                carry = add_carry(aop, 0x1000, r);
-                overflow = add_overflow(aop, 0x1000, r);
-                r
-            }
-            7 => {
-                let r = aop.wrapping_sub(0x1000);
-                carry = sub_carry(aop, 0x1000, r);
-                overflow = sub_overflow(aop, 0x1000, r);
-                r
-            }
-            9 => !aop,
-            10 => aop & bop,
-            11 => !(aop & bop),
-            12 => aop | bop,
-            13 => !(aop | bop),
-            14 => aop ^ bop,
-            _ => !(aop ^ bop),
-        };
-
+        // Flags describe the 32-bit ALU result before the barrel shift.
+        // `zero` only looks at the 16-bit integer field.
         self.flags.zero = (result as u32 & 0xFFFF_0000) == 0;
         self.flags.negative = result < 0;
         self.flags.carry = carry;
         self.flags.overflow = overflow;
 
-        self.accumulator = self.barrel_shift(bs, result);
+        // Five-bit shifter selector: BS[3:0] plus ALU[3] as the MSB. A BS
+        // field of 8 instead takes the selector from the operand stream.
+        let selector = shift_operand.unwrap_or(bs | ((alu & 8) << 1));
+        self.accumulator = self.barrel_shift(selector, result);
         if let Some(addr) = writeback {
             self.dmem_write(addr, (self.accumulator >> 16) as u16);
         }
     }
 
-    fn barrel_shift(&mut self, bs: u16, value: i32) -> i32 {
-        match bs {
-            0 => value,
-            1 | 17 => value << 1,
-            2 | 18 => value << 2,
-            3 | 19 => value << 3,
-            4 | 20 => value << 4,
-            5 | 21 => value << 5,
-            6 | 22 => value << 8,
-            9 => value >> 16,
-            10 => value >> 8,
-            11 => value >> 5,
-            12 => value >> 4,
-            13 => value >> 3,
-            14 => value >> 2,
-            15 => value >> 1,
-            25 => ((value as u32) >> 16) as i32,
-            26 => ((value as u32) >> 8) as i32,
-            27 => ((value as u32) >> 5) as i32,
-            28 => ((value as u32) >> 4) as i32,
-            29 => ((value as u32) >> 3) as i32,
-            30 => ((value as u32) >> 2) as i32,
-            31 => ((value as u32) >> 1) as i32,
-            7 | 23 => {
-                if self.flags.overflow {
-                    if self.flags.negative {
-                        0x7FFF_F000
-                    } else {
-                        0x8000_0000u32 as i32
-                    }
-                } else {
+    /// Apply one barrel-shifter position to the ALU result.
+    ///
+    /// The 5-bit selector indexes `SHIFT_TABLE`. Positions outside 0..=31 can
+    /// only come from an operand-supplied selector; they are a documented
+    /// no-op (provisional, since the hardware behaviour is unconfirmed).
+    fn barrel_shift(&mut self, selector: u16, value: i32) -> i32 {
+        match shift_operation(selector) {
+            Shift::Identity => value,
+            Shift::Left(n) => value.wrapping_shl(n),
+            Shift::ArithmeticRight(n) => value >> n,
+            Shift::LogicalRight(n) => ((value as u32) >> n) as i32,
+            Shift::Clip => {
+                if !self.flags.overflow {
                     value
+                } else if self.flags.negative {
+                    CLIP_POSITIVE
+                } else {
+                    CLIP_NEGATIVE
                 }
             }
-            8 | 24 => {
-                let carry = value < 0;
-                self.flags.carry = carry;
-                (((value as u32) << 1) & 0xFFFE_0000) as i32
-                    | if carry { 1 << 16 } else { 0 }
-                    | (value & 0xF000)
-            }
-            _ => {
-                self.stats.unsupported += 1;
-                self.stats.last_unsupported = bs as u32;
-                value
+            Shift::LeftFeedback => {
+                // Shift left by one, feed the old sign bit back at bit 16 and
+                // keep the guard nibble (bits 12-15). Bits 0-11 become zero.
+                let sign = value < 0;
+                self.flags.carry = sign;
+                let shifted = (value as u32).wrapping_shl(1) & 0xFFFE_0000;
+                shifted as i32 | if sign { 1 << 16 } else { 0 } | (value & 0xF000)
             }
         }
+    }
+
+    /// Select the two ALU operands from the MUX fields.
+    ///
+    /// MUXA/MUXB 0-2 pick the accumulator or a 16-bit register aligned to the
+    /// high half. MUX 3 uses the multiplier path; with `M2SEL` clear the
+    /// multiplier is scaled by the integer part of the accumulator, with
+    /// `M2SEL` set it is `MULT1 * MULT2 * 2`.
+    fn alu_operands(
+        &self,
+        alu: u16,
+        muxa: u16,
+        muxb: u16,
+        m2sel: u16,
+        carry_in: bool,
+    ) -> (i32, i32) {
+        let aop = match muxa {
+            1 => high_half(self.alu1),
+            2 => high_half(self.alu2),
+            3 => {
+                if alu == 3 || alu == 5 {
+                    // Provisional (ACSBU): the carry-in gates MULT1.
+                    if carry_in {
+                        high_half(self.mult1)
+                    } else {
+                        0
+                    }
+                } else {
+                    self.multiplier_path(m2sel, true)
+                }
+            }
+            _ => self.accumulator,
+        };
+        let bop = if alu == 3 || alu == 5 {
+            // Provisional (ACSBU): the carry-in enters at bit 16.
+            if carry_in {
+                1 << 16
+            } else {
+                0
+            }
+        } else {
+            match muxb {
+                1 => high_half(self.alu1),
+                2 => high_half(self.alu2),
+                3 => self.multiplier_path(m2sel, false),
+                _ => self.accumulator,
+            }
+        };
+        (aop, bop)
+    }
+
+    /// Multiplier operand for MUX 3.
+    ///
+    /// `mask_before_multiply` distinguishes the A path (`(Y >> 15) & !1`, the
+    /// integer part rounded down to even, then multiplied) from the B path
+    /// (`(MULT1 * (Y >> 15)) & !1`, the product cleared to even).
+    fn multiplier_path(&self, m2sel: u16, mask_before_multiply: bool) -> i32 {
+        let m1 = self.mult1 as i16 as i32;
+        if m2sel == 1 {
+            return m1.wrapping_mul(self.mult2 as i16 as i32).wrapping_shl(1);
+        }
+        let integer = self.accumulator >> 15;
+        if mask_before_multiply {
+            m1.wrapping_mul(integer & !1)
+        } else {
+            m1.wrapping_mul(integer) & !1
+        }
+    }
+}
+
+/// Positive CLIP saturation: high half 0x7FFF, the largest 16-bit sample.
+const CLIP_POSITIVE: i32 = 0x7FFF_F000;
+/// Negative CLIP saturation: high half 0x8000, the smallest 16-bit sample.
+const CLIP_NEGATIVE: i32 = 0x8000_0000u32 as i32;
+/// Rounding constant used by ALU codes 6 (add) and 7 (subtract).
+const ALU_ROUND: i32 = 0x1000;
+
+/// One barrel-shifter position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shift {
+    /// Pass the value through unchanged.
+    Identity,
+    /// Shift left, discarding bits above bit 31.
+    Left(u32),
+    /// Arithmetic right shift (the sign bit is replicated).
+    ArithmeticRight(u32),
+    /// Logical right shift (zero fill).
+    LogicalRight(u32),
+    /// Saturate when the ALU overflow flag is set.
+    Clip,
+    /// Shift left by one with sign feedback (see `Dsp::barrel_shift`).
+    LeftFeedback,
+}
+
+/// Barrel-shifter positions 0..=31.
+///
+/// The low half (0-15) is selected when ALU bit 3 is clear, the high half
+/// (16-31) when it is set. Only right shifts differ between the halves: the
+/// low half shifts arithmetically, the high half logically. Left shifts, CLIP
+/// and the feedback shift behave identically in both halves.
+///
+/// Proven by the shift definition: identity positions 0/16, the left shifts
+/// (x * 2^n mod 2^32) and the arithmetic/logical right shifts. Provisional:
+/// the CLIP saturation constants and the bit layout of the feedback shift,
+/// which are undocumented hardware behaviour modelled from observed output.
+const SHIFT_TABLE: [Shift; 32] = [
+    Shift::Identity,            // 0
+    Shift::Left(1),             // 1
+    Shift::Left(2),             // 2
+    Shift::Left(3),             // 3
+    Shift::Left(4),             // 4
+    Shift::Left(5),             // 5
+    Shift::Left(8),             // 6
+    Shift::Clip,                // 7
+    Shift::LeftFeedback,        // 8
+    Shift::ArithmeticRight(16), // 9
+    Shift::ArithmeticRight(8),  // 10
+    Shift::ArithmeticRight(5),  // 11
+    Shift::ArithmeticRight(4),  // 12
+    Shift::ArithmeticRight(3),  // 13
+    Shift::ArithmeticRight(2),  // 14
+    Shift::ArithmeticRight(1),  // 15
+    Shift::Identity,            // 16
+    Shift::Left(1),             // 17
+    Shift::Left(2),             // 18
+    Shift::Left(3),             // 19
+    Shift::Left(4),             // 20
+    Shift::Left(5),             // 21
+    Shift::Left(8),             // 22
+    Shift::Clip,                // 23
+    Shift::LeftFeedback,        // 24
+    Shift::LogicalRight(16),    // 25
+    Shift::LogicalRight(8),     // 26
+    Shift::LogicalRight(5),     // 27
+    Shift::LogicalRight(4),     // 28
+    Shift::LogicalRight(3),     // 29
+    Shift::LogicalRight(2),     // 30
+    Shift::LogicalRight(1),     // 31
+];
+
+fn shift_operation(selector: u16) -> Shift {
+    SHIFT_TABLE
+        .get(selector as usize)
+        .copied()
+        .unwrap_or(Shift::Identity)
+}
+
+/// Operand slots requested by an ALU instruction, in fetch order
+/// MULT1, MULT2, ALU1, ALU2, BS.
+fn operand_requests(bs: u16, muxa: u16, muxb: u16, m2sel: u16) -> [bool; 5] {
+    let mut req = [false; 5];
+    match muxa {
+        3 => {
+            req[0] = true;
+            req[1] = m2sel == 1;
+        }
+        1 => req[2] = true,
+        2 => req[3] = true,
+        _ => {}
+    }
+    match muxb {
+        1 => req[2] = true,
+        2 => req[3] = true,
+        3 => {
+            req[0] = true;
+            req[1] = m2sel == 1;
+        }
+        _ => {}
+    }
+    if bs == 8 {
+        req[4] = true;
+    }
+    req
+}
+
+/// Sign-extend a 16-bit register into the high half of the accumulator.
+fn high_half(register: u16) -> i32 {
+    (register as i16 as i32) << 16
+}
+
+/// Execute one ALU code, returning the 32-bit result and the carry/overflow
+/// flags. Bitwise codes clear both flags.
+fn alu_result(alu: u16, aop: i32, bop: i32) -> (i32, bool, bool) {
+    match alu {
+        0 | 8 => (aop, false, false),
+        1 => {
+            let y = 0i32.wrapping_sub(bop);
+            (y, sub_carry(0, bop, y), sub_overflow(0, bop, y))
+        }
+        2 | 3 => {
+            let y = aop.wrapping_add(bop);
+            (y, add_carry(aop, bop, y), add_overflow(aop, bop, y))
+        }
+        4 | 5 => {
+            let y = aop.wrapping_sub(bop);
+            (y, sub_carry(aop, bop, y), sub_overflow(aop, bop, y))
+        }
+        6 => {
+            let y = aop.wrapping_add(ALU_ROUND);
+            (
+                y,
+                add_carry(aop, ALU_ROUND, y),
+                add_overflow(aop, ALU_ROUND, y),
+            )
+        }
+        7 => {
+            let y = aop.wrapping_sub(ALU_ROUND);
+            (
+                y,
+                sub_carry(aop, ALU_ROUND, y),
+                sub_overflow(aop, ALU_ROUND, y),
+            )
+        }
+        9 => (!aop, false, false),
+        10 => (aop & bop, false, false),
+        11 => (!(aop & bop), false, false),
+        12 => (aop | bop, false, false),
+        13 => (!(aop | bop), false, false),
+        14 => (aop ^ bop, false, false),
+        _ => (!(aop ^ bop), false, false),
     }
 }
 
@@ -505,6 +638,35 @@ fn sub_overflow(a: i32, b: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Immediate operand tag (13-bit sign-extended value, JUSTIFY = 0).
+    fn imm(value: u16) -> u16 {
+        (6 << 13) | (value & 0x1FFF)
+    }
+
+    /// NROF operand tag addressing `addr` directly.
+    fn nrof(addr: u16) -> u16 {
+        (4 << 13) | (addr & 0x3FF)
+    }
+
+    /// Write one ALU instruction (AIF at dmem[0], operands after it) and run it.
+    fn run_alu(
+        dsp: &mut Dsp,
+        alu: u16,
+        muxa: u16,
+        muxb: u16,
+        m2sel: u16,
+        bs: u16,
+        operands: &[u16],
+    ) {
+        let aif = bs | (alu << 4) | (muxb << 8) | (muxa << 10) | (m2sel << 12);
+        dsp.dmem_write(0, aif);
+        for (i, &tag) in operands.iter().enumerate() {
+            dsp.dmem_write(1 + i as u16, tag);
+        }
+        dsp.pc = 0;
+        dsp.execute_one();
+    }
 
     #[test]
     fn dac_registers_and_sample_timing() {
@@ -560,5 +722,387 @@ mod tests {
         dsp.dmem_write(0, 0x8000 | (8 << 7) | 0x20); // jump 0x20
         dsp.execute_one();
         assert_eq!(dsp.pc, 0x20);
+    }
+
+    #[test]
+    fn barrel_shifter_matches_derived_table() {
+        // Expected values are derived from the mathematical definition of each
+        // position, not from another implementation:
+        //   Left(n)            = x * 2^n  (mod 2^32)
+        //   ArithmeticRight(n) = floor(x / 2^n)  (i.e. x >> n on i32)
+        //   LogicalRight(n)    = (x as u32) >> n  (zero fill)
+        let cases: &[(u16, u32, u32, &str)] = &[
+            (0, 0x1234_5678, 0x1234_5678, "position 0 is identity"),
+            (16, 0x1234_5678, 0x1234_5678, "position 16 is identity"),
+            (1, 0x4000_0001, 0x8000_0002, "left 1 doubles"),
+            (17, 0x4000_0001, 0x8000_0002, "position 17 repeats left 1"),
+            (1, 0x8000_0000, 0, "left 1 discards bit 31"),
+            (5, 1, 0x20, "left 5 multiplies by 32"),
+            (21, 1, 0x20, "position 21 repeats left 5"),
+            (6, 0x0100_0000, 0, "left 8 shifts bit 24 out"),
+            (9, 0x8765_4321, 0xFFFF_8765, "arithmetic >>16 sign-extends"),
+            (10, 0x8765_4321, 0xFF87_6543, "arithmetic >>8 sign-extends"),
+            (
+                15,
+                0x8000_0001,
+                0xC000_0000,
+                "arithmetic >>1 replicates the sign",
+            ),
+            (25, 0x8765_4321, 0x0000_8765, "logical >>16 zero-fills"),
+            (26, 0x8765_4321, 0x0087_6543, "logical >>8 zero-fills"),
+            (31, 0x8000_0001, 0x4000_0000, "logical >>1 clears the sign"),
+        ];
+        let mut dsp = Dsp::new();
+        for &(selector, input, expected, why) in cases {
+            dsp.flags = DspFlags::default();
+            assert_eq!(
+                dsp.barrel_shift(selector, input as i32),
+                expected as i32,
+                "{why} (position {selector}, input {input:#010x})"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_saturates_only_when_overflow_is_set() {
+        let mut dsp = Dsp::new();
+        dsp.flags = DspFlags {
+            overflow: false,
+            negative: true,
+            ..DspFlags::default()
+        };
+        assert_eq!(
+            dsp.barrel_shift(7, 0x1234_5678),
+            0x1234_5678,
+            "CLIP passes through without overflow"
+        );
+        assert_eq!(
+            dsp.barrel_shift(23, 0x1234_5678),
+            0x1234_5678,
+            "position 23 is the logical-half CLIP"
+        );
+
+        // Overflow means the wrapped result has the wrong sign, so a negative
+        // wrapped result came from a positive overflow and saturates high.
+        dsp.flags = DspFlags {
+            overflow: true,
+            negative: true,
+            ..DspFlags::default()
+        };
+        assert_eq!(
+            dsp.barrel_shift(7, 0x8000_0001u32 as i32),
+            CLIP_POSITIVE,
+            "overflow with a negative wrapped result saturates to 0x7FFF_F000"
+        );
+
+        // A positive wrapped result came from a negative overflow.
+        dsp.flags = DspFlags {
+            overflow: true,
+            negative: false,
+            ..DspFlags::default()
+        };
+        assert_eq!(
+            dsp.barrel_shift(7, 0x7000_0000),
+            CLIP_NEGATIVE,
+            "overflow with a positive wrapped result saturates to 0x8000_0000"
+        );
+    }
+
+    #[test]
+    fn left_feedback_shift_injects_the_old_sign_and_keeps_the_guard_nibble() {
+        let mut dsp = Dsp::new();
+        // Positive value: sign 0, so bit 16 is clear. (0x4000_1234 << 1) &
+        // 0xFFFE_0000 = 0x8000_0000; the guard nibble 0x1000 is preserved.
+        assert_eq!(dsp.barrel_shift(8, 0x4000_1234), 0x8000_1000u32 as i32);
+        assert!(!dsp.flags.carry, "old sign bit was clear");
+        // Negative value: sign 1, so bit 16 is set. (0x8000_1234 << 1) is
+        // 0x0000_2468, which the mask clears.
+        assert_eq!(dsp.barrel_shift(8, 0x8000_1234u32 as i32), 0x0001_1000);
+        assert!(dsp.flags.carry, "old sign bit was set");
+        // Position 24 is the logical-half spelling of the same operation.
+        assert_eq!(dsp.barrel_shift(24, 0x8000_1234u32 as i32), 0x0001_1000);
+    }
+
+    #[test]
+    fn out_of_range_selector_is_a_documented_noop() {
+        let mut dsp = Dsp::new();
+        for selector in [32, 33, 0xFFFF] {
+            assert_eq!(
+                dsp.barrel_shift(selector, 0x1234_5678),
+                0x1234_5678,
+                "selector {selector:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn operand_requests_follow_mult1_mult2_alu1_alu2_bs_order() {
+        // MUXA=3 requests MULT1 and, when M2SEL, MULT2; MUXB=2 requests ALU2;
+        // BS=8 requests the dynamic BS operand.
+        assert_eq!(
+            operand_requests(8, 3, 2, 1),
+            [true, true, false, true, true]
+        );
+        // MUXA=2 -> ALU2, MUXB=1 -> ALU1, BS != 8 -> no BS operand.
+        assert_eq!(
+            operand_requests(0, 2, 1, 0),
+            [false, false, true, true, false]
+        );
+        // Both muxes selecting the multiplier request MULT1 only once.
+        assert_eq!(
+            operand_requests(0, 3, 3, 0),
+            [true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn alu_bitwise_codes_match_truth_tables() {
+        let a = 0xF0F0_00FFu32 as i32;
+        let b = 0x0FF0_0F0Fu32 as i32;
+        let cases: &[(u16, i32, &str)] = &[
+            (0, a, "0: pass A"),
+            (8, a, "8: pass A (mirror)"),
+            (9, !a, "9: NOT A"),
+            (10, a & b, "10: A AND B"),
+            (11, !(a & b), "11: A NAND B"),
+            (12, a | b, "12: A OR B"),
+            (13, !(a | b), "13: A NOR B"),
+            (14, a ^ b, "14: A XOR B"),
+            (15, !(a ^ b), "15: A XNOR B"),
+        ];
+        for &(alu, expected, why) in cases {
+            let (result, carry, overflow) = alu_result(alu, a, b);
+            assert_eq!(result, expected, "{why}");
+            assert!(!carry && !overflow, "{why} must clear carry and overflow");
+        }
+    }
+
+    #[test]
+    fn alu_add_sub_flags_match_carry_and_overflow_definitions() {
+        // carry = unsigned carry-out (for subtraction: no borrow, i.e. a >= b).
+        // overflow = signed overflow (the result sign contradicts the operands).
+        let cases: &[(u16, i32, i32, i32, bool, bool, &str)] = &[
+            (
+                2,
+                0x0001_0000,
+                0x0002_0000,
+                0x0003_0000,
+                false,
+                false,
+                "small add",
+            ),
+            (
+                2,
+                -1,
+                1,
+                0,
+                true,
+                false,
+                "unsigned wrap sets carry, not overflow",
+            ),
+            (
+                2,
+                i32::MAX,
+                1,
+                i32::MIN,
+                false,
+                true,
+                "positive + positive overflows into the sign bit",
+            ),
+            (
+                4,
+                i32::MIN,
+                1,
+                i32::MAX,
+                true,
+                true,
+                "min - 1 borrows and overflows",
+            ),
+            (
+                4,
+                5 << 16,
+                3 << 16,
+                2 << 16,
+                true,
+                false,
+                "5 - 3 = 2 without borrow",
+            ),
+            (
+                4,
+                3 << 16,
+                5 << 16,
+                -2 << 16,
+                false,
+                false,
+                "3 - 5 borrows, no overflow",
+            ),
+            (
+                1,
+                0,
+                1 << 16,
+                0xFFFF_0000u32 as i32,
+                false,
+                false,
+                "negate 1.0 borrows",
+            ),
+            (
+                6,
+                0xFFFF_F000u32 as i32,
+                0,
+                0,
+                true,
+                false,
+                "add rounding constant wraps with carry",
+            ),
+            (
+                7,
+                0x0000_1000,
+                0,
+                0,
+                true,
+                false,
+                "subtract rounding constant",
+            ),
+        ];
+        for &(alu, a, b, expected, carry, overflow, why) in cases {
+            let (result, got_carry, got_overflow) = alu_result(alu, a, b);
+            assert_eq!(result, expected, "{why}: result");
+            assert_eq!(got_carry, carry, "{why}: carry");
+            assert_eq!(got_overflow, overflow, "{why}: overflow");
+        }
+    }
+
+    #[test]
+    fn alu_bit3_extends_the_barrel_shift_selector() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0x8765);
+        // ALU=0 (pass), MUXA=1 (ALU1), BS=9 -> selector 9: arithmetic >>16.
+        run_alu(&mut dsp, 0, 1, 0, 0, 9, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, 0xFFFF_8765u32 as i32);
+        assert!(
+            dsp.flags.negative,
+            "flags describe the ALU result before the shift"
+        );
+        // ALU=8 (pass mirror), same BS=9 -> selector 25: logical >>16.
+        run_alu(&mut dsp, 8, 1, 0, 0, 9, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, 0x0000_8765);
+        assert!(dsp.flags.negative, "the pre-shift result is still negative");
+    }
+
+    #[test]
+    fn bs_operand_overrides_the_shift_selector() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0x4000);
+        // BS field 8 requests a dynamic selector; ALU=0 passes ALU1.
+        run_alu(&mut dsp, 0, 1, 0, 0, 8, &[nrof(0x10), imm(1)]);
+        assert_eq!(
+            dsp.accumulator, 0x8000_0000u32 as i32,
+            "selector 1 shifts left by one"
+        );
+        run_alu(&mut dsp, 0, 1, 0, 0, 8, &[nrof(0x10), imm(15)]);
+        assert_eq!(
+            dsp.accumulator, 0x2000_0000,
+            "selector 15 shifts arithmetically right by one"
+        );
+    }
+
+    #[test]
+    fn writeback_stores_the_shifted_high_half() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 5);
+        // ADD ALU1 + ALU2 = 12 << 16; BS=1 doubles it to 24 << 16; WB1 -> 0x10.
+        run_alu(&mut dsp, 2, 1, 2, 0, 1, &[nrof(0x10) | 0x800, imm(7)]);
+        assert_eq!(dsp.accumulator, 24 << 16);
+        assert_eq!(
+            dsp.dmem_read(0x10),
+            24,
+            "writeback uses the shifted high half"
+        );
+    }
+
+    #[test]
+    fn alu_registers_are_sign_extended_into_the_high_half() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0x8000);
+        run_alu(&mut dsp, 0, 1, 0, 0, 0, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, 0x8000_0000u32 as i32);
+        assert!(dsp.flags.negative);
+        assert!(!dsp.flags.zero, "the integer field is non-zero");
+    }
+
+    #[test]
+    fn multiplier_paths_use_signed_16bit_operands() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.accumulator = 5 << 15; // Y >> 15 == 5
+        dsp.dmem_write(0x10, 3); // MULT1 = 3
+                                 // MUXA=3, M2SEL=0: AOP = MULT1 * ((Y >> 15) & !1) = 3 * 4 = 12.
+        run_alu(&mut dsp, 0, 3, 0, 0, 0, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, 12);
+
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.accumulator = 5 << 15;
+        dsp.dmem_write(0x10, 3);
+        // MUXB=3, M2SEL=0: BOP = (MULT1 * (Y >> 15)) & !1 = (3 * 5) & !1 = 14.
+        run_alu(&mut dsp, 2, 0, 3, 0, 0, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, (5 << 15) + 14);
+
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 2); // MULT1
+        dsp.dmem_write(0x11, 3); // MULT2
+                                 // MUXA=3, M2SEL=1: AOP = MULT1 * MULT2 * 2 = 12.
+        run_alu(&mut dsp, 0, 3, 0, 1, 0, &[nrof(0x10), nrof(0x11)]);
+        assert_eq!(dsp.accumulator, 12);
+    }
+
+    #[test]
+    fn add_sub_carry_forms_inject_the_carry_at_bit_16() {
+        // Provisional ACSBU model: ALU 3/5 are the carry-in forms of ADD/SUB.
+        // The incoming carry is added as bit 16, and when A comes from the
+        // multiplier path it gates MULT1.
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.accumulator = 0x0001_0000;
+        dsp.flags.carry = true;
+        run_alu(&mut dsp, 3, 0, 0, 0, 0, &[]);
+        assert_eq!(dsp.accumulator, 0x0002_0000, "ADD + carry");
+
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.accumulator = 0x0003_0000;
+        dsp.flags.carry = true;
+        run_alu(&mut dsp, 5, 0, 0, 0, 0, &[]);
+        assert_eq!(dsp.accumulator, 0x0002_0000, "SUB - carry");
+
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0x4000);
+        dsp.flags.carry = false;
+        run_alu(&mut dsp, 3, 3, 0, 0, 0, &[nrof(0x10)]);
+        assert_eq!(dsp.accumulator, 0, "carry clear gates MULT1 to zero");
+        dsp.flags.carry = true;
+        run_alu(&mut dsp, 3, 3, 0, 0, 0, &[nrof(0x10)]);
+        assert_eq!(
+            dsp.accumulator, 0x4001_0000,
+            "carry set adds MULT1 and the carry bit"
+        );
+    }
+
+    #[test]
+    fn zero_flag_ignores_the_fractional_half() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0xFFFF);
+        dsp.dmem_write(0x11, 1);
+        // 0xFFFF_0000 + 0x0001_0000 wraps to zero with carry, no overflow.
+        run_alu(&mut dsp, 2, 1, 2, 0, 0, &[nrof(0x10), nrof(0x11)]);
+        assert_eq!(dsp.accumulator, 0);
+        assert!(dsp.flags.zero && dsp.flags.carry && !dsp.flags.overflow);
     }
 }

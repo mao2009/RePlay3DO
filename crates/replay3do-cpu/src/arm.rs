@@ -7,6 +7,10 @@
 //! are not implemented and raise the undefined exception, which is the
 //! architecturally correct behaviour for an ARM60 without coprocessors.
 //!
+//! Data and prefetch aborts are raised by the memory system through
+//! [`Arm60::take_data_abort`] and [`Arm60::take_prefetch_abort`], because the
+//! [`Bus`] interface has no fault return.
+//!
 //! Unimplemented or unexpected encodings are counted in [`CpuStats`] so they
 //! are never silently treated as success.
 
@@ -272,6 +276,13 @@ impl Arm60 {
     }
 
     fn write_cpsr(&mut self, value: u32, mask: u32) {
+        // In User mode only the condition flags are writable; writes to the
+        // control and interrupt fields are ignored.
+        let mask = if self.mode == Mode::User {
+            mask & 0xF000_0000
+        } else {
+            mask
+        };
         let new_mode = Mode::from_bits(value);
         if mask & 0x1F != 0 && self.mode != Mode::User && new_mode != self.mode {
             self.switch_mode(new_mode);
@@ -315,17 +326,63 @@ impl Arm60 {
         }
     }
 
+    /// Enter an exception.
+    ///
+    /// The mode's banked R13/R14 and SPSR are swapped in, the old CPSR is saved
+    /// as SPSR, and R14 is set to the address of the instruction that was about
+    /// to execute plus `return_offset`:
+    ///
+    /// * 4 for IRQ, FIQ, SWI, undefined and prefetch abort, returned from with
+    ///   `SUBS PC, LR, #4` (or `MOVS PC, LR` for SWI/undefined),
+    /// * 8 for data abort, so a handler that retries the faulting access
+    ///   returns with `SUBS PC, LR, #8`.
+    ///
+    /// Interrupt masking follows ARMv3: FIQ entry sets I and F, IRQ and SWI
+    /// entry set I, and abort and undefined entry leave both masks unchanged.
     fn enter_exception(&mut self, vector: u32, mode: Mode, return_offset: u32) {
         let spsr = self.cpsr;
         self.switch_mode(mode);
         self.spsr = spsr;
         self.bank_spsr[mode.bank()] = spsr;
         self.cpsr = (self.cpsr & !0x1F) | mode.bits();
-        self.cpsr |= FLAG_I | FLAG_F;
         self.cpsr &= !FLAG_T;
+        if matches!(mode, Mode::Fiq | Mode::Irq | Mode::Supervisor) {
+            self.cpsr |= FLAG_I;
+        }
+        if mode == Mode::Fiq {
+            self.cpsr |= FLAG_F;
+        }
         self.r[14] = self.r[15].wrapping_add(return_offset);
         self.r[15] = vector;
         self.branched = true;
+    }
+
+    /// Entry hook for a failed instruction fetch.
+    ///
+    /// A memory system that cannot fetch the instruction at the current PC
+    /// calls this instead of letting the instruction execute. `LR_abt` is the
+    /// faulting address plus 4, so the handler returns to the faulting
+    /// instruction with `SUBS PC, LR, #4`. The ARM60 has no fault address
+    /// register, so the handler recovers the address from the instruction.
+    pub fn take_prefetch_abort(&mut self) {
+        self.enter_exception(VECTOR_PREFETCH_ABORT, Mode::Abort, 4);
+    }
+
+    /// Entry hook for a failed data access.
+    ///
+    /// A memory system that cannot complete a load or store calls this. The
+    /// link register is the faulting instruction plus 8 (the address of the
+    /// next instruction in the pipeline), so a handler that retries the access
+    /// returns with `SUBS PC, LR, #8`.
+    pub fn take_data_abort(&mut self) {
+        self.enter_exception(VECTOR_DATA_ABORT, Mode::Abort, 8);
+    }
+
+    /// Take the undefined-instruction exception, recording the encoding.
+    fn take_undefined(&mut self, insn: u32) {
+        self.stats.undefined += 1;
+        self.stats.last_undefined = insn;
+        self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4);
     }
 
     /// Execute one instruction.
@@ -415,6 +472,11 @@ impl Arm60 {
                     self.swap(bus, insn);
                 } else if insn & 0x0E00_0090 == 0x0000_0090 && (insn >> 5) & 3 != 0 {
                     self.halfword_transfer(bus, insn);
+                } else if insn & 0x0200_0090 == 0x0000_0090 {
+                    // Reserved multiply/swap encoding space (bits 7-4 = 1001
+                    // with bit 25 clear). Bit 7 is SBZ in a register-shifted
+                    // data-processing operand, so this is undefined on ARMv3.
+                    self.take_undefined(insn);
                 } else {
                     self.data_processing(bus, insn);
                 }
@@ -431,9 +493,10 @@ impl Arm60 {
                 if insn & 0x0F00_0000 == 0x0F00_0000 {
                     self.enter_exception(VECTOR_SWI, Mode::Supervisor, 4);
                 } else {
+                    // Coprocessor space: CDP, MCR, MRC, LDC and STC. The ARM60
+                    // has no coprocessor, so all of them are undefined.
                     self.stats.coprocessor += 1;
-                    self.stats.last_undefined = insn;
-                    self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4);
+                    self.take_undefined(insn);
                 }
             }
         }
@@ -551,7 +614,7 @@ impl Arm60 {
 
         let test_only = matches!(opcode, 0x8..=0xB);
         let write = !test_only;
-        let mut result = 0u32;
+        let result: u32;
         let set_flags = s || test_only;
         let mut logical = false;
 
@@ -808,8 +871,14 @@ impl Arm60 {
         let offset = if insn & (1 << 25) != 0 {
             let rm = (insn & 0xF) as usize;
             let ty = (insn >> 5) & 3;
-            let amount = (insn >> 7) & 0x1F;
-            self.shift_imm(self.reg(rm), ty, amount, self.carry()).0
+            if insn & (1 << 4) != 0 {
+                let rs = ((insn >> 8) & 0xF) as usize;
+                let amount = self.reg(rs) & 0xFF;
+                self.shift_reg(self.reg(rm), ty, amount, self.carry()).0
+            } else {
+                let amount = (insn >> 7) & 0x1F;
+                self.shift_imm(self.reg(rm), ty, amount, self.carry()).0
+            }
         } else {
             insn & 0xFFF
         };
@@ -890,7 +959,11 @@ impl Arm60 {
                     self.set_reg(i, value);
                 }
             } else {
-                let value = if user_bank {
+                let value = if i == 15 {
+                    // R15 is not banked, so the S bit does not change it: store
+                    // the pipelined PC value like any other PC read.
+                    self.reg(15)
+                } else if user_bank {
                     self.user_reg(i)
                 } else {
                     self.reg(i)
@@ -1407,5 +1480,355 @@ mod tests {
         cpu.run(&mut bus, 3);
         assert_eq!(cpu.mode, Mode::Irq);
         assert_eq!(cpu.r[1] & 0x1F, MODE_IRQ_BITS);
+    }
+
+    #[test]
+    fn irq_entry_banks_registers_and_saves_spsr() {
+        let mut bus = bus_with(&[0xE1A0_0000]); // mov r0, r0
+        let mut cpu = Arm60::new();
+        cpu.r[13] = 0x1000;
+        cpu.r[14] = 0x2000;
+        cpu.cpsr &= !FLAG_I;
+        cpu.irq_line = true;
+        let before = cpu.cpsr;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert_eq!(cpu.r[15], VECTOR_IRQ);
+        assert_eq!(cpu.r[14], 4, "LR is the interrupted instruction");
+        assert_eq!(cpu.spsr, before, "SPSR_irq holds the interrupted CPSR");
+        assert_eq!(cpu.bank_spsr[Mode::Irq.bank()], before);
+        assert_eq!(cpu.r[13], 0, "IRQ has its own stack pointer");
+        assert_eq!(cpu.bank_r13[Mode::Supervisor.bank()], 0x1000);
+        assert_eq!(cpu.bank_r14[Mode::Supervisor.bank()], 0x2000);
+        assert!(cpu.cpsr & FLAG_I != 0, "IRQ entry masks IRQs");
+        assert_eq!(
+            cpu.cpsr & FLAG_F,
+            before & FLAG_F,
+            "IRQ entry leaves F alone"
+        );
+    }
+
+    #[test]
+    fn fiq_entry_masks_both_interrupts_and_swaps_r8_to_r12() {
+        let mut bus = bus_with(&[0xE1A0_0000]);
+        let mut cpu = Arm60::new();
+        cpu.r[8] = 0xAA;
+        cpu.r[12] = 0xCC;
+        cpu.cpsr &= !(FLAG_I | FLAG_F);
+        cpu.fiq_line = true;
+        let before = cpu.cpsr;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Fiq);
+        assert_eq!(cpu.r[15], VECTOR_FIQ);
+        assert_eq!(cpu.r[14], 4);
+        assert_eq!(cpu.spsr, before);
+        assert!(cpu.cpsr & FLAG_I != 0 && cpu.cpsr & FLAG_F != 0);
+        assert_eq!(cpu.r[8], 0, "FIQ has its own r8");
+        assert_eq!(cpu.r[12], 0, "FIQ has its own r12");
+        assert_eq!(cpu.user_r8_12[0], 0xAA);
+        assert_eq!(cpu.user_r8_12[4], 0xCC);
+    }
+
+    #[test]
+    fn fiq_has_priority_over_irq_and_masked_interrupts_are_ignored() {
+        let mut bus = bus_with(&[0xE1A0_0000, 0xE1A0_0000]);
+        let mut cpu = Arm60::new();
+        cpu.cpsr &= !(FLAG_I | FLAG_F);
+        cpu.fiq_line = true;
+        cpu.irq_line = true;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Fiq, "FIQ wins when both are pending");
+
+        let mut cpu = Arm60::new(); // reset masks I and F
+        cpu.fiq_line = true;
+        cpu.irq_line = true;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[15], 4, "the instruction executed normally");
+    }
+
+    #[test]
+    fn swi_sets_i_but_leaves_f() {
+        let mut bus = bus_with(&[0xEF00_0000]);
+        let mut cpu = Arm60::new();
+        cpu.cpsr &= !(FLAG_I | FLAG_F);
+        cpu.step(&mut bus);
+        assert!(cpu.cpsr & FLAG_I != 0);
+        assert_eq!(cpu.cpsr & FLAG_F, 0);
+        assert_eq!(cpu.r[14], 4);
+    }
+
+    #[test]
+    fn prefetch_abort_link_and_return() {
+        let mut bus = FlatBus::new(0x10000);
+        bus.write_word(0x100, 0xE25E_F004); // subs pc, lr, #4
+        let mut cpu = Arm60::new();
+        cpu.r[15] = 0x100;
+        cpu.take_prefetch_abort();
+        assert_eq!(cpu.mode, Mode::Abort);
+        assert_eq!(cpu.r[15], VECTOR_PREFETCH_ABORT);
+        assert_eq!(cpu.r[14], 0x104);
+        assert_eq!(cpu.spsr & 0x1F, MODE_SUPERVISOR_BITS);
+        cpu.r[15] = 0x100;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[15], 0x100, "handler returns to the faulting fetch");
+    }
+
+    #[test]
+    fn data_abort_link_and_retry() {
+        let mut bus = FlatBus::new(0x10000);
+        bus.write_word(0x200, 0xE25E_F008); // subs pc, lr, #8
+        let mut cpu = Arm60::new();
+        cpu.r[15] = 0x200;
+        cpu.take_data_abort();
+        assert_eq!(cpu.mode, Mode::Abort);
+        assert_eq!(cpu.r[15], VECTOR_DATA_ABORT);
+        assert_eq!(cpu.r[14], 0x208, "LR is the faulting instruction + 8");
+        cpu.r[15] = 0x200;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[15], 0x200, "handler can retry the faulting access");
+    }
+
+    #[test]
+    fn abort_entry_leaves_interrupt_masks_unchanged() {
+        let mut cpu = Arm60::new();
+        cpu.cpsr &= !(FLAG_I | FLAG_F);
+        cpu.take_data_abort();
+        assert_eq!(cpu.cpsr & (FLAG_I | FLAG_F), 0);
+        assert_eq!(cpu.mode, Mode::Abort);
+    }
+
+    #[test]
+    fn undefined_instruction_banks_and_returns() {
+        let mut bus = FlatBus::new(0x10000);
+        // Reserved multiply/swap space: bit 7 is set in a register-shift operand.
+        bus.write_word(0, 0xE120_0090);
+        bus.write_word(VECTOR_UNDEFINED, 0xE1B0_F00E); // movs pc, lr
+        let mut cpu = Arm60::new();
+        cpu.r[13] = 0x1234;
+        let before = cpu.cpsr;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Undefined);
+        assert_eq!(cpu.r[15], VECTOR_UNDEFINED);
+        assert_eq!(cpu.r[14], 4);
+        assert_eq!(cpu.spsr, before);
+        assert_eq!(cpu.stats.undefined, 1);
+        assert_eq!(cpu.stats.last_undefined, 0xE120_0090);
+        assert_eq!(cpu.stats.coprocessor, 0);
+        assert_eq!(cpu.r[13], 0, "undefined mode has its own stack pointer");
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[15], 4);
+        assert_eq!(cpu.r[13], 0x1234);
+    }
+
+    #[test]
+    fn coprocessor_instructions_are_undefined() {
+        for insn in [
+            0xEE00_0000,
+            0xEE10_0010,
+            0xEE00_0010,
+            0xEC00_0000,
+            0xEC10_0000,
+        ] {
+            let mut bus = bus_with(&[insn]);
+            let mut cpu = Arm60::new();
+            cpu.step(&mut bus);
+            assert_eq!(cpu.mode, Mode::Undefined, "{insn:08X}");
+            assert_eq!(cpu.r[15], VECTOR_UNDEFINED, "{insn:08X}");
+            assert_eq!(cpu.r[14], 4, "{insn:08X}");
+            assert_eq!(cpu.stats.coprocessor, 1, "{insn:08X}");
+            assert_eq!(cpu.stats.undefined, 1, "{insn:08X}");
+        }
+    }
+
+    #[test]
+    fn msr_in_user_mode_only_writes_flags() {
+        let mut bus = bus_with(&[0xE129_F000]); // msr cpsr_fc, r0
+        let mut cpu = Arm60::new();
+        cpu.mode = Mode::User;
+        cpu.cpsr = MODE_USER_BITS;
+        cpu.r[0] = 0x8000_00D2; // N set, IRQ mode bits, I and F set
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::User, "user mode cannot switch mode");
+        assert_eq!(cpu.cpsr & 0x1F, MODE_USER_BITS);
+        assert_eq!(
+            cpu.cpsr & (FLAG_I | FLAG_F),
+            0,
+            "control field is read-only"
+        );
+        assert!(cpu.cpsr & FLAG_N != 0, "flag field is writable");
+    }
+
+    #[test]
+    fn ldr_with_register_shifted_offset() {
+        let mut bus = bus_with(&[
+            0xE3A0_1B01, // mov r1,#0x400
+            0xE3A0_2005, // mov r2,#5
+            0xE3A0_3002, // mov r3,#2
+            0xE791_0312, // ldr r0,[r1,r2,lsl r3] -> 0x400 + (5 << 2)
+        ]);
+        bus.write_word(0x414, 0xCAFE_BABE);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 4);
+        assert_eq!(cpu.r[0], 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn add_with_carry_corner_cases() {
+        // (result, carry out, signed overflow)
+        assert_eq!(add_with_carry(0xFFFF_FFFF, 1, false), (0, true, false));
+        assert_eq!(
+            add_with_carry(0x7FFF_FFFF, 1, false),
+            (0x8000_0000, false, true)
+        );
+        assert_eq!(
+            add_with_carry(0x8000_0000, 0x8000_0000, false),
+            (0, true, true)
+        );
+        assert_eq!(add_with_carry(0xFFFF_FFFF, 0, true), (0, true, false));
+        assert_eq!(
+            add_with_carry(0x7FFF_FFFF, 0x7FFF_FFFF, true),
+            (0xFFFF_FFFF, false, true)
+        );
+        assert_eq!(add_with_carry(0, 0, false), (0, false, false));
+    }
+
+    #[test]
+    fn sub_with_carry_corner_cases() {
+        // carry_in is the ARM C flag: the result is a - b - !C.
+        assert_eq!(sub_with_carry(0, 1, true), (0xFFFF_FFFF, false, false));
+        assert_eq!(
+            sub_with_carry(0x8000_0000, 1, true),
+            (0x7FFF_FFFF, true, true)
+        );
+        assert_eq!(sub_with_carry(0, 0, true), (0, true, false));
+        assert_eq!(sub_with_carry(0, 0, false), (0xFFFF_FFFF, false, false));
+        assert_eq!(sub_with_carry(5, 3, false), (1, true, false));
+        assert_eq!(
+            sub_with_carry(0x7FFF_FFFF, 0xFFFF_FFFF, true),
+            (0x8000_0000, false, true)
+        );
+    }
+
+    #[test]
+    fn shifter_carry_edge_cases() {
+        let cpu = Arm60::new();
+        // LSL: #0 keeps C, #32 gives 0 with C = bit 0.
+        assert_eq!(cpu.shift_imm(0x8000_0001, 0, 0, true), (0x8000_0001, true));
+        assert_eq!(cpu.shift_imm(0x8000_0001, 0, 32, false), (0, true));
+        // LSR: #32 gives 0 with C = bit 31.
+        assert_eq!(cpu.shift_imm(0x8000_0001, 1, 32, false), (0, true));
+        assert_eq!(cpu.shift_imm(0x8000_0001, 1, 1, false), (0x4000_0000, true));
+        // ASR: #32 and beyond replicate the sign, C = sign.
+        assert_eq!(
+            cpu.shift_imm(0x8000_0001, 2, 32, false),
+            (0xFFFF_FFFF, true)
+        );
+        assert_eq!(
+            cpu.shift_imm(0x8000_0001, 2, 33, false),
+            (0xFFFF_FFFF, true)
+        );
+        assert_eq!(cpu.shift_imm(0x4000_0000, 2, 33, false), (0, false));
+        // ROR: #0 is RRX.
+        assert_eq!(cpu.shift_imm(0x8000_0001, 3, 0, true), (0xC000_0000, true));
+        // Register-specified shifts: a zero amount leaves C alone.
+        assert_eq!(cpu.shift_reg(0x8000_0001, 0, 0, true), (0x8000_0001, true));
+        assert_eq!(cpu.shift_reg(0x8000_0001, 1, 32, false), (0, true));
+        assert_eq!(
+            cpu.shift_reg(0x8000_0001, 3, 32, false),
+            (0x8000_0001, true)
+        );
+        assert_eq!(
+            cpu.shift_reg(0x8000_0001, 3, 33, false),
+            (0xC000_0000, true)
+        );
+    }
+
+    #[test]
+    fn banked_registers_are_preserved_per_mode() {
+        let modes = [
+            Mode::Fiq,
+            Mode::Irq,
+            Mode::Supervisor,
+            Mode::Abort,
+            Mode::Undefined,
+            Mode::System,
+        ];
+        let mut cpu = Arm60::new();
+        for (i, mode) in modes.iter().enumerate() {
+            cpu.switch_mode(*mode);
+            cpu.r[13] = 0x1000 + i as u32;
+            cpu.r[14] = 0x2000 + i as u32;
+        }
+        for (i, mode) in modes.iter().enumerate() {
+            cpu.switch_mode(*mode);
+            assert_eq!(cpu.r[13], 0x1000 + i as u32, "sp for {}", mode.name());
+            assert_eq!(cpu.r[14], 0x2000 + i as u32, "lr for {}", mode.name());
+        }
+    }
+
+    #[test]
+    fn user_and_system_share_one_bank() {
+        let mut cpu = Arm60::new();
+        cpu.switch_mode(Mode::User);
+        cpu.r[13] = 0x1234;
+        cpu.switch_mode(Mode::System);
+        assert_eq!(cpu.r[13], 0x1234);
+    }
+
+    #[test]
+    fn spsr_is_banked_per_mode() {
+        let mut cpu = Arm60::new();
+        cpu.switch_mode(Mode::Irq);
+        cpu.spsr = 0xA000_0012;
+        cpu.switch_mode(Mode::Supervisor);
+        cpu.spsr = 0xA000_0013;
+        cpu.switch_mode(Mode::Irq);
+        assert_eq!(cpu.spsr, 0xA000_0012);
+        cpu.switch_mode(Mode::Supervisor);
+        assert_eq!(cpu.spsr, 0xA000_0013);
+    }
+
+    #[test]
+    fn stm_with_s_bit_stores_user_bank_and_pipelined_pc() {
+        let mut bus = FlatBus::new(0x10000);
+        bus.write_word(0x100, 0xE8C0_8100); // stmia r0, {r8, pc}^
+        let mut cpu = Arm60::new();
+        cpu.r[8] = 0x22; // user-bank r8
+        cpu.switch_mode(Mode::Fiq);
+        cpu.r[8] = 0x11;
+        cpu.switch_mode(Mode::Supervisor);
+        cpu.r[0] = 0x800;
+        cpu.r[15] = 0x100;
+        cpu.step(&mut bus);
+        assert_eq!(bus.read_word(0x800), 0x22, "S bit selects the user bank");
+        assert_eq!(bus.read_word(0x804), 0x108, "R15 reads as instruction + 8");
+        assert_eq!(cpu.r[8], 0x22, "the current bank is unchanged");
+    }
+
+    #[test]
+    fn ldm_with_pc_and_s_bit_returns_from_exception() {
+        let mut bus = FlatBus::new(0x10000);
+        bus.write_word(0x800, 0x11);
+        bus.write_word(0x804, 0x22);
+        bus.write_word(0x808, 0x300);
+        bus.write_word(VECTOR_IRQ, 0xE8DD_8003); // ldmia sp, {r0,r1,pc}^
+        let mut cpu = Arm60::new();
+        cpu.r[15] = 0x100;
+        cpu.cpsr &= !FLAG_I;
+        cpu.irq_line = true;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Irq);
+        cpu.r[13] = 0x800;
+        cpu.irq_line = false;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor, "CPSR restored from SPSR");
+        assert_eq!(cpu.r[0], 0x11);
+        assert_eq!(cpu.r[1], 0x22);
+        assert_eq!(cpu.r[15], 0x300);
+        assert_eq!(cpu.bank_r13[Mode::Irq.bank()], 0x800);
     }
 }

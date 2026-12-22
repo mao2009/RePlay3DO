@@ -2,7 +2,8 @@
 //!
 //! Implemented:
 //! * the 64 KiB CLIO register window,
-//! * two interrupt pending/mask pairs with IRQ/FIQ line computation,
+//! * two interrupt pending/mask pairs with IRQ/FIQ line computation, including
+//!   the CD-ROM/XBUS and XBUS-DMA sources in the FIQ pair,
 //! * eight down-counters with reload and interrupt generation,
 //! * the DSP window (data/instruction memory, semaphore, start/stop, reset),
 //! * a system reset request event consumed by the machine.
@@ -44,6 +45,15 @@ pub const REG_DSP_START_STOP: u32 = 0x17FC;
 
 pub const RESET_SOFT: u32 = 0x10;
 pub const RESET_CLEAR_DIPIR: u32 = 0x20;
+// CSTAT (0x28). The write model follows the reference register case
+// (opera_clio.c, addr 0x28); individual bit meanings are only partly public.
+// Provisional notes:
+// * PON is the power-on status. The reference initializes it to 1 at CLIO
+//   init, but its reset path clears the whole register. Keeping it across a
+//   soft reset here is unconfirmed.
+// * ROLLOVER and DIPIR_RESET are clear-on-zero: a written 0 clears them, a
+//   written 1 preserves them.
+// * The watchdog bits are hardware-owned: writes preserve the current value.
 pub const CSTAT_PON: u32 = 0x01;
 pub const CSTAT_ROLLOVER: u32 = 0x02;
 pub const CSTAT_WDOG_MASK: u32 = 0x0C;
@@ -56,6 +66,16 @@ pub const VCNT_MASK: u32 = 0x7FF;
 pub const VCNT_FIELD: u32 = 0x800;
 /// Approximate interrupt bit used for the vertical display interrupt.
 pub const INT_VDL: u32 = 1 << 8;
+/// CD-ROM/XBUS interrupt in the INT0 (FIQ) pending register.
+///
+/// The reference xbus CD-ROM plugin reports `XBP_FIQ`, and the CLIO maps that
+/// to INT0 bit 2 (`opera_clio_fiq_generate(4, 0)` in opera_xbus.c).
+pub const INT_CDROM: u32 = 1 << 2;
+/// XBUS DMA completion in the INT0 (FIQ) pending register.
+///
+/// Matches the reference (`opera_clio_fiq_generate(1 << 29, 0)` after the
+/// XBUS DMA executes) and the raise in `DeviceBus::xbus_dma`.
+pub const INT_XBUS_DMA: u32 = 1 << 29;
 
 /// Reset request produced by a register write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +125,9 @@ impl Clio {
         // Power-on status and XBUS ready, as observed on the reference.
         regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
         regs[(0x400 / 4) as usize] = 0x80;
+        // Clock-timer delay: the reference initialises 0x220 to 64 and the
+        // boot driver reads it back into its timing block (0x26CC).
+        regs[(0x220 / 4) as usize] = 64;
         Self {
             regs,
             cycles_per_line: 795,
@@ -124,6 +147,7 @@ impl Clio {
         self.regs.fill(0);
         self.regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
         self.regs[(0x400 / 4) as usize] = 0x80;
+        self.regs[(0x220 / 4) as usize] = 64;
         self.line_accum = 0;
         self.vcnt = 0;
         self.hcnt = 0;
@@ -337,6 +361,11 @@ impl Clio {
         let pending = self.reg(REG_INT0_PENDING);
         self.set_reg(REG_INT0_PENDING, pending | bit);
     }
+
+    /// Raise the CD-ROM/XBUS interrupt (INT0 bit 2, delivered as FIQ).
+    pub fn raise_cdrom_interrupt(&mut self) {
+        self.raise_interrupt(INT_CDROM);
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +380,32 @@ mod tests {
         c.poke(REG_INT0_MASK, 0x4);
         assert!(c.fiq_line());
         c.poke(REG_INT0_CLEAR, 0x4);
+        assert!(!c.fiq_line());
+    }
+
+    #[test]
+    fn cdrom_interrupt_asserts_masks_and_acks() {
+        let mut c = Clio::new();
+        c.raise_cdrom_interrupt();
+        assert_eq!(c.peek_raw(REG_INT0_PENDING) & INT_CDROM, INT_CDROM);
+        // Masked by default: the pending bit is latched but the FIQ is low.
+        assert!(!c.fiq_line());
+        c.poke(REG_INT0_MASK, INT_CDROM);
+        assert!(c.fiq_line());
+        // Acknowledging through 0x44 clears the line.
+        c.poke(REG_INT0_CLEAR, INT_CDROM);
+        assert!(!c.fiq_line());
+        assert_eq!(c.peek_raw(REG_INT0_PENDING) & INT_CDROM, 0);
+    }
+
+    #[test]
+    fn xbus_dma_completion_uses_int0_bit_29() {
+        let mut c = Clio::new();
+        c.raise_interrupt(INT_XBUS_DMA);
+        assert!(!c.fiq_line());
+        c.poke(REG_INT0_MASK, INT_XBUS_DMA);
+        assert!(c.fiq_line());
+        c.poke(REG_INT0_CLEAR, INT_XBUS_DMA);
         assert!(!c.fiq_line());
     }
 
@@ -374,6 +429,35 @@ mod tests {
         );
         // A plain write does not request a reset.
         assert_eq!(c.poke(REG_CSTAT, 0), ClioEvent::None);
+    }
+
+    #[test]
+    fn cstat_clear_on_zero_and_watchdog_bits() {
+        let mut c = Clio::new();
+        // Seed the hardware-owned watchdog bits and the clear-on-zero bits.
+        c.regs[(REG_CSTAT / 4) as usize] =
+            CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET | CSTAT_WDOG_MASK;
+        // Writing 1 preserves the clear-on-zero bits; watchdog bits survive.
+        c.poke(REG_CSTAT, CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET);
+        assert_eq!(
+            c.peek_raw(REG_CSTAT),
+            CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET | CSTAT_WDOG_MASK
+        );
+        // Writing 0 clears them; the watchdog bits remain.
+        c.poke(REG_CSTAT, 0);
+        assert_eq!(c.peek_raw(REG_CSTAT), CSTAT_WDOG_MASK);
+    }
+
+    #[test]
+    fn cstat_combined_reset_write_latches_dipir_reset() {
+        let mut c = Clio::new();
+        assert_eq!(c.poke(REG_CSTAT, RESET_SOFT), ClioEvent::SoftReset);
+        assert_eq!(c.peek_raw(REG_CSTAT) & CSTAT_DIPIR_RESET, 0);
+        assert_eq!(
+            c.poke(REG_CSTAT, RESET_SOFT | RESET_CLEAR_DIPIR),
+            ClioEvent::DipirReset
+        );
+        assert_eq!(c.peek_raw(REG_CSTAT) & CSTAT_DIPIR_RESET, CSTAT_DIPIR_RESET);
     }
 
     #[test]

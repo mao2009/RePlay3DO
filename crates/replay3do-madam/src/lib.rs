@@ -2,16 +2,20 @@
 //!
 //! Implemented:
 //! * the 2048-word MADAM register file and PLUT,
-//! * VDL (display list) walking with bitmap line rendering for 16 bpp
-//!   direct-color and 8 bpp CLUT modes,
+//! * line-accurate VDL (display list) walking: one entry is loaded on the
+//!   forced-transfer line and again when its persist counter expires, with
+//!   per-field progression and per-line VINT gating,
+//! * bitmap line rendering for 16 bpp direct-color and 8 bpp CLUT modes,
 //! * an RGB555/565 to ARGB framebuffer,
 //! * a CEL engine that walks the CCoB (cel control block) list and blits
 //!   unscaled 1/2/4/6/8/16 bpp cels with PLUT lookup, skip/last handling,
-//!   clipping and per-cel diagnostics.
+//!   black-key transparency, overlay P-mode, clipping and per-cel
+//!   diagnostics.
 //!
 //! Not implemented (known issue): scaled/rotated/surface-mapped cels,
-//! perspective correction, transparency/overlay modes beyond direct copy,
-//! and the full CLUT DMA path. Unsupported CCoBs are counted and skipped.
+//! perspective correction, the PPMPC pixel processor, the full CLUT DMA
+//! path, PAL field timing and overscan mapping of VDL lines to the visible
+//! framebuffer. Unsupported CCoBs are counted and skipped.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +46,17 @@ pub const REG_PDATA: u32 = 0x5AC;
 pub const MADAM_ID_RED_HARDWARE: u32 = 0x0100_0000;
 pub const MADAM_ID_GREEN_HARDWARE: u32 = 0x0102_0000;
 
+/// First scanline on which the VDL walker transfers display data.
+/// The first five scanlines are the display DMA setup delay.
+pub const VDL_FORCE_LINE: u32 = 5;
+/// NTSC field length in scanlines (including vertical blanking).
+pub const NTSC_FIELD_LINES: u32 = 263;
+
+// Display control word bits.
+pub const VDL_VI_OFF_1_LINE: u32 = 1 << 0;
+pub const VDL_VI_ON: u32 = 1 << 3;
+pub const VDL_CLUT_BYPASS: u32 = 1 << 25;
+
 // CCoB flag bits.
 pub const CCB_SKIP: u32 = 0x8000_0000;
 pub const CCB_LAST: u32 = 0x4000_0000;
@@ -55,7 +70,14 @@ pub const CCB_LDPLUT: u32 = 0x0080_0000;
 pub const CCB_CCBPRE: u32 = 0x0040_0000;
 pub const CCB_YOXY: u32 = 0x0020_0000;
 pub const CCB_PACKED: u32 = 0x0000_0200;
+pub const CCB_POVER_MASK: u32 = 0x0000_0180;
+pub const CCB_POVER_SHIFT: u32 = 7;
 pub const CCB_BGND: u32 = 0x0000_0020;
+
+/// Overlay P-mode values from the CCoB flags.
+pub const PMODE_PDC: u32 = 0 << CCB_POVER_SHIFT;
+pub const PMODE_ZERO: u32 = 2 << CCB_POVER_SHIFT;
+pub const PMODE_ONE: u32 = 3 << CCB_POVER_SHIFT;
 
 /// Pixels per line for each frame buffer modulo setting.
 pub const PIXELS_PER_LINE_MODULO: [u32; 8] = [320, 384, 512, 640, 1024, 320, 320, 320];
@@ -71,6 +93,31 @@ pub struct MadamStats {
     pub cel_skipped: u64,
     pub cel_unsupported: u64,
     pub last_unsupported_ccb: u32,
+    pub vdl_lines: u64,
+    pub vdl_vints: u64,
+}
+
+/// VDL walker state for the field currently being rendered.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VdlState {
+    /// Address of the next VDL entry to load.
+    pub next_entry: u32,
+    /// Address of the entry currently being displayed.
+    pub current_entry: u32,
+    /// Scanline within the field.
+    pub line: u32,
+    /// Lines remaining for the current entry (persist counter).
+    pub line_count: i32,
+    /// Persist length of the current entry.
+    pub persist: i32,
+    /// Bitmap base address for the current scanline.
+    pub bitmap: u32,
+    /// Latched display control word.
+    pub display_ctrl: u32,
+    /// Field parity, toggled at the start of every field.
+    pub field_parity: u8,
+    /// Vertical interrupt asserted on the current line.
+    pub vint: bool,
 }
 
 /// MADAM state.
@@ -88,6 +135,7 @@ pub struct Madam {
     pub background_color: u32,
     pub clut_bypass: bool,
     pub frame_counter: u64,
+    pub vdl: VdlState,
     pub framebuffer: Vec<u32>,
     pub stats: MadamStats,
 }
@@ -115,6 +163,7 @@ impl Madam {
             background_color: 0,
             clut_bypass: true,
             frame_counter: 0,
+            vdl: VdlState::default(),
             framebuffer: vec![0xFF00_0000; MAX_WIDTH * MAX_HEIGHT],
             stats: MadamStats::default(),
         }
@@ -138,6 +187,7 @@ impl Madam {
         self.display_bpp = 2;
         self.background_color = 0;
         self.clut_bypass = true;
+        self.vdl = VdlState::default();
         self.framebuffer.fill(0xFF00_0000);
         self.frame_counter = 0;
         self.stats = MadamStats::default();
@@ -198,78 +248,114 @@ impl Madam {
         0xFF00_0000 | (r << 16) | (g << 8) | b
     }
 
-    /// Walk the VDL and render one frame from VRAM.
+    /// Walk the VDL and render one field from VRAM.
+    ///
+    /// The walker advances one scanline at a time. An entry is loaded on
+    /// [`VDL_FORCE_LINE`] and then again when its persist counter expires, so
+    /// an entry with persist length N covers N scanlines (a zero persist still
+    /// displays one line). Optional color and display-control words take effect
+    /// on the line that loads them. The display control word's VI ON /
+    /// VI OFF 1 LINE bits gate the per-line vertical interrupt.
     pub fn render_frame(&mut self, vram: &[u8]) {
         let head = self.regs[(REG_VDL_HEAD / 4) as usize] & 0x00FF_FFFF;
-        let mut vdl = head;
-        let mut line = 0usize;
-        let mut visited = 0;
-        let bg = self.background_color;
-        self.framebuffer.fill(bg);
+        self.framebuffer.fill(self.background_color);
         self.stats.vdl_frames += 1;
+        self.vdl.next_entry = head;
+        self.vdl.line_count = 0;
+        self.vdl.persist = 0;
+        self.vdl.field_parity ^= 1;
 
-        while vdl != 0 && visited < 256 && line < MAX_HEIGHT {
-            visited += 1;
-            let cdw = Self::vram_read32(vram, vdl);
-            let mut bitmap = self.display_base;
-            if cdw & (1 << 16) != 0 {
-                bitmap = Self::vram_read32(vram, vdl + 4) & 0x00FF_FFFF;
+        for line in 0..NTSC_FIELD_LINES {
+            self.vdl.line = line;
+            if line == VDL_FORCE_LINE
+                || (line > VDL_FORCE_LINE && self.vdl.line_count <= 0 && self.vdl.next_entry != 0)
+            {
+                self.load_vdl_entry(vram);
             }
-            let mut next = Self::vram_read32(vram, vdl + 12) & 0x00FF_FFFF;
-            if cdw & (1 << 18) != 0 {
-                next = next.wrapping_add(vdl + 16);
-            }
-            let ctrl_words = (cdw >> 9) & 0x3F;
-            let persist = (cdw & 0x1FF) as usize;
-            let width = PIXELS_PER_LINE_MODULO[((cdw >> 23) & 7) as usize];
 
-            // Optional control words: CLUT entries, display control and
-            // background color. We keep the CLUT and the display control.
-            for i in 0..ctrl_words {
-                let cmd = Self::vram_read32(vram, vdl + 16 + i * 4);
-                match cmd >> 29 {
-                    0..=3 => {
-                        let addr = ((cmd >> 24) & 0x1F) as usize;
-                        if addr < PLUT_ENTRIES {
-                            let r = ((cmd >> 16) & 0xFF) as u16;
-                            let g = ((cmd >> 8) & 0xFF) as u16;
-                            let b = (cmd & 0xFF) as u16;
-                            self.plut[addr] = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-                        }
-                    }
-                    6 => {
-                        self.clut_bypass = cmd & (1 << 25) != 0;
-                    }
-                    7 => {
-                        let r = (cmd >> 16) & 0xFF;
-                        let g = (cmd >> 8) & 0xFF;
-                        let b = cmd & 0xFF;
-                        self.background_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                    }
-                    _ => {}
+            if line >= VDL_FORCE_LINE {
+                let vi_on = self.vdl.display_ctrl & VDL_VI_ON != 0;
+                let vi_off = self.vdl.display_ctrl & VDL_VI_OFF_1_LINE != 0;
+                self.vdl.vint = vi_on && !vi_off;
+                if self.vdl.vint {
+                    self.stats.vdl_vints += 1;
                 }
+                self.vdl.display_ctrl &= !VDL_VI_OFF_1_LINE;
+            } else {
+                self.vdl.vint = false;
             }
 
-            self.display_base = bitmap;
-            self.display_width = width;
-            self.display_bpp = if self.clut_bypass { 2 } else { 1 };
-            self.stats.vdl_entries += 1;
+            if (line as usize) < MAX_HEIGHT {
+                self.render_line(vram, self.vdl.bitmap, line as usize, self.display_width);
+            }
+            self.vdl.bitmap = self
+                .vdl
+                .bitmap
+                .wrapping_add(self.display_width * self.display_bpp);
+            if self.vdl.line_count > 0 {
+                self.vdl.line_count -= 1;
+            }
+            self.stats.vdl_lines += 1;
+        }
+        self.frame_counter += 1;
+    }
 
-            let lines = persist.max(1);
-            for _ in 0..lines {
-                if line >= MAX_HEIGHT {
-                    break;
+    /// Load and apply the VDL entry at `vdl.next_entry`.
+    fn load_vdl_entry(&mut self, vram: &[u8]) {
+        let vdl = self.vdl.next_entry;
+        if vdl == 0 {
+            return;
+        }
+        self.vdl.current_entry = vdl;
+        let cdw = Self::vram_read32(vram, vdl);
+        // Current frame buffer address override (bit 16). Without it the
+        // bitmap keeps advancing from the previous entry.
+        if cdw & (1 << 16) != 0 {
+            self.display_base = Self::vram_read32(vram, vdl + 4) & 0x00FF_FFFF;
+            self.vdl.bitmap = self.display_base;
+        }
+        let mut next = Self::vram_read32(vram, vdl + 12) & 0x00FF_FFFF;
+        if cdw & (1 << 18) != 0 {
+            next = next.wrapping_add(vdl + 16);
+        }
+        let ctrl_words = (cdw >> 9) & 0x3F;
+        let persist = (cdw & 0x1FF) as i32;
+        let width = PIXELS_PER_LINE_MODULO[((cdw >> 23) & 7) as usize];
+
+        // Optional control words: CLUT entries, display control and
+        // background color.
+        for i in 0..ctrl_words {
+            let cmd = Self::vram_read32(vram, vdl + 16 + i * 4);
+            match cmd >> 29 {
+                0..=3 => {
+                    let addr = ((cmd >> 24) & 0x1F) as usize;
+                    if addr < PLUT_ENTRIES {
+                        let r = ((cmd >> 16) & 0xFF) as u16;
+                        let g = ((cmd >> 8) & 0xFF) as u16;
+                        let b = (cmd & 0xFF) as u16;
+                        self.plut[addr] = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                    }
                 }
-                self.render_line(vram, bitmap, line, width);
-                bitmap = bitmap.wrapping_add(width * self.display_bpp);
-                line += 1;
+                6 => {
+                    self.vdl.display_ctrl = cmd;
+                    self.clut_bypass = cmd & VDL_CLUT_BYPASS != 0;
+                }
+                7 => {
+                    let r = (cmd >> 16) & 0xFF;
+                    let g = (cmd >> 8) & 0xFF;
+                    let b = cmd & 0xFF;
+                    self.background_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+                _ => {}
             }
-            vdl = next;
         }
 
-        // Unrendered lines stay at the background color.
-        let _ = bg;
-        self.frame_counter += 1;
+        self.display_width = width;
+        self.display_bpp = if self.clut_bypass { 2 } else { 1 };
+        self.vdl.persist = persist;
+        self.vdl.line_count = persist;
+        self.vdl.next_entry = next;
+        self.stats.vdl_entries += 1;
     }
 
     fn render_line(&mut self, vram: &[u8], bitmap: u32, line: usize, width: u32) {
@@ -367,7 +453,7 @@ impl Madam {
             if flags & CCB_SKIP != 0 {
                 self.stats.cel_skipped += 1;
             } else {
-                self.blit_cel(vram, source, pre0, pre1, x, y, hdx, hdy, vdx, vdy);
+                self.blit_cel(vram, source, pre0, pre1, flags, x, y, hdx, hdy, vdx, vdy);
             }
 
             ccb = next;
@@ -385,6 +471,7 @@ impl Madam {
         source: u32,
         pre0: u32,
         pre1: u32,
+        flags: u32,
         x: i32,
         y: i32,
         hdx: i32,
@@ -451,6 +538,17 @@ impl Madam {
                     continue;
                 }
                 let color = self.cel_pixel(ram, source, src_stride, bpp, sx, sy);
+                // Black (RGB15 0) is the transparent key unless the CCoB
+                // sets CCB_BGND. The test uses the decoded color before the
+                // projector's overlay P-mode is applied.
+                if flags & CCB_BGND == 0 && color & 0x7FFF == 0 {
+                    continue;
+                }
+                let color = match flags & CCB_POVER_MASK {
+                    PMODE_ZERO => color & 0x7FFF,
+                    PMODE_ONE => color | 0x8000,
+                    _ => color,
+                };
                 let argb = Madam::rgb555_to_argb(color);
                 let row_off = dy_abs as usize * MAX_WIDTH + dx_abs as usize;
                 self.framebuffer[row_off] = argb;
@@ -530,8 +628,109 @@ mod tests {
         m.poke(REG_VDL_HEAD, 0x40);
         m.render_frame(&vram);
         assert_eq!(m.stats.vdl_frames, 1);
-        assert_eq!(m.framebuffer[0], 0xFFFF_0000);
-        assert_eq!(m.framebuffer[1], 0xFF00_FF00);
+        let row = VDL_FORCE_LINE as usize * MAX_WIDTH;
+        assert_eq!(m.framebuffer[row], 0xFFFF_0000);
+        assert_eq!(m.framebuffer[row + 1], 0xFF00_FF00);
+    }
+
+    fn write_vdl_entry(vram: &mut [u8], addr: usize, cdw: u32, bitmap: u32, next: u32) {
+        for (i, w) in [cdw, bitmap, 0, next].iter().enumerate() {
+            let a = addr + i * 4;
+            vram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn vdl_entry_lasts_persist_lines() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x2000];
+        // Every pixel is red, except the second entry's bitmap which is green.
+        for i in (0..vram.len()).step_by(2) {
+            vram[i..i + 2].copy_from_slice(&0x7C00u16.to_be_bytes());
+        }
+        for i in (0x1000..0x1400).step_by(2) {
+            vram[i..i + 2].copy_from_slice(&0x03E0u16.to_be_bytes());
+        }
+        // Entry A (persist 1) then entry B (persist 1).
+        write_vdl_entry(&mut vram, 0x40, 1 | (1 << 16), 0x100, 0x60);
+        write_vdl_entry(&mut vram, 0x60, 1 | (1 << 16), 0x1000, 0);
+        m.poke(REG_VDL_HEAD, 0x40);
+        m.render_frame(&vram);
+        // A loads on line 5 and covers line 5 only; B loads on line 6.
+        assert_eq!(m.framebuffer[5 * MAX_WIDTH], 0xFFFF_0000);
+        assert_eq!(m.framebuffer[6 * MAX_WIDTH], 0xFF00_FF00);
+        assert_eq!(m.framebuffer[7 * MAX_WIDTH], 0xFF00_FF00);
+        assert_eq!(m.vdl.line_count, 0);
+    }
+
+    #[test]
+    fn vdl_display_mode_changes_on_entry_line() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x2000];
+        for i in (0..vram.len()).step_by(2) {
+            vram[i..i + 2].copy_from_slice(&0x7C00u16.to_be_bytes());
+        }
+        m.plut[0] = 0x03E0; // CLUT index 0 is green.
+        vram[0x1000] = 0; // 8 bpp index 0 at entry B's bitmap.
+                          // Entry A: 16 bpp direct (no display control word).
+        write_vdl_entry(&mut vram, 0x40, 1 | (1 << 16), 0x100, 0x60);
+        // Entry B: one optional display control word with CLUT bypass clear.
+        write_vdl_entry(&mut vram, 0x60, 1 | (1 << 16) | (1 << 9), 0x1000, 0);
+        vram[0x70..0x74].copy_from_slice(&(6u32 << 29).to_be_bytes());
+        m.poke(REG_VDL_HEAD, 0x40);
+        m.render_frame(&vram);
+        // A covers line 5 in 16 bpp; B switches to 8 bpp CLUT on line 6.
+        assert_eq!(m.framebuffer[5 * MAX_WIDTH], 0xFFFF_0000);
+        assert_eq!(m.framebuffer[6 * MAX_WIDTH], 0xFF00_FF00);
+        assert!(!m.clut_bypass);
+        assert_eq!(m.display_bpp, 1);
+    }
+
+    #[test]
+    fn vdl_field_progression_restarts_walker() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x1000];
+        write_vdl_entry(&mut vram, 0x40, 100 | (1 << 16), 0x100, 0);
+        vram[0x100..0x102].copy_from_slice(&0x7C00u16.to_be_bytes());
+        m.poke(REG_VDL_HEAD, 0x40);
+        m.render_frame(&vram);
+        assert_eq!(m.vdl.field_parity, 1);
+        assert_eq!(m.stats.vdl_frames, 1);
+        assert_eq!(m.stats.vdl_entries, 1);
+        assert_eq!(m.stats.vdl_lines, NTSC_FIELD_LINES as u64);
+        assert_eq!(m.framebuffer[5 * MAX_WIDTH], 0xFFFF_0000);
+        m.render_frame(&vram);
+        assert_eq!(m.vdl.field_parity, 0);
+        assert_eq!(m.stats.vdl_frames, 2);
+        assert_eq!(m.stats.vdl_entries, 2);
+        assert_eq!(m.framebuffer[5 * MAX_WIDTH], 0xFFFF_0000);
+    }
+
+    #[test]
+    fn vdl_vint_gating_from_display_control() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x1000];
+        // One long entry with a display control word: VI ON, and VI off for
+        // the first line only.
+        write_vdl_entry(&mut vram, 0x40, 200 | (1 << 9), 0, 0);
+        let ctrl = (6u32 << 29) | VDL_VI_ON | VDL_VI_OFF_1_LINE;
+        vram[0x50..0x54].copy_from_slice(&ctrl.to_be_bytes());
+        m.poke(REG_VDL_HEAD, 0x40);
+        m.render_frame(&vram);
+        // Lines 5..262 are 258 interrupt opportunities; line 5 is suppressed.
+        assert_eq!(m.stats.vdl_vints, 257);
+        assert_eq!(m.vdl.display_ctrl & VDL_VI_OFF_1_LINE, 0);
+        assert!(m.vdl.vint);
+
+        // Without VI ON no interrupt is asserted.
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x1000];
+        write_vdl_entry(&mut vram, 0x40, 200 | (1 << 9), 0, 0);
+        vram[0x50..0x54].copy_from_slice(&(6u32 << 29).to_be_bytes());
+        m.poke(REG_VDL_HEAD, 0x40);
+        m.render_frame(&vram);
+        assert_eq!(m.stats.vdl_vints, 0);
+        assert!(!m.vdl.vint);
     }
 
     #[test]
@@ -588,5 +787,71 @@ mod tests {
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut vram);
         assert_eq!(m.stats.cel_count, 1);
+    }
+
+    fn write_cel(ram: &mut [u8], flags: u32, source: u32, pre0: u32, pre1: u32) {
+        let words = [flags, 0, source, 0, 0, 0, pre0, pre1];
+        for (i, w) in words.iter().enumerate() {
+            let a = 0x200 + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn cel_black_pixels_are_transparent_unless_bgnd() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // 1x1 16 bpp black cel source.
+        ram[0x400..0x402].copy_from_slice(&0x0000u16.to_be_bytes());
+        m.framebuffer[0] = 0xFFFF_FFFF;
+        write_cel(&mut ram, CCB_LAST | CCB_CCBPRE | CCB_SPABS, 0x400, 6, 0);
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // Black without CCB_BGND is the transparent key: nothing is written.
+        assert_eq!(m.framebuffer[0], 0xFFFF_FFFF);
+
+        m.framebuffer[0] = 0xFFFF_FFFF;
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_BGND,
+            0x400,
+            6,
+            0,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // With CCB_BGND black is opaque.
+        assert_eq!(m.framebuffer[0], 0xFF00_0000);
+    }
+
+    #[test]
+    fn cel_overlay_pmode_controls_high_bit() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x001Fu16.to_be_bytes());
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS | PMODE_ONE,
+            0x400,
+            6,
+            0,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // PMODE_ONE forces the projector's high (P-mode) bit.
+        assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x801F);
+
+        ram[0x400..0x402].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS | PMODE_ZERO,
+            0x400,
+            6,
+            0,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // PMODE_ZERO clears it.
+        assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x7FFF);
     }
 }
