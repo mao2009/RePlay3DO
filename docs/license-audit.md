@@ -1,6 +1,6 @@
 # License and Code Provenance Audit
 
-RePlay3DO `v0.1.0-alpha.1`, audited through round 5 (2026-12-22).
+RePlay3DO `v0.1.0-alpha.1`, audited through round 8 (2026-12-22).
 Round-5 start HEAD: `15646fd`. Review SHA: `af7a1a8`. This document is
 committed after the review SHA, so the final HEAD is the commit containing it.
 The first inventory was taken at `27e0b39`; it was re-run at `3887490` and again
@@ -433,11 +433,11 @@ for human review, not a proof of copying or independence.
 |---|---|
 | Reference C files | 23 (`opera-libretro/libopera/*.c`) |
 | Candidate Rust files compared | 27 of 27 (100% of `crates/**/*.rs`) |
-| Candidate code lines compared | 10,103 |
+| Candidate physical lines compared | 10,103 |
 | Structural containment >= 0.30 (flagged) | 1 file |
 | Raw containment >= 0.30 | 0 files |
 | Highest raw containment | 0.019 (`cdrom.rs` vs `opera_bios.c`) |
-| Highest structural containment | 0.600 (`replay3do-cpu/src/lib.rs` vs `opera_arm.c`, manually dismissed: a 15-line module/re-export file; raw score 0.000, the match is generic declaration structure) |
+| Highest structural containment | 0.600 (`replay3do-cpu/src/lib.rs` vs `opera_arm.c`, manually dismissed: a 12-line module/re-export file; raw score 0.000, the match is generic declaration structure) |
 | Main CPU implementation (`arm.rs`) | 0.020 structure, 0.000 raw vs `opera_arm.c` |
 | Main CD-ROM implementation (`cdrom.rs`) | 0.028 structure, 0.019 raw |
 | MADAM (`madam/lib.rs`) | 0.024 structure, 0.003 raw |
