@@ -43,7 +43,7 @@ PC-set comparison, save-state RAM comparison) is documented in
 | H | CLI / MCP / libretro | MCP peek path, sandbox confinement |
 | I | Analyzer / knowledge | 4 analyzers run; knowledge base entries added |
 | J | Game boot / diff verification | Not reached; Opera reference proven to load OS |
-| K | Integration / regression | 70 tests pass |
+| K | Integration / regression | 77 tests pass |
 | L | Independent review | Final round-3 review |
 
 ## Agent usage
@@ -61,7 +61,7 @@ PC-set comparison, save-state RAM comparison) is documented in
 |---|---|
 | `cargo build --workspace` | PASS |
 | `cargo build --release --workspace` | PASS |
-| `cargo test --workspace` | PASS (70 tests) |
+| `cargo test --workspace` | PASS (77 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
 | Android aarch64 libretro | Link failure (no NDK) - `BLOCKED_ENVIRONMENT` |

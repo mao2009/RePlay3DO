@@ -46,6 +46,7 @@ class.
 |---|---|---|---|
 | KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
 | KI-023 | Low | Save state | A crafted state can still request a large allocation from a length prefix; serde's cautious size hint and the 64 MiB input cap bound it, but it has not been fuzzed. |
+| KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
 | KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and initializes hardware, but stays in Boot ROM delay/fill loops where Opera reaches the DRAM CD/XBUS routines. The first true divergence is not isolated yet. |
 | KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; CD-ROM command handling is therefore unexercised by real boot code. |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |

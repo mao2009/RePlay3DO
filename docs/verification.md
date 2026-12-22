@@ -251,5 +251,27 @@ reference loads the disc OS. RePlay3DO does not yet.
 
 ### Quality gates (round 3)
 
-Build, release build, 70 tests, fmt, clippy (warnings only), CLI/MCP smoke tests,
+Build, release build, 77 tests, fmt, clippy (warnings only), CLI/MCP smoke tests,
 libretro build, Analyzer runs and copyright/license checks - see the final report.
+
+### Independent review of the round-3 candidate
+
+| Field | Value |
+|---|---|
+| Reviewer | `reviewer` subagent (separate session/context), model SubQ Savant 1.4 Free (`subq-savant-1.4-free`, opencode-go) |
+| Review SHA | `3a8f2d0` (base `ce2f142`) |
+| Result | OK with notes, 0 MERGE_BLOCKER, 7 P2 notes |
+
+| ID | Note | Disposition |
+|---|---|---|
+| F1 | Live VCNT/HCNT invisible to byte/halfword reads | FIXED (sub-word reads use the live counters) |
+| F2 | VINT1 stored but never compared | FIXED (both VINT registers raise the interrupt) |
+| F3 | ROM byte/halfword decode missing after overlay; `rom_word` could panic at a bank end | FIXED (ROM window decoded for all widths; bounds-safe) |
+| F4 | No tests for the new boot-critical paths | FIXED (fetch cost, ROM sub-word, DMA bound, VINT0/1, MSYSBITS reset) |
+| F5 | Huge guest DMA length could stall the emulator | FIXED (loop bounded by the writable region) |
+| F6 | MSYSBITS hardcoded, not tied to bus sizes | FIXED (DeviceBus sets it from DRAM/VRAM sizes; reset test) |
+| F7 | ZMD selection is not restored when the saved tray is open | FOLLOW_UP (recorded as KI-026) |
+
+The reviewer had no shell, so it could not run the tests or read the committed
+diff; its claims were checked against the code by the Supervisor. The fixes were
+covered by the test suite and not re-reviewed (over-review prevention).

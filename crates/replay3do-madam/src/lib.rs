@@ -507,6 +507,13 @@ mod tests {
     }
 
     #[test]
+    fn memory_size_bits_survive_reset() {
+        let mut m = Madam::new();
+        m.reset();
+        assert_eq!(m.peek(REG_MSYSBITS), 0x21);
+    }
+
+    #[test]
     fn vdl_renders_16bpp_line() {
         let mut m = Madam::new();
         let mut vram = vec![0u8; 0x1000];

@@ -281,8 +281,9 @@ impl Clio {
         while self.hcnt >= self.cycles_per_line {
             self.hcnt -= self.cycles_per_line;
             self.vcnt = (self.vcnt + 1) % self.lines_per_field.max(1);
-            let vint = (self.reg(REG_VINT0) & VINT_MASK) as u16;
-            if self.vcnt == vint {
+            let vint0 = (self.reg(REG_VINT0) & VINT_MASK) as u16;
+            let vint1 = (self.reg(REG_VINT1) & VINT_MASK) as u16;
+            if self.vcnt == vint0 || self.vcnt == vint1 {
                 self.raise_vdl_interrupt();
             }
         }
@@ -367,6 +368,26 @@ mod tests {
         );
         // A plain write does not request a reset.
         assert_eq!(c.poke(REG_CSTAT, 0), ClioEvent::None);
+    }
+
+    #[test]
+    fn scanline_counters_are_live() {
+        let mut c = Clio::new();
+        c.tick(c.cycles_per_line);
+        assert_eq!(c.peek(REG_VCNT) & VCNT_MASK, 1);
+        assert_eq!(c.peek(REG_HCNT), 0);
+        c.tick(c.cycles_per_line / 2);
+        assert_eq!(c.peek(REG_HCNT), c.cycles_per_line / 2);
+    }
+
+    #[test]
+    fn both_vint_registers_raise_the_interrupt() {
+        for reg in [REG_VINT0, REG_VINT1] {
+            let mut c = Clio::new();
+            c.poke(reg, 2);
+            c.tick(c.cycles_per_line * 3);
+            assert!(c.reg(REG_INT0_PENDING) & INT_VDL != 0, "register {reg:#x}");
+        }
     }
 
     #[test]

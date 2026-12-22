@@ -84,11 +84,16 @@ impl DeviceBus {
         let mut rom = vec![0u8; ROM_SIZE];
         let n = bios.data.len().min(ROM_SIZE);
         rom[..n].copy_from_slice(&bios.data[..n]);
+        let mut madam = Madam::new();
+        madam.set_memory_config(
+            (DRAM_SIZE / 1_048_576) as u32,
+            (VRAM_SIZE / 1_048_576) as u32,
+        );
         Self {
             ram: vec![0; RAM_SIZE],
             rom,
             nvram,
-            madam: Madam::new(),
+            madam,
             clio: Clio::new(),
             input: InputState::new(),
             media,
@@ -168,8 +173,10 @@ impl DeviceBus {
         let index = (addr as usize) & 0x000F_FFFF;
         let base = bank * 0x0010_0000;
         let a = base + index;
-        let s = &self.rom[a..a + 4];
-        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        match self.rom.get(a..a + 4) {
+            Some(s) => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+            None => 0,
+        }
     }
 
     fn ram_word(&self, addr: u32) -> u32 {
@@ -258,9 +265,15 @@ impl DeviceBus {
         if length < 0 {
             return;
         }
-        let mut remaining = (length as u32).wrapping_add(4);
+        let max_words = if (target as usize) < self.ram.len() {
+            ((self.ram.len() - target as usize) / 4) as u32
+        } else {
+            0
+        };
+        let words = (length as u32).wrapping_add(4) / 4;
+        let words = words.min(max_words);
         let mut addr = target;
-        while remaining >= 4 {
+        for _ in 0..words {
             let b3 = self.cdrom.read_data_byte(&mut self.media) as u8;
             let b2 = self.cdrom.read_data_byte(&mut self.media) as u8;
             let b1 = self.cdrom.read_data_byte(&mut self.media) as u8;
@@ -273,7 +286,6 @@ impl DeviceBus {
                 self.ram[a + 3] = b0;
             }
             addr = addr.wrapping_add(4);
-            remaining -= 4;
         }
         self.madam.poke(0x544, 0xFFFF_FFFC);
         self.clio.regs[(0x400 / 4) as usize] |= 0x80;
@@ -367,6 +379,10 @@ impl Bus for DeviceBus {
             return self.nvram.read(i) as u32;
         }
         match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr & !3);
+                (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+            }
             0x032 => self.input.read(addr - SPORT_BASE) & 0xFF,
             0x033 => {
                 let w = self.madam.peek(addr - MADAM_BASE & !3);
@@ -379,7 +395,11 @@ impl Bus for DeviceBus {
                 } else if (0x500..0x600).contains(&off) {
                     self.cdrom.read(off & !3, &mut self.media) & 0xFF
                 } else {
-                    let w = self.clio.peek_raw(off & !3);
+                    let w = if matches!(off & !3, 0x30 | 0x34) {
+                        self.clio.peek(off & !3)
+                    } else {
+                        self.clio.peek_raw(off & !3)
+                    };
                     (w >> ((3 - (addr & 3)) * 8)) & 0xFF
                 }
             }
@@ -401,6 +421,10 @@ impl Bus for DeviceBus {
             return self.nvram.read(i) as u32;
         }
         match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr & !3);
+                (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+            }
             0x032 => self.input.read(addr - SPORT_BASE) & 0xFFFF,
             0x033 => {
                 let w = self.madam.peek(addr - MADAM_BASE & !3);
@@ -415,7 +439,11 @@ impl Bus for DeviceBus {
                 } else if (0x500..0x600).contains(&off) {
                     self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
                 } else {
-                    let w = self.clio.peek_raw(off & !3);
+                    let w = if matches!(off & !3, 0x30 | 0x34) {
+                        self.clio.peek(off & !3)
+                    } else {
+                        self.clio.peek_raw(off & !3)
+                    };
                     (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
                 }
             }
@@ -589,6 +617,43 @@ mod tests {
         assert_eq!(b.cdrom.queued_bytes(), before, "peek must not pop");
         let _ = b.read8(CLIO_BASE + 0x580);
         assert_eq!(b.cdrom.queued_bytes(), before - 1);
+    }
+
+    #[test]
+    fn fetch_cost_depends_on_the_region() {
+        let mut b = bus();
+        assert_eq!(b.fetch_cycles(0), 17, "ROM fetch while overlay is on");
+        b.write32(0x1000, 0);
+        assert!(!b.rom_overlay);
+        assert_eq!(b.fetch_cycles(0x1000), 1, "DRAM fetch");
+        assert_eq!(b.fetch_cycles(0x0300_0000), 17, "ROM window fetch");
+    }
+
+    #[test]
+    fn rom_sub_word_reads_after_overlay() {
+        let mut b = bus();
+        b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        b.rom_overlay = false;
+        assert_eq!(b.read8(0x0300_0000), 0x11);
+        assert_eq!(b.read8(0x0300_0001), 0x22);
+        assert_eq!(b.read16(0x0300_0002), 0x3344);
+    }
+
+    #[test]
+    fn rom_word_at_the_end_of_a_bank_does_not_panic() {
+        let mut b = bus();
+        b.clio.regs[(0x84 / 4) as usize] |= 0x04; // select ROM bank 1
+        let _ = b.peek8(0x030F_FFFF);
+        let _ = b.read32(0x030F_FFFF);
+    }
+
+    #[test]
+    fn xbus_dma_with_a_huge_length_is_bounded() {
+        let mut b = bus();
+        b.madam.poke(0x540, 0xFFFF_FFFF); // target outside RAM
+        b.madam.poke(0x544, 0x7FFF_FFFF); // huge length
+        b.xbus_dma();
+        assert_eq!(b.clio.regs[(0x400 / 4) as usize] & 0x80, 0x80);
     }
 
     #[test]
