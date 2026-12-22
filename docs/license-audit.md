@@ -414,3 +414,62 @@ listed project author and was missing from the credits; he is now credited in
 
 Remaining administrative step: a LICENSE file and `license` fields can only be
 added after the Owner's decision.
+
+## 14. Round 8 audit (measured)
+
+### 14.1 Comparison tooling
+
+No ScanCode, REUSE, Tree-sitter, PMD CPD or jscpd is installed in this
+environment. A minimal local token-ngram comparator was written for this audit
+(`scripts/code-similarity.py`): comments and strings are removed, identifiers
+are lowercased (`raw` mode) or replaced by `ID`/`NUM` with keywords kept
+(`structure` mode), and containment of the candidate's 8-gram (structure) and
+10-gram (raw) sets in each reference file is measured. This is a screening tool
+for human review, not a proof of copying or independence.
+
+### 14.2 Measured coverage
+
+| Metric | Value |
+|---|---|
+| Reference C files | 23 (`opera-libretro/libopera/*.c`) |
+| Candidate Rust files compared | 27 of 27 (100% of `crates/**/*.rs`) |
+| Candidate code lines compared | 10,103 |
+| Structural containment >= 0.30 (flagged) | 1 file |
+| Raw containment >= 0.30 | 0 files |
+| Highest raw containment | 0.019 (`cdrom.rs` vs `opera_bios.c`) |
+| Highest structural containment | 0.600 (`replay3do-cpu/src/lib.rs` vs `opera_arm.c`, manually dismissed: a 15-line module/re-export file; raw score 0.000, the match is generic declaration structure) |
+| Main CPU implementation (`arm.rs`) | 0.020 structure, 0.000 raw vs `opera_arm.c` |
+| Main CD-ROM implementation (`cdrom.rs`) | 0.028 structure, 0.019 raw |
+| MADAM (`madam/lib.rs`) | 0.024 structure, 0.003 raw |
+
+Full per-file results: `docs/code-similarity.json`.
+
+Limitations: 5DO is distributed as a binary (no C# source compared); 4DO's
+mirror exists but was only used for license inspection; the comparator cannot
+detect reordered or renamed translations that change n-grams heavily, so the
+low scores are supporting evidence, not proof.
+
+### 14.3 4DO license
+
+`https://github.com/hayate891/fourdo` was cloned as a mirror of 4DO. It has no
+LICENSE file; the `FreeDOCore` sources carry the FreeDO header (`www.freedo.org`).
+The official 4DO license text is therefore **not verified**:
+`PENDING_PROVENANCE` / `LEGAL_REVIEW_REQUIRED`. 4DO source was not used in
+RePlay3DO.
+
+### 14.4 license-analyzer-rs
+
+`https://github.com/mao2009/license-analyzer-rs` was cloned at `1924118`. It
+contains only a LICENSE file (MIT) and no implementation, so it is **not
+usable** and was not used. Required capabilities recorded for it: cross-language
+similarity, provenance ledger, constant provenance, development-process audit,
+additional license terms, external vs bundled ROM distinction, missing
+dependency license texts, artifact audit, audit coverage, and separation of
+legal from technical judgement.
+
+### 14.5 MIT verdict
+
+Unchanged: **`MIT_ADOPTION_PENDING_LEGAL_REVIEW`**. The measured similarity
+results support technical independence (no high raw similarity, one structural
+false positive), but they do not resolve the FreeDO/Opera knowledge-clause
+question, which is legal.

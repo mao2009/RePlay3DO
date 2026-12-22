@@ -90,6 +90,9 @@ pub struct Cdrom {
     pub last_command: u8,
     pub command_name: String,
     pub disc_id: DiscId,
+    /// True when the last data read failed (distinguishes an error from
+    /// legitimate zero data, which is also reported through STATUS_ERROR).
+    pub last_read_error: bool,
     packet: Vec<u8>,
     out: VecDeque<u8>,
     response: VecDeque<u8>,
@@ -118,6 +121,7 @@ impl Cdrom {
             last_command: 0,
             command_name: String::new(),
             disc_id: DiscId::default(),
+            last_read_error: false,
             packet: Vec::with_capacity(PACKET_LEN),
             out: VecDeque::new(),
             response: VecDeque::new(),
@@ -151,6 +155,8 @@ impl Cdrom {
         self.status |= STATUS_MEDIA_CHANGED;
         self.interrupt_pending = true;
         self.disc_id = DiscId::default();
+        self.disc_leadout = 0;
+        self.last_read_error = false;
         self.stats.disc_changes += 1;
     }
 
@@ -247,6 +253,7 @@ impl Cdrom {
         let mut buf = [0u8; SECTOR_SIZE as usize];
         match media.read_sector(self.current_lba, &mut buf) {
             Ok(true) => {
+                self.last_read_error = false;
                 self.out.extend(buf.iter().copied());
                 self.current_lba = self.current_lba.wrapping_add(1);
                 self.pending_sectors -= 1;
@@ -256,6 +263,7 @@ impl Cdrom {
             Ok(false) | Err(_) => {
                 self.pending_sectors = 0;
                 self.status |= STATUS_ERROR;
+                self.last_read_error = true;
                 self.stats.read_errors += 1;
                 false
             }
@@ -644,6 +652,11 @@ mod tests {
         assert!(cd.status & STATUS_ERROR != 0);
         assert_eq!(cd.pending_sectors, 0);
         assert_eq!(cd.stats.read_errors, 1);
+        assert!(cd.last_read_error);
+        // A valid read of zero data must not be reported as an error.
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x00, 0, 0, 1]);
+        assert_eq!(cd.read_data_byte(&mut media), 0);
+        assert!(!cd.last_read_error);
     }
 
     #[test]

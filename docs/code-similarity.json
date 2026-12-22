@@ -1,0 +1,218 @@
+[
+  {
+    "file": "crates/replay3do-cpu/src/lib.rs",
+    "lines": 12,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.6,
+    "struct_ref": "opera_arm.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/lib.rs",
+    "lines": 34,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.2308,
+    "struct_ref": "opera_arm.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/bios.rs",
+    "lines": 85,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0337,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/cdrom.rs",
+    "lines": 675,
+    "raw_score": 0.0193,
+    "raw_ref": "opera_bios.c",
+    "struct_score": 0.0275,
+    "struct_ref": "opera_bios.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/chd.rs",
+    "lines": 112,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.027,
+    "struct_ref": "opera_arm.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/lib.rs",
+    "lines": 287,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0249,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-madam/src/lib.rs",
+    "lines": 593,
+    "raw_score": 0.003,
+    "raw_ref": "opera_arm.c",
+    "struct_score": 0.0244,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/input.rs",
+    "lines": 86,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0235,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-libretro/src/lib.rs",
+    "lines": 891,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0223,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/iso.rs",
+    "lines": 98,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0214,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-cpu/src/arm.rs",
+    "lines": 1412,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0201,
+    "struct_ref": "opera_arm.c"
+  },
+  {
+    "file": "crates/replay3do-dsp/src/lib.rs",
+    "lines": 565,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0197,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-test/tests/integration.rs",
+    "lines": 319,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0175,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/zmd.rs",
+    "lines": 277,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0174,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/cue.rs",
+    "lines": 340,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0172,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/swap.rs",
+    "lines": 399,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0152,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-clio/src/lib.rs",
+    "lines": 417,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.011,
+    "struct_ref": "opera_clio.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/savestate.rs",
+    "lines": 186,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0104,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-gui/src/main.rs",
+    "lines": 337,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0103,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/nvram.rs",
+    "lines": 86,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.01,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-cli/src/main.rs",
+    "lines": 742,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0098,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/machine.rs",
+    "lines": 590,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0087,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-core/src/bus.rs",
+    "lines": 765,
+    "raw_score": 0.001,
+    "raw_ref": "opera_arm.c",
+    "struct_score": 0.0066,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-mcp/src/lib.rs",
+    "lines": 595,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0061,
+    "struct_ref": "opera_cdrom.c"
+  },
+  {
+    "file": "crates/replay3do-media/src/m3u.rs",
+    "lines": 45,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0039,
+    "struct_ref": "opera_madam.c"
+  },
+  {
+    "file": "crates/replay3do-cpu/src/bus.rs",
+    "lines": 99,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0,
+    "struct_ref": "opera_3do.c"
+  },
+  {
+    "file": "crates/replay3do-test/src/lib.rs",
+    "lines": 56,
+    "raw_score": 0.0,
+    "raw_ref": "opera_3do.c",
+    "struct_score": 0.0,
+    "struct_ref": "opera_3do.c"
+  }
+]

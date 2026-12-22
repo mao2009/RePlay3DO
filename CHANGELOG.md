@@ -115,6 +115,14 @@ emulator.
 * License: round-7 deep audit with independent license and provenance reviews;
   MIT verdict `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; trapexit credit added.
 
+### Round 8 (full-code similarity measurement and audit)
+
+* Local cross-language token-similarity comparator and measured coverage.
+* 4DO mirror inspected (no LICENSE file) and license-analyzer-rs checked
+  (no implementation).
+* CD-ROM: disc change clears leadout/disc id/error; read failure is
+  distinguishable from valid zero data.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction
