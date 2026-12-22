@@ -242,6 +242,25 @@ impl DeviceBus {
         self.ram[a..a + 4].copy_from_slice(&value.to_be_bytes());
     }
 
+    /// Write a MADAM register with the reference's read-only semantics.
+    ///
+    /// MADAM `ID` and `MSYSBITS` are read-only in hardware. The reference
+    /// prints writes to `ID` on the host console (the in-disc OS uses it as a
+    /// debug sink) and ignores writes to `MSYSBITS`; neither is stored.
+    fn madam_write(&mut self, off: u32, value: u32) {
+        let off = off & !3;
+        match off {
+            replay3do_madam::REG_ID | replay3do_madam::REG_MSYSBITS => {}
+            _ => {
+                self.madam.poke(off, value);
+                if off == REG_SPRSTRT {
+                    let Self { madam, ram, .. } = self;
+                    madam.run_pending_cel(&mut ram[..RAM_SIZE]);
+                }
+            }
+        }
+    }
+
     fn nvram_index(addr: u32) -> Option<usize> {
         if (NVRAM_BASE..NVRAM_BASE + 0x40_000).contains(&addr) {
             Some((((addr - NVRAM_BASE) >> 2) as usize) & (NVRAM_SIZE - 1))
@@ -408,12 +427,7 @@ impl DeviceBus {
             }
             0x033 => {
                 self.stats.madam_writes += 1;
-                let off = addr - MADAM_BASE;
-                self.madam.poke(off, value);
-                if off == REG_SPRSTRT {
-                    let Self { madam, ram, .. } = self;
-                    madam.run_pending_cel(&mut ram[..RAM_SIZE]);
-                }
+                self.madam_write(addr - MADAM_BASE, value);
             }
             0x034 => {
                 self.stats.clio_writes += 1;
@@ -483,11 +497,9 @@ impl Bus for DeviceBus {
                         self.cdrom.read(off & !3, &mut self.media) & 0xFF
                     }
                     _ => {
-                        let w = if matches!(off & !3, 0x30 | 0x34) {
-                            self.clio.peek(off & !3)
-                        } else {
-                            self.clio.peek_raw(off & !3)
-                        };
+                        // Use the live register view for every CLIO offset so
+                        // sub-word reads agree with word reads.
+                        let w = self.clio.peek(off & !3);
                         (w >> ((3 - (addr & 3)) * 8)) & 0xFF
                     }
                 }
@@ -529,11 +541,7 @@ impl Bus for DeviceBus {
                         self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
                     }
                     _ => {
-                        let w = if matches!(off & !3, 0x30 | 0x34) {
-                            self.clio.peek(off & !3)
-                        } else {
-                            self.clio.peek_raw(off & !3)
-                        };
+                        let w = self.clio.peek(off & !3);
                         (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
                     }
                 }
@@ -567,7 +575,7 @@ impl Bus for DeviceBus {
                 let shift = (3 - (addr & 3)) * 8;
                 let old = self.madam.peek(off & !3);
                 let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-                self.madam.poke(off & !3, new);
+                self.madam_write(off, new);
             }
             0x034 => {
                 let off = addr - CLIO_BASE;
@@ -606,7 +614,7 @@ impl Bus for DeviceBus {
                 let shift = if addr & 2 == 0 { 16 } else { 0 };
                 let old = self.madam.peek(off & !3);
                 let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
-                self.madam.poke(off & !3, new);
+                self.madam_write(off, new);
             }
             0x034 => {
                 let off = addr - CLIO_BASE;
@@ -948,6 +956,59 @@ mod tests {
             CLIO_XBUS_DMA_DONE
         );
         assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
+    }
+
+    #[test]
+    fn xbus_dma_enable_write_ors_with_other_channels() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        // Two words, with another DMA channel enabled first: no XBUS
+        // transfer happens until the XBUS bit is written.
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        b.write32(CLIO_BASE + 0x304, 0x4000_0000);
+        assert_eq!(b.clio.regs[(0x304 / 4) as usize], 0x4000_0000);
+        assert_eq!(b.stats.xbus_dmas, 0);
+        // Enabling XBUS ORs into the register and runs the transfer.
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE);
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize],
+            0x4000_0000,
+            "the XBUS bit is acknowledged, the other channel stays enabled"
+        );
+        assert_eq!(&b.ram[0x1000..0x1008], &image[..8]);
+        assert_eq!(b.stats.xbus_dmas, 1);
+    }
+
+    #[test]
+    fn xbus_dma_clear_register_disables_channels() {
+        let mut b = bus();
+        b.write32(CLIO_BASE + 0x304, 0x4000_0000);
+        b.write32(CLIO_BASE + 0x308, 0x4000_0000);
+        assert_eq!(b.clio.regs[(0x304 / 4) as usize], 0);
+    }
+
+    #[test]
+    fn madam_id_and_msysbits_writes_are_ignored() {
+        let mut b = bus();
+        let id = b.read32(MADAM_BASE);
+        let msys = b.read32(MADAM_BASE + 4);
+        b.write32(MADAM_BASE, 0x41); // debug character sink in the OS
+        b.write32(MADAM_BASE + 4, 0x99);
+        b.write8(MADAM_BASE + 3, 0x7F);
+        assert_eq!(b.read32(MADAM_BASE), id, "ID is read-only");
+        assert_eq!(b.read32(MADAM_BASE + 4), msys, "MSYSBITS is read-only");
+    }
+
+    #[test]
+    fn clio_sub_word_read_matches_word_read() {
+        let mut b = bus();
+        b.clio.poke(replay3do_clio::REG_INT0_MASK, 0x4);
+        b.clio.poke(replay3do_clio::REG_INT0_PENDING, 0x4);
+        let pending = replay3do_clio::REG_INT0_PENDING;
+        let word = b.read32(CLIO_BASE + pending);
+        assert_eq!(b.read16(CLIO_BASE + pending + 2), word & 0xFFFF);
+        assert_eq!(b.read8(CLIO_BASE + pending + 3), word & 0xFF);
     }
 
     #[test]

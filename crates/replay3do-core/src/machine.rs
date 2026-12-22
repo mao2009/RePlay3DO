@@ -620,6 +620,19 @@ mod tests {
     }
 
     #[test]
+    fn int1_source_reaches_the_cpu_as_fiq_not_irq() {
+        let mut m = machine();
+        m.cpu.cpsr &= !(FLAG_F | replay3do_cpu::FLAG_I);
+        m.bus.clio.poke(replay3do_clio::REG_INT1_MASK, 0x1);
+        m.bus.clio.poke(replay3do_clio::REG_INT1_PENDING, 0x1);
+        m.step_instruction();
+        assert!(m.bus.clio.fiq_line());
+        assert!(!m.bus.clio.irq_line());
+        assert!(!m.cpu.irq_line);
+        assert_eq!(m.cpu.mode, Mode::Fiq);
+    }
+
+    #[test]
     fn masked_cdrom_interrupt_is_latched_but_not_taken() {
         let mut m = machine();
         m.cpu.cpsr &= !FLAG_F;

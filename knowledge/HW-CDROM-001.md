@@ -23,3 +23,7 @@ and Psychic Detective Disc 1:
 
 This is behavioural evidence, not a specification; the remaining handshake
 bits are unknown.
+
+The fixed response bytes are reference-observed and have no independent
+evidence; `0x83` (READ_ID) is not implemented (see
+`docs/license-audit.md` §16.1).

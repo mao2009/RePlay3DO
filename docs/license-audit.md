@@ -1,6 +1,7 @@
 # License and Code Provenance Audit
 
-RePlay3DO `v0.1.0-alpha.1`, audited through round 8 (2026-12-22).
+RePlay3DO `v0.1.0-alpha.1`, audited through round 11 (2026-12-22); §15 and §16
+are the later measured rounds.
 Round-5 start HEAD: `15646fd`. Review SHA: `af7a1a8`. This document is
 committed after the review SHA, so the final HEAD is the commit containing it.
 The first inventory was taken at `27e0b39`; it was re-run at `3887490` and again
@@ -148,7 +149,7 @@ No `LICENSE_CONFLICT` was found in the distributed code or its dependencies.
 
 Basis:
 
-* no verbatim copy of reference code was found; technical independence is supported but not proven. Structural similarity in the DSP shifter/ALU and CLIO CSTAT remains under provenance review (§13.3), and the §14 similarity scan is a screening measurement, not proof,
+* no whole-file copy of reference code was found, but reference-derived expression remains in the DSP shifter table and the CLIO CSTAT write composition (§16.1). Technical independence is not established for those items; they stay `PROVENANCE_REVIEW_REQUIRED`. Similarity scans are screening measurements, not proof,
 * MIT is technically supportable for the original expression only if the FreeDO/Opera knowledge clause is not binding (see LA-02 and §13.4),
 * all linked dependencies are permissive or permissively selectable and keep
   their own licenses and notices; MIT does not replace them,
@@ -162,7 +163,7 @@ Caveats the Owner must weigh before the final decision:
 * the Opera/FreeDO "knowledge" credit and commercial-use question
   (`LA-02`) may need legal interpretation,
 * the supply-chain advisories `LA-03`/`LA-04` should be tracked,
-* this audit is not legal advice and no automated similarity scan was run.
+* this audit is not legal advice; the similarity scans are screening measurements, not proof of independence.
 
 The Owner's MIT decision has not been applied: no LICENSE file and no
 `license` field were added by this audit.
@@ -516,3 +517,93 @@ Unavailable references: `/home/loach/opt/5do` (binary distribution, no source),
 The v2 scan still cannot detect reordered or heavily rewritten logic; low
 scores remain supporting evidence, not proof. The DSP shifter/ALU and CLIO
 CSTAT items in §13.3 stay `PROVENANCE_REVIEW_REQUIRED`.
+
+## 16. Round 11 targeted provenance checks
+
+Audit HEAD `87b7673`. Comparator v2 (§15) was re-run on single subsystem/file
+pairs in `structure` and `numbers` mode. These are screening measurements: low
+similarity supports independence but does **not** prove it, and none of the
+results below clears a semantic-level suspicion.
+
+| Item | Reference | v2 result | Outcome |
+|---|---|---|---|
+| DSP shifter/ALU | `opera_dsp.c`, `opera_dsp2_i.h` | whole-file 0.004; longest local run 13 tokens; 14 shared constants | not cleared |
+| CLIO CSTAT | `opera_clio.c/.h` | 0.005; longest run 13 tokens; 27 shared constants | not cleared |
+| ROM fetch 17 | `opera_arm.c`, `opera_mem.c` | 0.003; longest run 13 tokens; 15 shared constants | not detected |
+| CD fixed responses | `opera_cdrom.c`, `opera_xbus_cdrom_plugin.c` | 0.003; longest run 12 tokens | not verified |
+| READ_ID (`0x83`) | same | no match | behavioural gap |
+| Newest code since the round-8 audit (`ac5628d..87b7673`, rounds 9-10 in the repo's numbering; 8 files) | all of `libopera` | 0 whole-file flags; 1 table match; longest local run 22 tokens (multi-argument call) | no new high-similarity signal |
+
+### 16.1 Items that stay open
+
+**DSP shifter.** `SHIFT_TABLE` assigns every reference `case` label to the same
+operation, keeps the reference pairing (`7/23` CLIP, `8/24` feedback), uses the
+same saturation values (`0x7FFF_F000`, `0x8000_0000`) and reproduces the
+feedback expression `((Y << 1) & 0xFFFE0000) | (carry ? 1 << 16 : 0) | (Y & 0xF000)`.
+That is reference-derived expression, not independently derived behaviour;
+only the Rust enum abstraction and the selector plumbing are new.
+`PROVENANCE_REVIEW_REQUIRED`.
+
+**CLIO CSTAT.** The `0x28` write handler follows the reference statement order
+and mask composition (`value & ~(reset | clear-on-zero | watchdog)`, then
+`old & watchdog`, then `old & value & clear-on-zero`, then the DIPIR reset
+latch). The individual bit values are hardware register definitions; the
+composition is reference-observed. `PROVENANCE_REVIEW_REQUIRED`.
+
+**ROM fetch cost.** `ROM_FETCH_CYCLES = 17` comes from the reference
+`ROM_SCYCLE (35 * OPERA_ARM_CYCLE_ONE / 2)`. The reference cites the 3DO
+hardware specification and the ARM60 datasheet for the 35-tick figure, so it is
+not merely a reference invention, but that figure was not independently
+verified here. The `/2` is the documented ARM-half-of-25 MHz ratio; rounding
+`17.5` down to `17` is RePlay3DO's choice. V2 `numbers` mode does not flag it:
+the tool reports numeric tables and distinctive constants >= 256, not a single
+derived timing constant.
+
+**CD fixed responses.** The response bytes for `0x82`, `0x8B`, `0x8C` and
+`0x8D` are not present in the available reference source, and this repository
+holds no independent evidence for them. They are reference-observed
+behavioural data.
+
+**READ_ID.** The reference implements `0x83` from an explicit persona
+(manufacturer `0x0010`, device `0x0001`, ...). RePlay3DO deliberately does not
+adopt those persona values and leaves the command unsupported. That is a
+compatibility gap and an independent choice, not a copying finding, and it is
+not evidence of independence either.
+
+The round-10 replacement of the `0xBADACCE5` sentinel closed a provenance item
+only. It is not hardware-confirmed and does not resolve the legal question;
+`PROVENANCE_REVIEW_REQUIRED` remains.
+
+### 16.2 5DO and 4DO
+
+| Project | Local availability | Recorded license information | Comparison |
+|---|---|---|---|
+| 5DO | `/home/loach/opt/5do`, binary bundle v1.27.0 (`c25fab8`) | `LICENSE`: FreeDO modified LGPL with the verbatim FreeDO notice; `THIRD-PARTY-NOTICES.md` and `docs/Licensing.md`: 4DO game database GPL-2.0, Opera inherits the same modified LGPL, donationware non-commercial, no written rights-holder permission and no clean-room replacement | No C# source in the bundle: code **uncompared**, not assumed independent |
+| 4DO | not present locally (no checkout under `~/src`) | Public source is cited as `github.com/4do/4do`; per 5DO's notices the project is GPL-2.0 with a FreeDO modified-LGPL core. The official text is not verified locally | **Uncompared**, not assumed independent |
+
+### 16.3 Newly derived vs reference-observed
+
+| Item | New in RePlay3DO | Reference-observed |
+|---|---|---|
+| DSP shifter | enum typing, selector plumbing, out-of-range no-op | case-to-operation assignment, CLIP constants, feedback bit composition |
+| DSP ALU | operand-request model, flag helpers | case grouping/order (manual review, not measured) |
+| CLIO CSTAT | register-window model, event return | mask composition and statement order |
+| ROM fetch | rounding of 17.5 to 17, overlay condition | 35-tick ROM figure and `/2` clock ratio |
+| CD responses | packet/FIFO state machine, response bookkeeping | the fixed response bytes |
+| MADAM line table | the array type annotation | the 8 values of `PIXELS_PER_LINE_MODULO` (identical to `opera_vdlp.c`) |
+
+### 16.4 license-analyzer-rs
+
+`/home/loach/src/license-analyzer-rs` at `1924118` still contains only
+`LICENSE` (MIT) and `.gitignore`. It has no implementation and is **not
+usable**, so it was not used. No Issue was opened and nothing was posted.
+
+### 16.5 Remaining technical blockers
+
+* DSP shifter/ALU and CLIO CSTAT composition: independent re-derivation from
+  hardware documentation, or a documented clean-room note, is still missing.
+* ROM wait states: no in-repo hardware measurement.
+* CD fixed response bytes and READ_ID persona: no hardware evidence.
+* 5DO/4DO code could not be compared (no local 5DO source, no 4DO checkout).
+* Comparator v2 cannot detect reordered or rewritten logic; semantic review
+  remains manual.

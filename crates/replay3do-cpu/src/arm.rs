@@ -283,12 +283,15 @@ impl Arm60 {
         } else {
             mask
         };
-        let new_mode = Mode::from_bits(value);
+        // The mode is selected by the resulting mode field, not by the
+        // operand alone: a partial write (for example CPSR[0] only) keeps the
+        // remaining mode bits from the old CPSR.
+        let new_cpsr = (self.cpsr & !mask) | (value & mask);
+        let new_mode = Mode::from_bits(new_cpsr);
         if mask & 0x1F != 0 && self.mode != Mode::User && new_mode != self.mode {
             self.switch_mode(new_mode);
         }
-        let mut new_cpsr = (self.cpsr & !mask) | (value & mask);
-        new_cpsr = (new_cpsr & !0x1F) | self.mode.bits();
+        let new_cpsr = (new_cpsr & !0x1F) | self.mode.bits();
         self.cpsr = new_cpsr;
     }
 
@@ -297,6 +300,10 @@ impl Arm60 {
     }
 
     fn user_reg(&self, i: usize) -> u32 {
+        // In User/System mode the user bank *is* the live register file.
+        if self.mode.bank() == 0 {
+            return self.r[i];
+        }
         match i {
             8..=12 => {
                 if self.mode == Mode::Fiq {
@@ -312,6 +319,11 @@ impl Arm60 {
     }
 
     fn set_user_reg(&mut self, i: usize, value: u32) {
+        // In User/System mode the user bank *is* the live register file.
+        if self.mode.bank() == 0 {
+            self.r[i] = value;
+            return;
+        }
         match i {
             8..=12 => {
                 if self.mode == Mode::Fiq {
@@ -951,8 +963,10 @@ impl Arm60 {
             if list & (1 << i) == 0 {
                 continue;
             }
+            // Word transfers ignore address bits [1:0].
+            let access = addr & !3;
             if load {
-                let value = bus.read32(addr);
+                let value = bus.read32(access);
                 if user_bank && !return_from_exception {
                     self.set_user_reg(i, value);
                 } else {
@@ -968,7 +982,7 @@ impl Arm60 {
                 } else {
                     self.reg(i)
                 };
-                bus.write32(addr, value);
+                bus.write32(access, value);
             }
             addr = addr.wrapping_add(4);
         }
@@ -1830,5 +1844,48 @@ mod tests {
         assert_eq!(cpu.r[1], 0x22);
         assert_eq!(cpu.r[15], 0x300);
         assert_eq!(cpu.bank_r13[Mode::Irq.bank()], 0x800);
+    }
+
+    #[test]
+    fn partial_mode_write_uses_the_resulting_mode_bits() {
+        // The MSR control field is a byte, so exercise the partial-field rule
+        // of the CPSR writer directly: writing only CPSR[0] must select the
+        // mode formed from the old mode bits plus the new bit (0x13 -> 0x12),
+        // not the mode encoded by the operand alone (0x10 -> User).
+        let mut cpu = Arm60::new();
+        cpu.write_cpsr(0x10, 0x1);
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert_eq!(cpu.cpsr & 0x1F, MODE_IRQ_BITS);
+    }
+
+    #[test]
+    fn block_transfer_ignores_base_alignment() {
+        let mut bus = bus_with(&[
+            0xE3A0_0B02, // mov r0,#0x800
+            0xE280_0001, // add r0,r0,#1 -> 0x801
+            0xE3A0_1011, // mov r1,#0x11
+            0xE3A0_2022, // mov r2,#0x22
+            0xE880_0006, // stmia r0,{r1,r2}
+            0xE3A0_3B02, // mov r3,#0x800
+            0xE893_0030, // ldmia r3,{r4,r5}
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 7);
+        assert_eq!(bus.read_word(0x800), 0x11);
+        assert_eq!(bus.read_word(0x804), 0x22);
+        assert_eq!((cpu.r[4], cpu.r[5]), (0x11, 0x22));
+    }
+
+    #[test]
+    fn s_bit_transfer_in_system_mode_uses_live_registers() {
+        let mut bus = bus_with(&[0xE8C0_2000]); // stmia r0, {r13}^
+        let mut cpu = Arm60::new();
+        cpu.bank_r13[0] = 0x1000;
+        cpu.switch_mode(Mode::System);
+        assert_eq!(cpu.r[13], 0x1000);
+        cpu.r[13] = 0x2000; // changed while bank 0 is the live bank
+        cpu.r[0] = 0x800;
+        cpu.step(&mut bus);
+        assert_eq!(bus.read_word(0x800), 0x2000);
     }
 }

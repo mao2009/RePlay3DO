@@ -18,10 +18,23 @@
 //! The ALU is modelled as a 32-bit two's-complement accumulator. 16-bit ALU and
 //! multiplier registers are sign-extended into its high half. Carry is the
 //! unsigned carry-out (no-borrow for subtraction) and overflow is signed
-//! overflow; both are computed from the operands with the standard bit-level
-//! identities, not from the native integer type. `zero` only inspects the high
-//! 16-bit integer field. Behaviour that is not confirmed by hardware
-//! documentation is marked *provisional* in the comments below.
+//! overflow, both derived from the mathematical definition of two's-complement
+//! arithmetic. `zero` only inspects the high 16-bit integer field.
+//!
+//! # Provenance
+//!
+//! The model separates two kinds of claim:
+//!
+//! * **Independently derived from mathematics**: the 32-bit two's-complement
+//!   ALU arithmetic, carry/overflow, sign extension of 16-bit registers, the
+//!   effect of each shifter operation once its position is known, and signed
+//!   16x16 multiplication.
+//! * **Reference-derived, `PROVENANCE_REVIEW_REQUIRED`**: the AIF and operand
+//!   tag bit layout, the ALU code-to-operation assignment, the barrel-shifter
+//!   position map, the CLIP constants and feedback bit layout, the MUXA/MUXB
+//!   source selection, the operand request order and the ACSBU carry-in
+//!   behaviour. No in-repo hardware document describes these encodings, so
+//!   they remain documented doubt rather than independent derivations.
 //!
 //! Not implemented (known issue): conditional branches (BRCONDTAB), the
 //! register-file mapping (`REGCONV`/`RMAP`), multiplier pipeline exactness and
@@ -243,6 +256,13 @@ impl Dsp {
     }
 
     /// Decode an operand tag into its value and optional writeback address.
+    ///
+    /// The tag layout is reference-derived (`PROVENANCE_REVIEW_REQUIRED`):
+    /// type in bits 13-15, NROF address/indirect/writeback in bits 0-10, and a
+    /// signed 13-bit immediate with a left-justify bit for types 6/7. The
+    /// register-file formats (types 0-3 and 5) need `REGCONV`/`RMAP`, which are
+    /// not modelled, so they are counted as unsupported rather than silently
+    /// decoding to zero.
     fn operand(&mut self, tag: u16) -> (u16, Option<u16>) {
         match tag >> 13 {
             4 => {
@@ -259,7 +279,11 @@ impl Dsp {
                 let justify = (tag >> 13) & 1;
                 (((immediate << justify) & 0xFFFF) as u16, None)
             }
-            _ => (0, None),
+            _ => {
+                self.stats.unsupported += 1;
+                self.stats.last_unsupported = tag as u32;
+                (0, None)
+            }
         }
     }
 
@@ -313,6 +337,7 @@ impl Dsp {
 
     fn execute_alu(&mut self, aif: u16) {
         self.stats.alu_instructions += 1;
+        // AIF field layout: reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
         let bs = aif & 0xF;
         let alu = (aif >> 4) & 0xF;
         let muxb = (aif >> 8) & 3;
@@ -348,14 +373,16 @@ impl Dsp {
         let (result, carry, overflow) = alu_result(alu, aop, bop);
 
         // Flags describe the 32-bit ALU result before the barrel shift.
-        // `zero` only looks at the 16-bit integer field.
+        // `negative` is the sign bit and `zero` only looks at the 16-bit integer
+        // field; the latter is reference-derived, not a standard zero test.
         self.flags.zero = (result as u32 & 0xFFFF_0000) == 0;
         self.flags.negative = result < 0;
         self.flags.carry = carry;
         self.flags.overflow = overflow;
 
         // Five-bit shifter selector: BS[3:0] plus ALU[3] as the MSB. A BS
-        // field of 8 instead takes the selector from the operand stream.
+        // field of 8 instead takes the selector from the operand stream. The
+        // composition is reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
         let selector = shift_operand.unwrap_or(bs | ((alu & 8) << 1));
         self.accumulator = self.barrel_shift(selector, result);
         if let Some(addr) = writeback {
@@ -400,6 +427,13 @@ impl Dsp {
     /// high half. MUX 3 uses the multiplier path; with `M2SEL` clear the
     /// multiplier is scaled by the integer part of the accumulator, with
     /// `M2SEL` set it is `MULT1 * MULT2 * 2`.
+    ///
+    /// The MUX encoding is reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
+    /// The ACSBU carry-in behaviour for ALU 3/5 is a provisional model: the
+    /// carry becomes the B operand at bit 16, and in the non-product
+    /// multiplier mode (`M2SEL` clear) it also gates MULT1. `M2SEL` still
+    /// selects the multiplier product when set; that is an internal
+    /// consistency choice, not hardware-confirmed.
     fn alu_operands(
         &self,
         alu: u16,
@@ -412,8 +446,9 @@ impl Dsp {
             1 => high_half(self.alu1),
             2 => high_half(self.alu2),
             3 => {
-                if alu == 3 || alu == 5 {
-                    // Provisional (ACSBU): the carry-in gates MULT1.
+                if (alu == 3 || alu == 5) && m2sel == 0 {
+                    // Provisional (ACSBU): in the non-product multiplier mode
+                    // the carry-in gates MULT1.
                     if carry_in {
                         high_half(self.mult1)
                     } else {
@@ -447,7 +482,9 @@ impl Dsp {
     ///
     /// `mask_before_multiply` distinguishes the A path (`(Y >> 15) & !1`, the
     /// integer part rounded down to even, then multiplied) from the B path
-    /// (`(MULT1 * (Y >> 15)) & !1`, the product cleared to even).
+    /// (`(MULT1 * (Y >> 15)) & !1`, the product cleared to even). The signed
+    /// 16x16 product is arithmetic; the `& !1` rounding and the A/B asymmetry
+    /// are reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
     fn multiplier_path(&self, m2sel: u16, mask_before_multiply: bool) -> i32 {
         let m1 = self.mult1 as i16 as i32;
         if m2sel == 1 {
@@ -463,10 +500,15 @@ impl Dsp {
 }
 
 /// Positive CLIP saturation: high half 0x7FFF, the largest 16-bit sample.
+///
+/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`): the low nibble 0xF000
+/// and the exact saturation values are an observed convention, not derived.
 const CLIP_POSITIVE: i32 = 0x7FFF_F000;
 /// Negative CLIP saturation: high half 0x8000, the smallest 16-bit sample.
+/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`), as `CLIP_POSITIVE`.
 const CLIP_NEGATIVE: i32 = 0x8000_0000u32 as i32;
 /// Rounding constant used by ALU codes 6 (add) and 7 (subtract).
+/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
 const ALU_ROUND: i32 = 0x1000;
 
 /// One barrel-shifter position.
@@ -496,10 +538,10 @@ enum Shift {
 /// The *meaning* of each position (which position is identity, which shifts
 /// left, which shift right) is not derivable from arithmetic alone: it is an
 /// empirical assignment observed from reference drive behaviour, not from an
-/// in-repo hardware document. What is independently derived is the effect of
-/// each operation once assigned (x * 2^n mod 2^32, arithmetic vs logical right
-/// shift). Provisional: the CLIP saturation constants and the bit layout of
-/// the feedback shift.
+/// in-repo hardware document (`PROVENANCE_REVIEW_REQUIRED`). What is
+/// independently derived is the effect of each operation once assigned
+/// (x * 2^n mod 2^32, arithmetic vs logical right shift). Provisional: the
+/// CLIP saturation constants and the bit layout of the feedback shift.
 const SHIFT_TABLE: [Shift; 32] = [
     Shift::Identity,            // 0
     Shift::Left(1),             // 1
@@ -544,6 +586,10 @@ fn shift_operation(selector: u16) -> Shift {
 
 /// Operand slots requested by an ALU instruction, in fetch order
 /// MULT1, MULT2, ALU1, ALU2, BS.
+///
+/// The slot order and the MUX-to-slot mapping are reference-derived
+/// (`PROVENANCE_REVIEW_REQUIRED`); what follows from the encoding is that a
+/// slot is requested at most once even when both MUX fields select it.
 fn operand_requests(bs: u16, muxa: u16, muxb: u16, m2sel: u16) -> [bool; 5] {
     let mut req = [false; 5];
     match muxa {
@@ -577,36 +623,38 @@ fn high_half(register: u16) -> i32 {
 
 /// Execute one ALU code, returning the 32-bit result and the carry/overflow
 /// flags. Bitwise codes clear both flags.
+///
+/// The code-to-operation assignment is reference-derived
+/// (`PROVENANCE_REVIEW_REQUIRED`); the arithmetic of each assigned operation
+/// (two's-complement add/subtract and the bitwise truth tables) is
+/// mathematical.
 fn alu_result(alu: u16, aop: i32, bop: i32) -> (i32, bool, bool) {
     match alu {
         0 | 8 => (aop, false, false),
         1 => {
             let y = 0i32.wrapping_sub(bop);
-            (y, sub_carry(0, bop, y), sub_overflow(0, bop, y))
+            let (carry, overflow) = sub_flags(0, bop, y);
+            (y, carry, overflow)
         }
         2 | 3 => {
             let y = aop.wrapping_add(bop);
-            (y, add_carry(aop, bop, y), add_overflow(aop, bop, y))
+            let (carry, overflow) = add_flags(aop, bop, y);
+            (y, carry, overflow)
         }
         4 | 5 => {
             let y = aop.wrapping_sub(bop);
-            (y, sub_carry(aop, bop, y), sub_overflow(aop, bop, y))
+            let (carry, overflow) = sub_flags(aop, bop, y);
+            (y, carry, overflow)
         }
         6 => {
             let y = aop.wrapping_add(ALU_ROUND);
-            (
-                y,
-                add_carry(aop, ALU_ROUND, y),
-                add_overflow(aop, ALU_ROUND, y),
-            )
+            let (carry, overflow) = add_flags(aop, ALU_ROUND, y);
+            (y, carry, overflow)
         }
         7 => {
             let y = aop.wrapping_sub(ALU_ROUND);
-            (
-                y,
-                sub_carry(aop, ALU_ROUND, y),
-                sub_overflow(aop, ALU_ROUND, y),
-            )
+            let (carry, overflow) = sub_flags(aop, ALU_ROUND, y);
+            (y, carry, overflow)
         }
         9 => (!aop, false, false),
         10 => (aop & bop, false, false),
@@ -618,24 +666,27 @@ fn alu_result(alu: u16, aop: i32, bop: i32) -> (i32, bool, bool) {
     }
 }
 
-fn add_carry(a: i32, b: i32, y: i32) -> bool {
-    let t = 0x8000_0000u32 as i32;
-    (a & b & t) != 0 || (a & !y & t) != 0 || (b & !y & t) != 0
+/// Carry-out and signed overflow of the 32-bit addition `a + b = y`.
+///
+/// Both follow from the mathematical definition of two's-complement addition:
+/// the carry is whether the unsigned sum exceeds 32 bits, and the overflow is
+/// whether the result sign contradicts both operand signs.
+fn add_flags(a: i32, b: i32, y: i32) -> (bool, bool) {
+    let carry = u64::from(a as u32) + u64::from(b as u32) > u64::from(u32::MAX);
+    let overflow = ((a ^ y) & (b ^ y)) < 0;
+    (carry, overflow)
 }
 
-fn sub_carry(a: i32, b: i32, y: i32) -> bool {
-    let t = 0x8000_0000u32 as i32;
-    (a & !b & t) != 0 || (a & !y & t) != 0 || (!b & !y & t) != 0
-}
-
-fn add_overflow(a: i32, b: i32, y: i32) -> bool {
-    let t = 0x8000_0000u32 as i32;
-    (a & b & !y & t) != 0 || (!a & !b & y & t) != 0
-}
-
-fn sub_overflow(a: i32, b: i32, y: i32) -> bool {
-    let t = 0x8000_0000u32 as i32;
-    (a & !b & !y & t) != 0 || (!a & b & y & t) != 0
+/// Carry (no borrow) and signed overflow of the 32-bit subtraction
+/// `a - b = y`.
+///
+/// `carry` is the complement of the unsigned borrow, matching the addition
+/// convention; `overflow` is whether the exact difference leaves the signed
+/// 32-bit range.
+fn sub_flags(a: i32, b: i32, y: i32) -> (bool, bool) {
+    let carry = (a as u32) >= (b as u32);
+    let overflow = ((a ^ b) & (a ^ y)) < 0;
+    (carry, overflow)
 }
 
 #[cfg(test)]
@@ -1108,5 +1159,218 @@ mod tests {
         run_alu(&mut dsp, 2, 1, 2, 0, 0, &[nrof(0x10), nrof(0x11)]);
         assert_eq!(dsp.accumulator, 0);
         assert!(dsp.flags.zero && dsp.flags.carry && !dsp.flags.overflow);
+    }
+
+    #[test]
+    fn add_sub_flags_match_wide_integer_models() {
+        // Independent model: compute the exact result in 64 bits and compare
+        // with the unsigned carry / signed overflow definitions.
+        let values = [
+            0,
+            1,
+            -1,
+            0x7FFF_FFFF,
+            i32::MIN,
+            0x0001_0000,
+            0xFFFF_0000u32 as i32,
+            0x1234_5678,
+            0x8765_4321u32 as i32,
+        ];
+        for &a in &values {
+            for &b in &values {
+                let y = a.wrapping_add(b);
+                let (carry, overflow) = add_flags(a, b, y);
+                let exact = a as i64 + b as i64;
+                assert_eq!(
+                    carry,
+                    u64::from(a as u32) + u64::from(b as u32) > u64::from(u32::MAX),
+                    "add carry {a:#010x} + {b:#010x}"
+                );
+                assert_eq!(
+                    overflow,
+                    exact < i32::MIN as i64 || exact > i32::MAX as i64,
+                    "add overflow {a:#010x} + {b:#010x}"
+                );
+
+                let y = a.wrapping_sub(b);
+                let (carry, overflow) = sub_flags(a, b, y);
+                let exact = a as i64 - b as i64;
+                assert_eq!(
+                    carry,
+                    (a as u32) >= (b as u32),
+                    "sub carry {a:#010x} - {b:#010x}"
+                );
+                assert_eq!(
+                    overflow,
+                    exact < i32::MIN as i64 || exact > i32::MAX as i64,
+                    "sub overflow {a:#010x} - {b:#010x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_barrel_position_implements_its_assigned_operation() {
+        // The position assignment is reference-derived; this checks the
+        // implementation of each assigned operation against its mathematical
+        // definition.
+        let values = [
+            0,
+            1,
+            -1,
+            0x1234_5678,
+            0x8765_4321u32 as i32,
+            i32::MIN,
+            i32::MAX,
+        ];
+        let mut dsp = Dsp::new();
+        for selector in 0..32u16 {
+            for &x in &values {
+                dsp.flags = DspFlags::default();
+                let got = dsp.barrel_shift(selector, x);
+                let expected = match shift_operation(selector) {
+                    Shift::Identity => x,
+                    Shift::Left(n) => x.wrapping_mul(1i32 << n),
+                    Shift::ArithmeticRight(n) => (x as i64 >> n) as i32,
+                    Shift::LogicalRight(n) => ((x as u32) >> n) as i32,
+                    // Overflow is clear, so CLIP passes the value through.
+                    Shift::Clip => x,
+                    Shift::LeftFeedback => {
+                        let sign = x < 0;
+                        let mut expected = ((x as u32) << 1) & 0xFFFE_0000;
+                        if sign {
+                            expected |= 1 << 16;
+                        }
+                        expected |= (x as u32) & 0xF000;
+                        assert_eq!(
+                            dsp.flags.carry, sign,
+                            "feedback carry at position {selector}"
+                        );
+                        expected as i32
+                    }
+                };
+                assert_eq!(got, expected, "position {selector}, input {x:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn shifter_halves_pair_left_clip_and_feedback_and_differ_only_on_right_shifts() {
+        // This pairing is observed in the reference-derived position map; the
+        // test records it so a later independent source can confirm or refute it.
+        for n in 0..16u16 {
+            let low = shift_operation(n);
+            let high = shift_operation(n + 16);
+            match low {
+                Shift::ArithmeticRight(k) => assert_eq!(
+                    high,
+                    Shift::LogicalRight(k),
+                    "position {n} pairs with {}",
+                    n + 16
+                ),
+                other => assert_eq!(high, other, "position {n} pairs with {}", n + 16),
+            }
+        }
+    }
+
+    #[test]
+    fn operand_requests_cover_every_aif_combination() {
+        for bs in 0..16u16 {
+            for muxa in 0..4u16 {
+                for muxb in 0..4u16 {
+                    for m2sel in 0..2u16 {
+                        let req = operand_requests(bs, muxa, muxb, m2sel);
+                        assert_eq!(req[0], muxa == 3 || muxb == 3, "MULT1");
+                        assert_eq!(req[1], m2sel == 1 && (muxa == 3 || muxb == 3), "MULT2");
+                        assert_eq!(req[2], muxa == 1 || muxb == 1, "ALU1");
+                        assert_eq!(req[3], muxa == 2 || muxb == 2, "ALU2");
+                        assert_eq!(req[4], bs == 8, "BS");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alu_operand_selection_covers_every_mux_combination() {
+        let mut dsp = Dsp::new();
+        dsp.accumulator = 5 << 15; // Y >> 15 == 5
+        dsp.mult1 = 3;
+        dsp.mult2 = 7;
+        dsp.alu1 = 0x8001;
+        dsp.alu2 = 0x7FFF;
+        let acc = dsp.accumulator;
+        let hh = |r: u16| (r as i16 as i32) << 16;
+        for muxa in 0..4u16 {
+            for muxb in 0..4u16 {
+                for m2sel in 0..2u16 {
+                    let (a, b) = dsp.alu_operands(0, muxa, muxb, m2sel, false);
+                    let expected_a = match muxa {
+                        0 => acc,
+                        1 => hh(0x8001),
+                        2 => hh(0x7FFF),
+                        _ => {
+                            if m2sel == 1 {
+                                3 * 7 * 2
+                            } else {
+                                3 * ((acc >> 15) & !1)
+                            }
+                        }
+                    };
+                    let expected_b = match muxb {
+                        0 => acc,
+                        1 => hh(0x8001),
+                        2 => hh(0x7FFF),
+                        _ => {
+                            if m2sel == 1 {
+                                3 * 7 * 2
+                            } else {
+                                (3 * (acc >> 15)) & !1
+                            }
+                        }
+                    };
+                    assert_eq!(a, expected_a, "A mux {muxa} m2sel {m2sel}");
+                    assert_eq!(b, expected_b, "B mux {muxb} m2sel {m2sel}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn acsbu_carry_forms_keep_the_m2sel_multiplier_selection() {
+        // ACSBU model (provisional): the carry is the B operand at bit 16 and
+        // gates MULT1 only in the non-product multiplier mode. With M2SEL set
+        // the multiplier product is selected regardless of the carry.
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 3); // MULT1
+        dsp.dmem_write(0x11, 5); // MULT2
+        dsp.flags.carry = false;
+        run_alu(&mut dsp, 3, 3, 0, 1, 0, &[nrof(0x10), nrof(0x11)]);
+        assert_eq!(dsp.accumulator, 30, "product without carry-in");
+        dsp.flags.carry = true;
+        run_alu(&mut dsp, 3, 3, 0, 1, 0, &[nrof(0x10), nrof(0x11)]);
+        assert_eq!(dsp.accumulator, 30 + (1 << 16), "product plus carry-in");
+    }
+
+    #[test]
+    fn unmodelled_operand_formats_are_counted_not_silently_zero() {
+        let mut dsp = Dsp::new();
+        // Register-file formats need REGCONV/RMAP, which are not modelled.
+        for tag_type in [0u16, 1, 2, 3, 5] {
+            let before = dsp.stats.unsupported;
+            let (value, writeback) = dsp.operand(tag_type << 13);
+            assert_eq!((value, writeback), (0, None), "type {tag_type}");
+            assert_eq!(
+                dsp.stats.unsupported,
+                before + 1,
+                "type {tag_type} must be counted"
+            );
+        }
+        // NROF and immediate formats still decode without an unsupported count.
+        let before = dsp.stats.unsupported;
+        assert_eq!(dsp.operand(4 << 13 | 0x10), (0, None));
+        assert_eq!(dsp.operand(6 << 13 | 5), (5, None));
+        assert_eq!(dsp.stats.unsupported, before);
     }
 }

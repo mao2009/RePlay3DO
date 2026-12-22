@@ -6,6 +6,10 @@
 #   - the core initialises (320x240, 60 fps, 44100 Hz), runs 600 frames of
 #     "D no Shokutaku (Japan) (Disc 1).cue", writes a 960x720 screenshot and
 #     exits 0.
+# Re-checked against HEAD 87b7673: the core still loads and runs, but the
+# 960x720 screenshot only shows the boot/OS screen. Both available titles stop
+# during OS init (the OS issues the unsupported 0x83 READ_ID CD command), so an
+# exit status of 0 means "the frontend ran", not "a game started".
 #
 # Prerequisites (already present on this machine):
 #   /opt/retroarch/retroarch                     RetroArch 1.22.2 binary
@@ -21,6 +25,7 @@
 # Usage: scripts/retroarch-run.sh [content.cue]
 #   Override any of the variables below through the environment, e.g.
 #     RA_BIN=/opt/retroarch/retroarch MAX_FRAMES=1200 scripts/retroarch-run.sh
+#     RA_EXTRA_ARGS="--audio-driver null" scripts/retroarch-run.sh game.cue
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,9 +61,17 @@ XVFB_SCREEN="${XVFB_SCREEN:-1280x1024x24}"
 
 # --- Logging / run length ------------------------------------------------
 LOG_DIR="${LOG_DIR:-/tmp/ra-dgame/logs}"
-LOG_FILE="${LOG_FILE:-$LOG_DIR/replay3do-retroarch.log}"
 MAX_FRAMES="${MAX_FRAMES:-600}"
-SCREENSHOT="${SCREENSHOT:-$LOG_DIR/replay3do-frame${MAX_FRAMES}.png}"
+# Name the default evidence after the content so runs of different titles or
+# discs do not overwrite each other.
+CONTENT_STEM="$(basename "${CONTENT%.*}")"
+CONTENT_STEM="${CONTENT_STEM// /_}"
+LOG_FILE="${LOG_FILE:-$LOG_DIR/replay3do-${CONTENT_STEM}.log}"
+SCREENSHOT="${SCREENSHOT:-$LOG_DIR/replay3do-${CONTENT_STEM}-frame${MAX_FRAMES}.png}"
+
+# Extra RetroArch arguments, split on whitespace (e.g. "--audio-driver null").
+RA_EXTRA_ARGS="${RA_EXTRA_ARGS:-}"
+read -r -a RA_EXTRA <<< "$RA_EXTRA_ARGS"
 
 # -------------------------------------------------------------------------
 mkdir -p "$SYSTEM_DIR" "$SAVE_DIR" "$STATE_DIR" "$LOG_DIR"
@@ -94,8 +107,30 @@ status=0
   --max-frames="$MAX_FRAMES" \
   --max-frames-ss \
   --max-frames-ss-path="$SCREENSHOT" \
+  "${RA_EXTRA[@]}" \
   "$CONTENT" >"$LOG_FILE" 2>&1 || status=$?
 echo "RetroArch exit status: $status"
 echo "Log:        $LOG_FILE"
 echo "Screenshot: $SCREENSHOT"
+
+# Summarise the screenshot so a fully black frame (frontend success but no
+# emulated output) is visible in the script output instead of passing silently.
+if [[ -f "$SCREENSHOT" ]]; then
+  echo "Screenshot sha256: $(sha256sum "$SCREENSHOT" | cut -d' ' -f1)"
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import PIL' >/dev/null 2>&1; then
+    python3 - "$SCREENSHOT" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+pixels = list(im.getdata())
+nonblack = sum(1 for r, g, b in pixels if r or g or b)
+print(
+    f"Screenshot pixels: {im.width}x{im.height}, non-black {nonblack} "
+    f"({100.0 * nonblack / len(pixels):.2f}%)"
+)
+if nonblack == 0:
+    print("WARNING: screenshot is completely black (no emulated output)")
+PY
+  fi
+fi
 exit "$status"

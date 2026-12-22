@@ -2,15 +2,18 @@
 //!
 //! Implemented:
 //! * the 64 KiB CLIO register window,
-//! * two interrupt pending/mask pairs with IRQ/FIQ line computation, including
-//!   the CD-ROM/XBUS and XBUS-DMA sources in the FIQ pair,
-//! * eight down-counters with reload and interrupt generation,
+//! * two interrupt pending/mask pairs combined into the FIQ line (the CLIO
+//!   has no separate IRQ output), including the CD-ROM/XBUS and XBUS-DMA
+//!   sources in the primary pair,
+//! * eight down-counters with reload, cascade and interrupt generation, and
+//!   the reference's OR/clear write semantics for their control registers,
 //! * the DSP window (data/instruction memory, semaphore, start/stop, reset),
 //! * a system reset request event consumed by the machine.
 //!
 //! The timer scan period follows the reference clock model: 16 slots of four
-//! M25M ticks plus the programmable gap (0x220), i.e. one decrement per timer
-//! per `(64 + gap) / 2` ARM cycles.
+//! M25M ticks plus a gap of four plus the programmable slack (0x220). At the
+//! 12.5 MHz ARM clock that is `(68 + slack) / 2` cycles per scan; the period
+//! is kept in 16.16 fixed point so odd slack values do not lose a half cycle.
 //!
 //! Not implemented (known issue): the CD-ROM/XBUS SCSI engine (handled by the
 //! core) and serial port timing.
@@ -43,16 +46,34 @@ pub const REG_ROM_SELECT: u32 = 0x84;
 pub const REG_TIMER_BASE: u32 = 0x100;
 pub const REG_TIMER_END: u32 = 0x17C;
 /// Timer control nibbles for timers 0-7 (0x200) and 8-15 (0x208).
+/// Writes to these registers OR the nibble bits in; the matching 0x204/0x20C
+/// registers clear them instead.
 pub const REG_TIMER_CONTROL0: u32 = 0x200;
+pub const REG_TIMER_CONTROL0_CLEAR: u32 = 0x204;
 pub const REG_TIMER_CONTROL1: u32 = 0x208;
+pub const REG_TIMER_CONTROL1_CLEAR: u32 = 0x20C;
 /// Clock-timer slack written by the OS (the timer scan gap).
 pub const REG_TIMER_DELAY: u32 = 0x220;
+/// Only the low ten bits of the slack register are implemented.
+pub const TIMER_DELAY_MASK: u32 = 0x3FF;
 /// Power-on value of the clock-timer delay (observed on the reference).
 pub const TIMER_DELAY_INIT: u32 = 64;
+/// M25M master clock ticks per timer slot.
+pub const TIMER_SLOT_TICKS: u32 = 4;
+/// Timer slots scanned per pass.
+pub const TIMER_SLOT_COUNT: u32 = 16;
+/// M25M master clock in Hz (the ARM60 runs at half of it).
+pub const M25M_HZ: u64 = 25_000_000;
+/// ARM60 clock in Hz.
+pub const ARM_CLOCK_HZ: u64 = 12_500_000;
 /// Timer control nibble bits (reference `opera_clio.c`).
 pub const TIMER_CONTROL_DECREMENT: u32 = 0x1;
 pub const TIMER_CONTROL_RELOAD: u32 = 0x2;
 pub const TIMER_CONTROL_CASCADE: u32 = 0x4;
+/// DMA enable register (ORs on write; XBUS bit 0x00100000).
+pub const REG_DMA_ENABLE: u32 = 0x304;
+/// DMA disable/clear register (clears the bits written).
+pub const REG_DMA_CLEAR: u32 = 0x308;
 pub const REG_DSP_SEMAPHORE: u32 = 0x17D0;
 pub const REG_DSP_RESET: u32 = 0x17E8;
 pub const REG_DSP_NOISE: u32 = 0x17F0;
@@ -93,6 +114,8 @@ pub const INT_CDROM: u32 = 1 << 2;
 /// Matches the reference (`opera_clio_fiq_generate(1 << 29, 0)` after the
 /// XBUS DMA executes) and the raise in `DeviceBus::xbus_dma`.
 pub const INT_XBUS_DMA: u32 = 1 << 29;
+/// Bit 31 of INT0 is a read-only summary of the enabled INT1 sources.
+pub const INT0_SECONDARY: u32 = 0x8000_0000;
 
 /// Reset request produced by a register write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,7 +147,8 @@ pub struct Clio {
     pub vcnt: u16,
     pub hcnt: u32,
     pub dsp: Dsp,
-    /// CPU cycles accumulated towards the next 16-slot timer scan.
+    /// Accumulated ARM cycles towards the next timer scan, in 16.16 fixed
+    /// point. Kept as `u32` so the serialized CLIO layout does not change.
     pub timer_scan_accum: u32,
     pub cpu_ticks: u64,
     pub stats: ClioStats,
@@ -196,8 +220,21 @@ impl Clio {
                         0
                     }
             }
-            REG_INT0_PENDING => self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK),
-            REG_INT1_PENDING => self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK),
+            // INT0 reads expose the raw pending bits plus a summary of the
+            // enabled INT1 sources in bit 31 (reference `opera_clio_peek`).
+            REG_INT0_PENDING => {
+                (self.reg(REG_INT0_PENDING) & !INT0_SECONDARY)
+                    | if self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK) != 0 {
+                        INT0_SECONDARY
+                    } else {
+                        0
+                    }
+            }
+            REG_INT0_MASK => self.reg(REG_INT0_MASK) | INT0_SECONDARY,
+            REG_INT1_PENDING => self.reg(REG_INT1_PENDING),
+            REG_INT1_MASK => self.reg(REG_INT1_MASK),
+            REG_TIMER_CONTROL0_CLEAR => self.reg(REG_TIMER_CONTROL0),
+            REG_TIMER_CONTROL1_CLEAR => self.reg(REG_TIMER_CONTROL1),
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_read(),
             0x3800..=0x3BFF => {
                 let addr = ((offset - 0x3800) >> 1) as u16;
@@ -226,7 +263,7 @@ impl Clio {
         match offset {
             REG_INT0_PENDING => {
                 let old = self.reg(REG_INT0_PENDING);
-                self.set_reg(REG_INT0_PENDING, old | value);
+                self.set_reg(REG_INT0_PENDING, old | (value & !INT0_SECONDARY));
             }
             REG_INT0_CLEAR => {
                 let old = self.reg(REG_INT0_PENDING);
@@ -234,11 +271,11 @@ impl Clio {
             }
             REG_INT0_MASK => {
                 let old = self.reg(REG_INT0_MASK);
-                self.set_reg(REG_INT0_MASK, old | value);
+                self.set_reg(REG_INT0_MASK, old | (value & !INT0_SECONDARY));
             }
             REG_INT0_MASK_CLEAR => {
                 let old = self.reg(REG_INT0_MASK);
-                self.set_reg(REG_INT0_MASK, old & !value);
+                self.set_reg(REG_INT0_MASK, old & !value & !INT0_SECONDARY);
             }
             REG_INT1_PENDING => {
                 let old = self.reg(REG_INT1_PENDING);
@@ -304,6 +341,31 @@ impl Clio {
                     self.set_reg(REG_WDOG, WDOG_RESTART);
                 }
             }
+            REG_TIMER_CONTROL0 => {
+                let old = self.reg(REG_TIMER_CONTROL0);
+                self.set_reg(REG_TIMER_CONTROL0, old | value);
+            }
+            REG_TIMER_CONTROL0_CLEAR => {
+                let old = self.reg(REG_TIMER_CONTROL0);
+                self.set_reg(REG_TIMER_CONTROL0, old & !value);
+            }
+            REG_TIMER_CONTROL1 => {
+                let old = self.reg(REG_TIMER_CONTROL1);
+                self.set_reg(REG_TIMER_CONTROL1, old | value);
+            }
+            REG_TIMER_CONTROL1_CLEAR => {
+                let old = self.reg(REG_TIMER_CONTROL1);
+                self.set_reg(REG_TIMER_CONTROL1, old & !value);
+            }
+            REG_TIMER_DELAY => self.set_reg(REG_TIMER_DELAY, value & TIMER_DELAY_MASK),
+            REG_DMA_ENABLE => {
+                let old = self.reg(REG_DMA_ENABLE);
+                self.set_reg(REG_DMA_ENABLE, old | value);
+            }
+            REG_DMA_CLEAR => {
+                let old = self.reg(REG_DMA_ENABLE);
+                self.set_reg(REG_DMA_ENABLE, old & !value);
+            }
             REG_VINT0 | REG_VINT1 => self.set_reg(offset, value & VINT_MASK),
             REG_TIMER_BASE..=REG_TIMER_END => self.set_reg(offset, value & 0xFFFF),
             REG_HCNT | REG_VCNT => {
@@ -338,15 +400,25 @@ impl Clio {
             }
         }
         // The CLIO scans 16 timer slots of 4 M25M ticks each, then waits a
-        // programmable gap (0x220). At 12.5 MHz ARM that is
-        // (4 * 16 + slack) / 2 ARM cycles per scan, one decrement per timer.
-        let slack = self.reg(REG_TIMER_DELAY) & 0xFFFF;
-        let scan_period = ((4 * 16 + slack) / 2).max(1);
-        self.timer_scan_accum = self.timer_scan_accum.saturating_add(ticks);
-        while self.timer_scan_accum >= scan_period {
-            self.timer_scan_accum -= scan_period;
+        // gap of 4 + slack M25M ticks (0x220). In 16.16 ARM-cycle fixed point
+        // the scan period is ((16 * 4 + 4 + slack) << 16) / 2.
+        let scan_period = self.timer_scan_period_fx();
+        let mut accum = self.timer_scan_accum as u64 + ((ticks as u64) << 16);
+        while accum >= scan_period {
+            accum -= scan_period;
             self.timer_scan();
         }
+        self.timer_scan_accum = accum as u32;
+    }
+
+    /// Timer scan period in 16.16 fixed-point ARM cycles.
+    fn timer_scan_period_fx(&self) -> u64 {
+        let slack = (self.reg(REG_TIMER_DELAY) & TIMER_DELAY_MASK) as u64;
+        let m25m_ticks =
+            TIMER_SLOT_TICKS as u64 * TIMER_SLOT_COUNT as u64 + TIMER_SLOT_TICKS as u64 + slack;
+        // M25M ticks -> ARM cycles, in 16.16 (the ARM runs at half of M25M).
+        let m25m_to_arm_fx = (ARM_CLOCK_HZ << 16) / M25M_HZ;
+        (m25m_ticks * m25m_to_arm_fx).max(1)
     }
 
     /// Control nibble of timer `i`.
@@ -416,14 +488,21 @@ impl Clio {
         }
     }
 
-    /// IRQ line from interrupt pair 1 (registers 0x60/0x68).
+    /// IRQ line. The CLIO has no separate IRQ output: INT1 (0x60/0x68) is
+    /// summarised into the FIQ line instead, so this is always low.
     pub fn irq_line(&self) -> bool {
-        (self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK)) != 0
+        // The CLIO drives only FIQ: INT1 is a second interrupt source/mask
+        // pair summarised into the FIQ line (reference `opera_clio_fiq_needed`).
+        false
     }
 
-    /// FIQ line from interrupt pair 0 (registers 0x40/0x48).
+    /// FIQ line: enabled INT0 sources plus enabled INT1 sources.
+    ///
+    /// The reference combines both pairs (`opera_clio_fiq_needed`); bit 31 of
+    /// INT0 is the read-only summary of the INT1 pair, not a source.
     pub fn fiq_line(&self) -> bool {
-        (self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK)) != 0
+        ((self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK) & !INT0_SECONDARY) != 0)
+            || ((self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK)) != 0)
     }
 
     /// Raise a vertical display interrupt (`INT_VINT0` or `INT_VINT1`).
@@ -484,6 +563,11 @@ mod tests {
         assert!(!c.fiq_line());
     }
 
+    /// Whole ARM cycles needed to complete one timer scan.
+    fn scan_cycles(c: &Clio) -> u32 {
+        ((c.timer_scan_period_fx() + 0xFFFF) >> 16) as u32
+    }
+
     #[test]
     fn timer_underflow_raises_int0_bit_10() {
         let mut c = Clio::new();
@@ -491,7 +575,7 @@ mod tests {
         c.poke(REG_TIMER_BASE + 8, 0);
         c.poke(REG_TIMER_BASE + 12, 0);
         c.set_timer_control(1, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_RELOAD);
-        c.tick(c.reg(REG_TIMER_DELAY) / 2 + 32);
+        c.tick(scan_cycles(&c));
         assert_eq!(c.reg(REG_INT0_PENDING), 1 << 10);
     }
 
@@ -521,7 +605,7 @@ mod tests {
         // Timer 3 is an interrupting (odd) timer: INT0 bit 9.
         c.poke(0x118, 0);
         c.set_timer_control(3, TIMER_CONTROL_DECREMENT);
-        c.tick(c.reg(REG_TIMER_DELAY) / 2 + 32);
+        c.tick(scan_cycles(&c));
         assert_eq!(c.reg(REG_INT0_PENDING), 1 << 9);
     }
 
@@ -532,7 +616,7 @@ mod tests {
         c.poke(REG_TIMER_BASE + 8, 3);
         c.poke(REG_TIMER_BASE + 12, 3);
         c.set_timer_control(1, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_RELOAD);
-        let period = c.reg(REG_TIMER_DELAY) / 2 + 32;
+        let period = scan_cycles(&c);
         c.tick(period * 4);
         assert_eq!(c.timer_count(1), 3);
         // Without RELOAD the timer stops after underflow.
@@ -540,6 +624,127 @@ mod tests {
         c.tick(period * 5);
         assert_eq!(c.timer_count(1), 0xFFFF);
         assert_eq!(c.timer_control(1) & TIMER_CONTROL_DECREMENT, 0);
+    }
+
+    #[test]
+    fn timer_control_writes_or_and_clear_registers_clear() {
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_CONTROL0, 0x1);
+        c.poke(REG_TIMER_CONTROL0, 0x2);
+        assert_eq!(c.reg(REG_TIMER_CONTROL0), 0x3, "0x200 ORs on write");
+        c.poke(REG_TIMER_CONTROL0_CLEAR, 0x1);
+        assert_eq!(c.reg(REG_TIMER_CONTROL0), 0x2, "0x204 clears bits");
+        assert_eq!(
+            c.peek(REG_TIMER_CONTROL0_CLEAR),
+            0x2,
+            "0x204 reads back the control register"
+        );
+
+        c.poke(REG_TIMER_CONTROL1, 0x10);
+        c.poke(REG_TIMER_CONTROL1, 0x20);
+        assert_eq!(c.reg(REG_TIMER_CONTROL1), 0x30, "0x208 ORs on write");
+        c.poke(REG_TIMER_CONTROL1_CLEAR, 0x10);
+        assert_eq!(c.reg(REG_TIMER_CONTROL1), 0x20, "0x20C clears bits");
+        assert_eq!(c.peek(REG_TIMER_CONTROL1_CLEAR), 0x20);
+    }
+
+    #[test]
+    fn timer_delay_is_masked_to_ten_bits() {
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_DELAY, 0xFFFF_FFFF);
+        assert_eq!(c.reg(REG_TIMER_DELAY), TIMER_DELAY_MASK);
+        assert_eq!(c.peek(REG_TIMER_DELAY), TIMER_DELAY_MASK);
+    }
+
+    #[test]
+    fn timer_scan_period_keeps_the_half_cycle() {
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_DELAY, 64);
+        // (16 * 4 + 4 + 64) M25M ticks / 2 = 66 ARM cycles.
+        assert_eq!(c.timer_scan_period_fx(), 66 << 16);
+        c.poke(REG_TIMER_DELAY, 65);
+        // Odd slack is exactly 66.5 cycles, not truncated to 66.
+        assert_eq!(c.timer_scan_period_fx(), (66 << 16) | 0x8000);
+
+        // Accumulate whole cycles only: 66 cycles is short of 66.5, so no
+        // scan happens; the extra cycle completes it and leaves 0.5 behind.
+        c.poke(REG_TIMER_BASE, 5);
+        c.set_timer_control(0, TIMER_CONTROL_DECREMENT);
+        c.tick(66);
+        assert_eq!(c.timer_count(0), 5);
+        c.tick(1);
+        assert_eq!(c.timer_count(0), 4);
+        assert_eq!(c.timer_scan_accum, 0x8000);
+    }
+
+    #[test]
+    fn cascade_timer_counts_only_after_the_previous_underflow() {
+        let mut c = Clio::new();
+        // Timer 0 reloads from 0 on underflow, feeding timer 1's cascade.
+        c.poke(REG_TIMER_BASE, 0);
+        c.poke(REG_TIMER_BASE + 4, 0);
+        c.poke(REG_TIMER_BASE + 8, 5);
+        c.set_timer_control(0, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_RELOAD);
+        c.set_timer_control(1, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_CASCADE);
+        c.tick(scan_cycles(&c));
+        assert_eq!(
+            c.timer_count(1),
+            4,
+            "cascade counts after timer 0 underflows"
+        );
+
+        // While timer 0 is still counting down, timer 1 does not move.
+        c.poke(REG_TIMER_BASE, 2);
+        c.tick(scan_cycles(&c));
+        assert_eq!(c.timer_count(0), 1);
+        assert_eq!(c.timer_count(1), 4, "no carry from timer 0 yet");
+    }
+
+    #[test]
+    fn int0_secondary_bit_summarizes_enabled_int1_sources() {
+        let mut c = Clio::new();
+        c.poke(REG_INT1_PENDING, 0x1);
+        assert_eq!(
+            c.peek(REG_INT0_PENDING) & INT0_SECONDARY,
+            0,
+            "INT1 pending but masked"
+        );
+        c.poke(REG_INT1_MASK, 0x1);
+        assert_eq!(c.peek(REG_INT0_PENDING) & INT0_SECONDARY, INT0_SECONDARY);
+        assert_eq!(c.peek(REG_INT0_MASK) & INT0_SECONDARY, INT0_SECONDARY);
+        c.poke(REG_INT1_MASK_CLEAR, 0x1);
+        assert_eq!(c.peek(REG_INT0_PENDING) & INT0_SECONDARY, 0);
+    }
+
+    #[test]
+    fn int0_secondary_bit_is_not_writable() {
+        let mut c = Clio::new();
+        c.poke(REG_INT0_PENDING, INT0_SECONDARY | 0x4);
+        c.poke(REG_INT0_MASK, INT0_SECONDARY | 0x4);
+        assert_eq!(c.reg(REG_INT0_PENDING), 0x4);
+        assert_eq!(c.reg(REG_INT0_MASK), 0x4);
+    }
+
+    #[test]
+    fn int1_sources_feed_the_fiq_line() {
+        let mut c = Clio::new();
+        c.poke(REG_INT1_PENDING, 0x1);
+        assert!(!c.fiq_line(), "INT1 pending but masked");
+        c.poke(REG_INT1_MASK, 0x1);
+        assert!(c.fiq_line(), "enabled INT1 source raises FIQ");
+        assert!(!c.irq_line(), "the CLIO has no separate IRQ output");
+        c.poke(REG_INT1_MASK_CLEAR, 0x1);
+        assert!(!c.fiq_line());
+    }
+
+    #[test]
+    fn dma_enable_ors_and_clear_register_clears() {
+        let mut c = Clio::new();
+        c.poke(REG_DMA_ENABLE, 0x4000_0000);
+        c.poke(REG_DMA_ENABLE, 0x0010_0000);
+        assert_eq!(c.reg(REG_DMA_ENABLE), 0x4010_0000, "0x304 ORs on write");
+        c.poke(REG_DMA_CLEAR, 0x4000_0000);
+        assert_eq!(c.reg(REG_DMA_ENABLE), 0x0010_0000, "0x308 clears bits");
     }
 
     #[test]

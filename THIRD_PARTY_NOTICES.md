@@ -68,9 +68,12 @@ SOFTWARE.
 
 ## Emulator sources consulted as specifications
 
-RePlay3DO was written independently in Rust. The following projects were
-studied for hardware behaviour (register maps, memory map, boot sequence,
-disc-swap evidence). **No verbatim copy was found; the structural-similarity items listed in `docs/license-audit.md` §13.3 are still under provenance review.**
+RePlay3DO is written in Rust. The following projects were studied for
+hardware behaviour (register maps, memory map, boot sequence, disc-swap
+evidence). Reference-derived expression remains in the DSP shifter table and
+the CLIO CSTAT write composition; these and the other items in
+`docs/license-audit.md` §13.3/§16 stay under provenance review. 5DO/4DO code
+was not compared (no local source).
 
 * **Opera / opera-libretro** - https://github.com/libretro/opera-libretro and
   the Owner's fork https://github.com/mao2009/opera-libretro
@@ -83,8 +86,9 @@ disc-swap evidence). **No verbatim copy was found; the structural-similarity ite
   LGPL-2.1-or-later and who is a listed project author.
 * **FreeDO** - the original 3DO emulator by the authors above.
 * **4DO** - https://github.com/4do/4do
-* **5DO** - https://github.com/purelogiccode/5DO (Binary/5DO, used as a
-  comparison reference only).
+* **5DO** - https://github.com/purelogiccode/5DO (binary bundle v1.27.0,
+  `~/opt/5do`; FreeDO modified LGPL; used as a comparison reference only, no
+  source available locally).
 
 Any redistribution or commercial use of RePlay3DO must re-check the obligations
 above. This is one reason the project license is still pending.

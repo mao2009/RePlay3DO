@@ -716,6 +716,81 @@ fn joypad_mask(state: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i1
 // Execution
 // ---------------------------------------------------------------------------
 
+/// Copy the visible region out of the 1024-wide MADAM framebuffer.
+///
+/// The framebuffer stride is always [`SCREEN_MAX_WIDTH`]; the returned frame
+/// uses `width` as its stride so a 640-pixel VDL line is not cut in half.
+fn visible_frame(fb: &[u32], width: usize, height: usize) -> Vec<u32> {
+    let width = width.clamp(1, SCREEN_MAX_WIDTH);
+    let height = height.min(SCREEN_MAX_HEIGHT);
+    let mut out = vec![0u32; width * height];
+    for y in 0..height {
+        let src = y * SCREEN_MAX_WIDTH;
+        let Some(row) = fb.get(src..src + width) else {
+            break;
+        };
+        out[y * width..(y + 1) * width].copy_from_slice(row);
+    }
+    out
+}
+
+/// Why the last frame did or did not contain a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenState {
+    /// The CPU has not executed anything yet.
+    NoCpu,
+    /// No VDL entry was processed: the display list is not configured.
+    VdlNotConfigured,
+    /// CEL lists ran but drew no pixels and the frame is uniform.
+    CelDrawFailed,
+    /// The VDL is running but the frame is a single color (VRAM empty or
+    /// palette/background only).
+    BlankFrame,
+    /// The frame contains more than one color.
+    Rendered,
+}
+
+fn classify_screen(
+    cpu_instructions: u64,
+    vdl_entries: u64,
+    cel_lists: u64,
+    cel_pixels: u64,
+    frame: &[u32],
+) -> ScreenState {
+    if cpu_instructions == 0 {
+        return ScreenState::NoCpu;
+    }
+    if vdl_entries == 0 {
+        return ScreenState::VdlNotConfigured;
+    }
+    let uniform = match frame.first() {
+        Some(&first) => frame.iter().all(|&p| p == first),
+        None => true,
+    };
+    if !uniform {
+        return ScreenState::Rendered;
+    }
+    if cel_lists > 0 && cel_pixels == 0 {
+        return ScreenState::CelDrawFailed;
+    }
+    ScreenState::BlankFrame
+}
+
+static BLANK_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Report a blank screen periodically instead of every frame.
+fn note_screen_state(state: ScreenState, summary: &str) {
+    use std::sync::atomic::Ordering;
+    if state == ScreenState::Rendered {
+        BLANK_FRAMES.store(0, Ordering::Relaxed);
+        return;
+    }
+    let n = BLANK_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 300 == 0 {
+        eprintln!("replay3do: screen still blank after {n} frames ({state:?}): {summary}");
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn retro_run() {
     // Frontend callbacks must not be invoked while the core lock is held.
@@ -734,7 +809,7 @@ pub extern "C" fn retro_run() {
     }
     let pad = input_state.map(|state| joypad_mask(state)).unwrap_or(0);
 
-    let (samples, frame, width, height) = {
+    let (samples, frame, width, height, screen, summary) = {
         let mut c = lock();
         let Some(m) = c.machine.as_mut() else {
             return;
@@ -745,16 +820,38 @@ pub extern "C" fn retro_run() {
         }
         let samples = std::mem::take(&mut m.audio);
         let (fb, _, _) = m.screenshot();
-        // Crop the 1024-wide framebuffer to the advertised 320x240 view.
-        let width = 320usize;
-        let height = 240usize;
-        let mut frame = vec![0u32; width * height];
-        for y in 0..height {
-            let src = y * SCREEN_MAX_WIDTH;
-            frame[y * width..(y + 1) * width].copy_from_slice(&fb[src..src + width]);
-        }
-        (samples, frame, width as c_uint, height as c_uint)
+        let width = m.bus.madam.width() as usize;
+        let height = m.bus.madam.height() as usize;
+        let frame = visible_frame(fb, width, height);
+        let screen = classify_screen(
+            m.performance().cpu_instructions,
+            m.bus.madam.stats.vdl_entries,
+            m.bus.madam.stats.cel_lists,
+            m.bus.madam.stats.cel_pixels,
+            &frame,
+        );
+        let summary = format!(
+            "frame {} pc {:08x} display {}x{} clut_bypass {} vdl_entries {} cel_lists {} cel_pixels {} madam_writes {}",
+            m.frames,
+            m.cpu.pc(),
+            m.bus.madam.width(),
+            m.bus.madam.height(),
+            m.bus.madam.clut_bypass,
+            m.bus.madam.stats.vdl_entries,
+            m.bus.madam.stats.cel_lists,
+            m.bus.madam.stats.cel_pixels,
+            m.bus.stats.madam_writes,
+        );
+        (
+            samples,
+            frame,
+            width as c_uint,
+            height as c_uint,
+            screen,
+            summary,
+        )
     };
+    note_screen_state(screen, &summary);
 
     if let Some(video) = video {
         unsafe {
@@ -886,5 +983,61 @@ mod tests {
         assert_eq!(av.timing.fps, 60.0);
         assert_eq!(av.timing.sample_rate, 44100.0);
         assert_eq!(retro_get_region(), RETRO_REGION_NTSC);
+    }
+
+    #[test]
+    fn visible_frame_uses_the_framebuffer_stride() {
+        let mut fb = vec![0u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
+        for y in 0..SCREEN_MAX_HEIGHT {
+            for x in 0..SCREEN_MAX_WIDTH {
+                fb[y * SCREEN_MAX_WIDTH + x] = (y * 1000 + x) as u32;
+            }
+        }
+        let frame = visible_frame(&fb, 320, 240);
+        assert_eq!(frame.len(), 320 * 240);
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[319], 319);
+        // Row 1 comes from framebuffer row 1, not from offset 320 of row 0.
+        assert_eq!(frame[320], 1000);
+    }
+
+    #[test]
+    fn visible_frame_keeps_wide_vdl_lines() {
+        let mut fb = vec![0u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
+        fb[0] = 0xDEAD_BEEF;
+        fb[SCREEN_MAX_WIDTH] = 0x1234_5678;
+        let frame = visible_frame(&fb, 640, 240);
+        assert_eq!(frame.len(), 640 * 240);
+        assert_eq!(frame[0], 0xDEAD_BEEF);
+        assert_eq!(frame[640], 0x1234_5678);
+    }
+
+    #[test]
+    fn visible_frame_clamps_to_the_supported_area() {
+        let fb = vec![1u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
+        let frame = visible_frame(&fb, 0, SCREEN_MAX_HEIGHT + 10);
+        assert_eq!(frame.len(), SCREEN_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn screen_classification_distinguishes_stages() {
+        let blank = [0xFF00_0000u32; 16];
+        let varied = [0xFF00_0000u32, 0xFFFF_0000];
+        assert_eq!(classify_screen(0, 0, 0, 0, &blank), ScreenState::NoCpu);
+        assert_eq!(
+            classify_screen(10, 0, 0, 0, &blank),
+            ScreenState::VdlNotConfigured
+        );
+        assert_eq!(
+            classify_screen(10, 3, 1, 0, &blank),
+            ScreenState::CelDrawFailed
+        );
+        assert_eq!(
+            classify_screen(10, 3, 0, 0, &blank),
+            ScreenState::BlankFrame
+        );
+        assert_eq!(classify_screen(10, 3, 1, 8, &varied), ScreenState::Rendered);
+        // An empty frame must not panic.
+        assert_eq!(classify_screen(1, 1, 0, 0, &[]), ScreenState::BlankFrame);
     }
 }
