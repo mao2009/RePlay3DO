@@ -849,9 +849,9 @@
     },
     {
       "file": "crates/replay3do-madam/src/lib.rs",
-      "sha256": "4dbb10bfea33b9ad0eaf9e718c75ade18afbc6562d48a59910479d24062137c3",
-      "lines": 860,
-      "tokens": 6174,
+      "sha256": "3d0d5cf064c81d8ee3b7fa377f0037c3ee7f7501ed920bea77d991289ab5242b",
+      "lines": 861,
+      "tokens": 6172,
       "whole_file": {
         "raw": {
           "reference": "/home/loach/src/opera-libretro/libopera/opera_arm.c",
@@ -890,7 +890,7 @@
         },
         {
           "name": "vdl_display_mode_changes_on_entry_line",
-          "line": 669,
+          "line": 670,
           "tokens": 217,
           "covered_tokens": 0,
           "coverage": 0.0,
@@ -899,7 +899,7 @@
         },
         {
           "name": "cel_list_is_walked_and_counted",
-          "line": 780,
+          "line": 781,
           "tokens": 127,
           "covered_tokens": 0,
           "coverage": 0.0,
@@ -909,7 +909,7 @@
         {
           "name": "blit_cel",
           "line": 468,
-          "tokens": 671,
+          "tokens": 669,
           "covered_tokens": 0,
           "coverage": 0.0,
           "longest_run": 13,
@@ -917,7 +917,7 @@
         },
         {
           "name": "cel_black_pixels_are_transparent_unless_bgnd",
-          "line": 803,
+          "line": 804,
           "tokens": 166,
           "covered_tokens": 0,
           "coverage": 0.0,
@@ -926,7 +926,7 @@
         },
         {
           "name": "vdl_renders_16bpp_line",
-          "line": 617,
+          "line": 618,
           "tokens": 195,
           "covered_tokens": 0,
           "coverage": 0.0,
@@ -1164,7 +1164,7 @@
           "candidate_file": "crates/replay3do-madam/src/lib.rs",
           "value": 31744,
           "hex": "0x7c00",
-          "candidate_line": 628,
+          "candidate_line": 629,
           "reference_files": [
             "/home/loach/src/opera-libretro/libopera/opera_vdlp.c"
           ]
@@ -1173,7 +1173,7 @@
           "candidate_file": "crates/replay3do-madam/src/lib.rs",
           "value": 992,
           "hex": "0x3e0",
-          "candidate_line": 629,
+          "candidate_line": 630,
           "reference_files": [
             "/home/loach/src/opera-libretro/libopera/opera_vdlp.c"
           ]
@@ -1182,7 +1182,7 @@
           "candidate_file": "crates/replay3do-madam/src/lib.rs",
           "value": 4294901760,
           "hex": "0xffff0000",
-          "candidate_line": 634,
+          "candidate_line": 635,
           "reference_files": [
             "/home/loach/src/opera-libretro/libopera/opera_dsp.c",
             "/home/loach/src/opera-libretro/libopera/opera_madam.c"
@@ -1192,7 +1192,7 @@
           "candidate_file": "crates/replay3do-madam/src/lib.rs",
           "value": 5120,
           "hex": "0x1400",
-          "candidate_line": 653,
+          "candidate_line": 654,
           "reference_files": [
             "/home/loach/src/opera-libretro/libopera/opera_madam.c"
           ]
@@ -5304,8 +5304,8 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "candidate_block": "vdl_display_mode_changes_on_entry_line",
       "candidate_lines": [
-        675,
-        678
+        676,
+        679
       ],
       "reference_file": "/home/loach/src/opera-libretro/libopera/opera_cdrom.c",
       "reference_lines": [
@@ -5320,8 +5320,8 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "candidate_block": "cel_list_is_walked_and_counted",
       "candidate_lines": [
-        784,
-        784
+        785,
+        785
       ],
       "reference_file": "/home/loach/src/opera-libretro/libopera/opera_arm.c",
       "reference_lines": [
@@ -5352,8 +5352,8 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "candidate_block": "cel_black_pixels_are_transparent_unless_bgnd",
       "candidate_lines": [
-        813,
-        816
+        814,
+        817
       ],
       "reference_file": "/home/loach/src/opera-libretro/libopera/opera_arm.c",
       "reference_lines": [
@@ -5400,8 +5400,8 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "candidate_block": "vdl_renders_16bpp_line",
       "candidate_lines": [
-        634,
-        635
+        635,
+        636
       ],
       "reference_file": "/home/loach/src/opera-libretro/libopera/opera_madam.c",
       "reference_lines": [
@@ -5416,8 +5416,8 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "candidate_block": "cel_black_pixels_are_transparent_unless_bgnd",
       "candidate_lines": [
-        807,
-        809
+        808,
+        810
       ],
       "reference_file": "/home/loach/src/opera-libretro/libopera/opera_arm.c",
       "reference_lines": [
@@ -6638,7 +6638,7 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "value": 31744,
       "hex": "0x7c00",
-      "candidate_line": 628,
+      "candidate_line": 629,
       "reference_files": [
         "/home/loach/src/opera-libretro/libopera/opera_vdlp.c"
       ]
@@ -6647,7 +6647,7 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "value": 992,
       "hex": "0x3e0",
-      "candidate_line": 629,
+      "candidate_line": 630,
       "reference_files": [
         "/home/loach/src/opera-libretro/libopera/opera_vdlp.c"
       ]
@@ -6656,7 +6656,7 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "value": 4294901760,
       "hex": "0xffff0000",
-      "candidate_line": 634,
+      "candidate_line": 635,
       "reference_files": [
         "/home/loach/src/opera-libretro/libopera/opera_dsp.c",
         "/home/loach/src/opera-libretro/libopera/opera_madam.c"
@@ -6666,7 +6666,7 @@
       "candidate_file": "crates/replay3do-madam/src/lib.rs",
       "value": 5120,
       "hex": "0x1400",
-      "candidate_line": 653,
+      "candidate_line": 654,
       "reference_files": [
         "/home/loach/src/opera-libretro/libopera/opera_madam.c"
       ]
@@ -6730,7 +6730,7 @@
       "reason": "4DO source mirror not present"
     }
   ],
-  "audit_head": "175ff24c8f5b3e725776f51e5c9d826faf71e388",
+  "audit_head": "a6d5bfdc333b6a6abdcb538e34e8ca4bbd19a95e",
   "tool": "scripts/code-similarity.py",
   "manual_confirmation": "unconfirmed",
   "reference_files": [
@@ -7123,7 +7123,7 @@
     },
     {
       "path": "crates/replay3do-madam/src/lib.rs",
-      "sha256": "4dbb10bfea33b9ad0eaf9e718c75ade18afbc6562d48a59910479d24062137c3",
+      "sha256": "3d0d5cf064c81d8ee3b7fa377f0037c3ee7f7501ed920bea77d991289ab5242b",
       "language": "rust"
     },
     {
