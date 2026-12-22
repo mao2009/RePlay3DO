@@ -190,3 +190,101 @@ per-item classification, a "reference observed, not copied" evidence field, an
 external-asset check for release artifacts, and SPDX/NOTICE generation.
 Regression-test candidates: the `file` misclassification of `.rs` files, the
 first-party-unlicensed case, and advisory reachability through a dependency.
+
+## 11. Round 5 additional audit (CR-R4-L01..L04)
+
+### CR-R4-L02: audit target record
+
+| Field | Value |
+|---|---|
+| Repository / branch | mao2009/RePlay3DO, `mao2009/bullhead` |
+| Start HEAD | `15646fd` |
+| Tracked files | 67 before the round-5 documents |
+| Commits | 11 before the round-5 commit |
+| Largest Git blob | 44 KB Rust source |
+| Round-5 diff | XBUS register direction, CLIO/XBUS fixes, documents |
+| Method | `git ls-files`, `git rev-list --objects --all`, `cargo metadata`, `cargo deny` |
+
+The final HEAD is the commit containing this document. Inventory commands are
+listed in §1 so they can be re-run at any SHA.
+
+### CR-R4-L01: per-subsystem provenance comparison
+
+Manual comparison against Opera's C sources was performed for the subsystems
+below. No automated similarity scanner is installed; this is a documented
+limitation, not a clean bill of health.
+
+| Subsystem | Reference | RePlay3DO | Independence evidence | Classification |
+|---|---|---|---|---|
+| ARM60 | `opera_arm.c`, giant C switch, macros, `CPU.USER`/`CPU.CASH` arrays | `replay3do-cpu/src/arm.rs`, one Rust method per instruction class, `Mode` enum, banked arrays | different decomposition, identifiers, comments and control flow; semantics from the ARM architecture | `MIT_COMPATIBLE` |
+| MADAM/CEL | `opera_madam.c`, full CEL pipeline | `replay3do-madam/src/lib.rs`, simplified VDL/CCoB blitter | different structure and a documented subset | `MIT_COMPATIBLE` |
+| CLIO | `opera_clio.c`, FIFO/DMA/timer state machine | `replay3do-clio/src/lib.rs`, register window, simple timers | different model | `MIT_COMPATIBLE` |
+| DSP | `opera_dsp.c`, 1520-line interpreter with precomputed tables | `replay3do-dsp/src/lib.rs`, tag-based ALU subset | no tables or code copied; field layout from hardware behaviour | `MIT_COMPATIBLE` |
+| CD-ROM/XBUS | `opera_cdrom.c`, `opera_xbus*.c` | `replay3do-core/src/cdrom.rs`, simplified CDB model | different structure and scope | `MIT_COMPATIBLE` |
+| DMA | `clio_handle_dma` | `DeviceBus::xbus_dma` | behaviour observed, code different | `MIT_COMPATIBLE` |
+| Constants / tables | register offsets, memory map | same numeric values where hardware defines them | facts from public hardware docs, not expression | `MIT_COMPATIBLE` |
+| Boot handling | `opera_bios.c` table, `opera_boot.h` | no Boot code; external ROM path | no Boot code in the tree | `NOT_APPLICABLE` |
+
+AI-assisted code: the Rust was generated in this project under supervision.
+That says nothing about model training data; the limitation is recorded in
+§3/§9 and is not used as a safety argument.
+
+### CR-R4-L03: FreeDO/Opera commercial conditions
+
+Verbatim points from the FreeDO/Opera `LICENSE` (quoted for audit):
+
+* owners may develop closed-source derivative work,
+* non-commercial uses of the sources **or knowledge obtained by studying or
+  reverse engineering** must carry full credits,
+* commercial uses of the sources **or knowledge** are forbidden without
+  owners' approval,
+* these notes take precedence over the GNU LGPL.
+
+Classification of our activities:
+
+| Activity | Classification | Consequence |
+|---|---|---|
+| Using public 3DO/ARM hardware documentation | not FreeDO-derived | no FreeDO obligation |
+| Observing hardware behaviour through Opera (traces, save states) | knowledge obtained by studying the reference | credit given; commercial-use question flagged |
+| Reading Opera source for register maps | knowledge from the source | credit given; commercial-use question flagged |
+| Direct code copy | not done | - |
+| Substantive translation | not done | - |
+| Executing Opera Boot as a separate external ROM | separate program | GPL-2.0-only applies to the ROM, not to RePlay3DO |
+
+Whether the "knowledge" clause restricts independently written code, and
+whether it is enforceable, is a legal question. This audit does not decide it;
+it records the facts, credits the authors, and asks for Owner/legal review.
+
+### CR-R4-L04: packages without license files
+
+| Package | Version | Official source | License expression | Copyright / text |
+|---|---|---|---|---|
+| r-efi | 7.2.0 (also 5.3.0 in the tree) | github.com/r-efi/r-efi | MIT OR Apache-2.0 OR LGPL-2.1-or-later | metadata only in the crate source; MIT elected by RePlay3DO |
+| sdl2-sys | 0.38.1 | github.com/rust-sdl2/rust-sdl2 | MIT AND Zlib | SDL `LICENSE.txt` is present; the crate's own MIT text is in the upstream repo |
+| winapi-i686-pc-windows-gnu | 0.4.0 | github.com/retep998/winapi-rs | MIT/Apache-2.0 | shim crate, no license file; upstream text; not in Linux artifacts |
+| winapi-x86_64-pc-windows-gnu | 0.4.0 | github.com/retep998/winapi-rs | MIT/Apache-2.0 | same |
+| zmd-core | 0.1.0 | github.com/mao2009/zmd-rs | MIT | MIT text in the zmd-rs workspace (`Copyright (c) 2026 loach`) |
+
+`THIRD_PARTY_LICENSES.md` reproduces every license text found locally and
+marks these five sections with their metadata expression. They are not silently
+treated as unlicensed.
+
+## 12. ZMD / zip advisory assessment
+
+* `zip` version: **2.6.1** (via `zmd-core 0.1.0`).
+* Affected: `RUSTSEC-2026-0367`, `-0368`, `-0369`, `-0429`, `-0545`, `-0548`.
+  Patched versions: `>= 9.0.0` (and `>= 9.0.5` for `-0548`).
+* The advisories concern `ZipArchive::extract` / `ZipStreamReader::extract`
+  (SUID bits, symlink targets, permissions through symlinks, abort on a large
+  declared size, unauthenticated AES entries, local-header name mismatch).
+* Reachability in RePlay3DO: our media layer uses bounded random access
+  (`ZmdArchive::read_at`/`read_range`), not `extract`. The vulnerable extraction
+  APIs are reachable through `zmd-core`'s public API, not through our code
+  path. Until `zmd-core` updates:
+  - do not process untrusted ZMD files (KI-027),
+  - do not call ZMD extraction APIs from RePlay3DO.
+* Permanent removal of ZMD or a format change is out of scope; the fix belongs
+  upstream in `zmd-core`/`zip`.
+
+`bincode` 1.3 is unmaintained (`RUSTSEC-2025-0141`, no patch available); tracked
+as KI-028 for a future format change.

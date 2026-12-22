@@ -276,9 +276,6 @@ impl Machine {
                 self.pc_set.insert(self.cpu.pc());
             }
             if self.pc_trace_limit > 0 {
-                if self.pc_trace.len() >= self.pc_trace_limit {
-                    self.pc_trace.pop_front();
-                }
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
@@ -343,9 +340,6 @@ impl Machine {
                 self.pc_set.insert(self.cpu.pc());
             }
             if self.pc_trace_limit > 0 {
-                if self.pc_trace.len() >= self.pc_trace_limit {
-                    self.pc_trace.pop_front();
-                }
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }

@@ -266,10 +266,10 @@ impl DeviceBus {
             0x034 => {
                 let off = addr - CLIO_BASE;
                 if (0x500..0x600).contains(&off) {
-                    if (0x580..0x5C0).contains(&off) {
-                        self.cdrom.read_data_word(&mut self.media)
-                    } else {
-                        self.cdrom.read(off, &mut self.media)
+                    match off {
+                        0x580..=0x5BF => self.cdrom.read_status_byte(),
+                        0x5C0..=0x5FF => self.cdrom.read_data_word(&mut self.media),
+                        _ => self.cdrom.read(off, &mut self.media),
                     }
                 } else {
                     self.clio.peek(off)
@@ -429,17 +429,20 @@ impl Bus for DeviceBus {
             }
             0x034 => {
                 let off = addr - CLIO_BASE;
-                if (0x580..0x5C0).contains(&off) {
-                    self.cdrom.read_data_byte(&mut self.media)
-                } else if (0x500..0x600).contains(&off) {
-                    self.cdrom.read(off & !3, &mut self.media) & 0xFF
-                } else {
-                    let w = if matches!(off & !3, 0x30 | 0x34) {
-                        self.clio.peek(off & !3)
-                    } else {
-                        self.clio.peek_raw(off & !3)
-                    };
-                    (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+                match off {
+                    0x580..=0x5BF => self.cdrom.read_status_byte(),
+                    0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.read(off & !3, &mut self.media) & 0xFF
+                    }
+                    _ => {
+                        let w = if matches!(off & !3, 0x30 | 0x34) {
+                            self.clio.peek(off & !3)
+                        } else {
+                            self.clio.peek_raw(off & !3)
+                        };
+                        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+                    }
                 }
             }
             _ => 0xFF,
@@ -471,19 +474,24 @@ impl Bus for DeviceBus {
             }
             0x034 => {
                 let off = addr - CLIO_BASE;
-                if (0x580..0x5C0).contains(&off) {
-                    let hi = self.cdrom.read_data_byte(&mut self.media);
-                    let lo = self.cdrom.read_data_byte(&mut self.media);
-                    (hi << 8) | lo
-                } else if (0x500..0x600).contains(&off) {
-                    self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
-                } else {
-                    let w = if matches!(off & !3, 0x30 | 0x34) {
-                        self.clio.peek(off & !3)
-                    } else {
-                        self.clio.peek_raw(off & !3)
-                    };
-                    (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+                match off {
+                    0x580..=0x5BF => self.cdrom.read_status_byte(),
+                    0x5C0..=0x5FF => {
+                        let hi = self.cdrom.read_data_byte(&mut self.media);
+                        let lo = self.cdrom.read_data_byte(&mut self.media);
+                        (hi << 8) | lo
+                    }
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
+                    }
+                    _ => {
+                        let w = if matches!(off & !3, 0x30 | 0x34) {
+                            self.clio.peek(off & !3)
+                        } else {
+                            self.clio.peek_raw(off & !3)
+                        };
+                        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+                    }
                 }
             }
             _ => 0xFFFF,
@@ -647,15 +655,15 @@ mod tests {
             .write_param(&[0, 0, 0, 0, 1, 0, 0, 1, 0], &mut b.media);
         // Nothing is fetched until the FIFO is actually read.
         assert_eq!(b.cdrom.queued_bytes(), 0);
-        let _ = b.peek8(CLIO_BASE + 0x580);
+        let _ = b.peek8(CLIO_BASE + 0x5C0);
         assert_eq!(b.cdrom.queued_bytes(), 0, "peek must not fetch a sector");
         // A real read fetches the sector and pops one byte.
-        let _ = b.read8(CLIO_BASE + 0x580);
+        let _ = b.read8(CLIO_BASE + 0x5C0);
         let before = b.cdrom.queued_bytes();
         assert_eq!(before, 2047);
-        let _ = b.peek8(CLIO_BASE + 0x580);
+        let _ = b.peek8(CLIO_BASE + 0x5C0);
         assert_eq!(b.cdrom.queued_bytes(), before, "peek must not pop");
-        let _ = b.read8(CLIO_BASE + 0x580);
+        let _ = b.read8(CLIO_BASE + 0x5C0);
         assert_eq!(b.cdrom.queued_bytes(), before - 1);
     }
 

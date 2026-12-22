@@ -305,3 +305,15 @@ word-only MMIO trace; refreshed stale docs.
 License notes LR-01..LR-06: inventory re-pinned, license-text bundle
 generated, MIT verdict qualified, per-package inventory added, MPL removed
 from the allow list, `cargo deny` added to CI.
+
+## Round 5 (CD-ROM/XBUS correction and provenance audit)
+
+* XBUS register layout corrected to the reference decode: reads at `0x580`
+  return FIFO status, reads at `0x5C0` return data; writes keep command at
+  `0x580` and parameters at `0x5C0`.
+* Boot measurement: 38 CD-ROM commands by frame 1800, 0 sectors, no DMA, no
+  OS load. First XBUS register divergence is the poll value at PC `0x484`.
+* Additional provenance audit: per-subsystem comparison, audit target record,
+  FreeDO commercial-condition classification, five packages without license
+  files, ZMD/zip advisory assessment (`docs/license-audit.md` §11-12).
+* Shared-analysis reuse notes: `docs/analysis-framework.md`.

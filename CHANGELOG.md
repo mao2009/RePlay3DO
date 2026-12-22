@@ -85,6 +85,15 @@ emulator.
 * Known advisory follow-ups: `bincode` unmaintained; `zip` advisories through
   `zmd-core`.
 
+### Round 5 (CD-ROM/XBUS and provenance)
+
+* XBUS register direction corrected (`0x580` status, `0x5C0` data), which
+  changes how the Boot ROM and CD-ROM exchange data.
+* Additional license audit: per-subsystem provenance comparison, audit target
+  record, FreeDO commercial-condition classification, missing license texts,
+  ZMD/zip advisory assessment.
+* Shared differential-analysis reuse notes.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction

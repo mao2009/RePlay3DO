@@ -1,40 +1,46 @@
 # Development Progress
 
-Updated: 2026-12-22 (round 4 - OS boot attempt and license audit)
+Updated: 2026-12-22 (round 5)
 
 ## Current phase
 
-Round 4 complete for this session. Candidate on `mao2009/bullhead`
-(Draft PR #1), awaiting the Owner's next decision.
+Round 5: CD-ROM/XBUS correction and additional code-provenance audit.
+Candidate on `mao2009/bullhead` (Draft PR #1).
 
-## Boot investigation (round 4)
+## Boot investigation (round 5)
 
 | Item | Result |
 |---|---|
-| Opera Boot | `/tmp/opera-boot.bin`, sha256 `6cbd0664...` (verified again), GPL-2.0-only, external only |
-| Reference | isolated `/tmp/opera-ref` copy instrumented with PC and MMIO traces |
-| Fixed this round | CLIO power-on status (`0x28 = 1`, `0x400 = 0x80`) observed in the reference |
-| MMIO comparison | identical for the first 3,966 MMIO accesses (PC-aligned) |
-| First divergence | after the XBUS helper returns: RePlay3DO enters a VCNT delay at PC `0x1a24`, Opera continues at PC `0x254` |
-| CD-ROM | 5 commands issued (TEST UNIT READY class), 0 sectors, no DMA |
+| Start HEAD | `15646fd` |
+| XBUS register direction | Fixed: `0x580` is the FIFO status byte, `0x5C0` is data. Reads and writes now follow the reference layout. |
+| CD-ROM commands | 38 issued by frame 1800 (TEST UNIT READY polling) |
+| Sector reads | 0 |
+| XBUS DMA | not triggered |
 | OS load | not reached |
+| First XBUS register divergence | poll `0x540` at PC `0x484`: reference `0x10`, ours `0x80`; reference status FIFO `0x82` |
 
-## License audit (round 4)
+The remaining gap is the CD-ROM device state machine (poll/status semantics),
+which would need a faithful model of the drive phases.
 
-* `docs/license-audit.md`: scope, reference licenses, provenance ledger, Opera
-  Boot separation, dependency inventory, Git/artifact audit, findings,
-  MIT recommendation (`MIT_ADOPTION_READY_WITH_NOTICES`), limitations and
-  license-analyzer feedback.
-* `cargo-deny`: third-party licenses pass; only the 11 first-party crates are
-  unlicensed pending the Owner decision. Advisories: `bincode` unmaintained,
-  `zip` advisories via `zmd-core` (KI-027/KI-028).
-* No BIOS, Boot ROM, game data, NVRAM or state in the tree or history.
+## License audit (round 5)
 
-## Agent usage (round 4)
+* Additional audit sections: per-subsystem provenance comparison, audit target
+  record, FreeDO commercial-condition classification, five packages without
+  license files, and the ZMD/zip advisory assessment
+  (`docs/license-audit.md` §11-12).
+* `zip` 2.6.1 via `zmd-core` is affected by six advisories; patched versions
+  are `>= 9.0.0` / `>= 9.0.5`. The vulnerable APIs are archive extraction, not
+  RePlay3DO's bounded read path. Untrusted ZMD processing stays restricted.
+* MIT remains the recommended direction; verdict stays
+  `PROVENANCE_REVIEW_REQUIRED` until the FreeDO knowledge question is resolved.
+* `docs/analysis-framework.md` records what can be shared with future
+  RePlaySS/RePlayPSX/compatible-BIOS work and what is 3DO specific.
+
+## Agent usage (round 5)
 
 | Item | Value |
 |---|---|
-| Launched | 2 (code review, license audit review) |
+| Launched | 2 (code review, license review) |
 | Completed | 2 |
 | Failed | 0 |
 | Max parallel | 2 |
@@ -45,7 +51,7 @@ Round 4 complete for this session. Candidate on `mao2009/bullhead`
 |---|---|
 | `cargo build --workspace` | PASS |
 | `cargo build --release --workspace` | PASS |
-| `cargo test --workspace` | PASS (77 tests) |
+| `cargo test --workspace` | PASS (79 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
 | `cargo-architecture check` | 0 violations (warnings only) |
@@ -55,11 +61,10 @@ Round 4 complete for this session. Candidate on `mao2009/bullhead`
 
 ## Remaining blockers
 
-1. The first true boot divergence is localized but not yet explained: a return
-   path after the XBUS helper leads RePlay3DO into a VCNT delay.
-2. CD-ROM data transfer (DMA) has not been driven by boot code.
+1. CD-ROM drive phase model (poll/status) so the Boot ROM can read sectors.
+2. XBUS DMA has not been driven by boot code.
 3. Owner decisions: MIT adoption, merge/tag/release, advisory remediation.
 
 ## Elapsed time
 
-About 30 minutes of boot work plus the license audit and review waits.
+About 25 minutes of work plus 5 minutes of review waiting.

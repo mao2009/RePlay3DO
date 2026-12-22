@@ -288,6 +288,17 @@ impl Cdrom {
         }
     }
 
+    /// Read the FIFO status byte (register 0x580).
+    pub fn read_status_byte(&mut self) -> u32 {
+        if let Some(status) = self.status_fifo.pop_front() {
+            status as u32
+        } else if self.has_data() {
+            STATUS_DATA_AVAILABLE
+        } else {
+            self.status
+        }
+    }
+
     /// Read four data-FIFO bytes as a big-endian word.
     pub fn read_data_word(&mut self, media: &mut MediaManager) -> u32 {
         let mut value = 0u32;
