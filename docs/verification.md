@@ -333,3 +333,16 @@ from the allow list, `cargo deny` added to CI.
   so no sector data is consumed and the OS is not loaded.
 * Unit tests cover MSF conversion, read packets returning the addressed
   sector, drive identification, unknown-command accounting and poll state.
+
+## Round 9 (poll control split)
+
+* CLIO/XBUS poll register split into control bits (power-on `0x80`, cleared by
+  writing `0x80`) and the derived response-pending bit. The reference reports
+  `0` while a sector read transfer is active.
+* The zero command packet returns the observed `0x82` response.
+* Disc change clears the guest-visible error, leadout and disc id state.
+* Instruction-window comparison after the fifth command packet: the first
+  35,143 PCs are identical to the reference, then the reference branches at
+  PC `0x530` based on a driver state variable. The driver state is fed by the
+  drive responses, so the remaining gap is in the response stream.
+* Not reached: sector consumption, OS load, game boot.

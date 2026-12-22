@@ -148,7 +148,8 @@ No `LICENSE_CONFLICT` was found in the distributed code or its dependencies.
 
 Basis:
 
-* all Rust code is original to this project and can be released under MIT,
+* all Rust code was written in this project and no copied or translated reference code was found; technical independence is supported but not formally proven (manual comparison, no similarity scanner until §14),
+* MIT is technically supportable for the original expression only if the FreeDO/Opera knowledge clause is not binding (see LA-02 and §13.4),
 * all linked dependencies are permissive or permissively selectable and keep
   their own licenses and notices; MIT does not replace them,
 * no copyleft or proprietary code is linked,

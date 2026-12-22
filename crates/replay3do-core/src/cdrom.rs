@@ -110,7 +110,7 @@ impl Cdrom {
         Self {
             selected: 0,
             status: 0,
-            poll: 0,
+            poll: 0x80,
             current_lba: 0,
             pending_sectors: 0,
             disc_leadout: 0,
@@ -131,7 +131,7 @@ impl Cdrom {
 
     pub fn reset(&mut self) {
         self.status = 0;
-        self.poll = 0;
+        self.poll = 0x80;
         self.current_lba = 0;
         self.pending_sectors = 0;
         self.out.clear();
@@ -149,7 +149,6 @@ impl Cdrom {
         self.packet.clear();
         self.pending_sectors = 0;
         self.current_lba = 0;
-        self.poll = 0;
         self.tray_open = !inserted;
         self.disc_changed = true;
         self.status |= STATUS_MEDIA_CHANGED;
@@ -207,11 +206,18 @@ impl Cdrom {
         match offset {
             0x500..=0x53F => self.selected,
             0x540..=0x57F => {
-                // The reference reports response-pending (0x10) for status
-                // commands and 0 during sector transfer; data availability is
-                // not signalled through this register.
-                let value = self.poll;
-                value
+                // Control bits (written by the guest) combined with the
+                // response-pending state bit. The reference reports 0 while a
+                // sector read transfer is active.
+                let transferring = self.last_command == CMD_READ
+                    && (self.pending_sectors > 0 || !self.out.is_empty());
+                if transferring {
+                    0
+                } else if !self.response.is_empty() {
+                    POLL_RESPONSE
+                } else {
+                    self.poll & !POLL_RESPONSE
+                }
             }
             0x580..=0x5BF => self.read_status_byte(),
             0x5C0..=0x5FF => self.read_data_byte(media),
@@ -221,11 +227,7 @@ impl Cdrom {
 
     /// Read one response byte (register `0x580`).
     pub fn read_status_byte(&mut self) -> u32 {
-        let value = self.response.pop_front().unwrap_or(0);
-        if self.response.is_empty() {
-            self.poll = 0;
-        }
-        value as u32
+        self.response.pop_front().unwrap_or(0) as u32
     }
 
     /// Read one data byte (register `0x5C0`).
@@ -275,14 +277,18 @@ impl Cdrom {
         match offset {
             0x500..=0x53F => self.selected = value,
             0x540..=0x57F => {
-                // Writing bit 0 resets the FIFOs on the reference.
+                // Bit 0 resets the FIFOs; bit 7 is a control bit that is
+                // cleared by writing one (POLRE on the reference). Other bits
+                // are unconfirmed and not invented.
                 if value & 1 != 0 {
                     self.out.clear();
                     self.response.clear();
                     self.packet.clear();
                     self.pending_sectors = 0;
                 }
-                self.poll = value & !1;
+                if value & 0x80 != 0 {
+                    self.poll &= !0x80;
+                }
             }
             // Byte-wide FIFOs: a 32-bit store contributes its low byte.
             0x580..=0x5BF => self.write_command(&[(value & 0xFF) as u8], media),
@@ -327,6 +333,11 @@ impl Cdrom {
         self.last_command = packet[0];
         self.refresh_disc_info(media);
         match packet[0] {
+            0x00 => {
+                // Observed drive response to the zero packet: a single 0x82.
+                self.command_name = "GET_STATUS".into();
+                self.push_response(&[0x82]);
+            }
             0x10 => {
                 self.command_name = "READ".into();
                 let lba = msf_to_lba(packet[1], packet[2], packet[3]);
@@ -387,13 +398,8 @@ impl Cdrom {
                 self.status |= STATUS_ERROR;
             }
         }
-        // The reference reports a pending response for status commands but
-        // not during a sector read, and never when there is nothing to read.
-        self.poll = if packet[0] == CMD_READ || self.response.is_empty() {
-            0
-        } else {
-            POLL_RESPONSE
-        };
+        // `poll` holds control bits only; the response-pending bit is derived
+        // from the response FIFO in `read(0x540)`.
     }
 
     fn refresh_disc_info(&mut self, media: &mut MediaManager) {
@@ -591,7 +597,8 @@ mod tests {
         while cd.has_status() {
             cd.read_status_byte();
         }
-        assert_eq!(cd.read(0x540, &mut media), 0);
+        // The power-on control bit remains until the guest clears it.
+        assert_eq!(cd.read(0x540, &mut media), 0x80);
         send(&mut cd, &mut media, [0x10, 0, 2, 0, 0, 0, 1]);
         assert_eq!(
             cd.read(0x540, &mut media),
@@ -680,8 +687,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
-        assert_eq!(cd.read(0x540, &mut media), 0);
+        // Power-on control bit, cleared by writing 0x80 to the poll register.
+        assert_eq!(cd.read(0x540, &mut media), 0x80);
         send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
         assert_eq!(cd.read(0x540, &mut media), POLL_RESPONSE);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        assert_eq!(cd.read(0x540, &mut media), 0x80);
+        cd.write(0x540, 0x80, &mut media);
+        assert_eq!(cd.read(0x540, &mut media), 0);
     }
 }

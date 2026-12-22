@@ -123,6 +123,16 @@ emulator.
 * CD-ROM: disc change clears leadout/disc id/error; read failure is
   distinguishable from valid zero data.
 
+### Round 9 (poll control split)
+
+* XBUS poll register separated into control bits and the derived
+  response-pending state; the power-on control bit is cleared by writing
+  `0x80`.
+* Zero command packet returns the observed `0x82` response.
+* Instruction-window alignment against the reference localized the first
+  divergence to the CD driver state after the read packet.
+* Audit document: overstated MIT sentence corrected.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction
