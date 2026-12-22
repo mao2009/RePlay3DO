@@ -19,9 +19,9 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 use replay3do_core::{
-    Machine, MachineConfig, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_START, PAD_UP,
+    Machine, MachineConfig, SwapPolicy, AUDIO_SAMPLE_RATE, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT,
+    PAD_RIGHT, PAD_START, PAD_UP, SCREEN_MAX_HEIGHT, SCREEN_MAX_WIDTH,
 };
-use replay3do_media::SwapPolicy;
 
 pub const RETRO_API_VERSION: c_uint = 1;
 
@@ -241,7 +241,7 @@ pub extern "C" fn retro_deinit() {
 
 static LIBRARY_NAME: &[u8] = b"RePlay3DO\0";
 static LIBRARY_VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
-static VALID_EXTENSIONS: &[u8] = b"cue|iso|chd|zmd|m3u\0";
+static VALID_EXTENSIONS: &[u8] = b"cue|iso|zmd|m3u\0";
 
 #[no_mangle]
 pub unsafe extern "C" fn retro_get_system_info(info: *mut retro_system_info) {
@@ -266,13 +266,13 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut retro_system_av_inf
         geometry: retro_game_geometry {
             base_width: 320,
             base_height: 240,
-            max_width: replay3do_madam::MAX_WIDTH as c_uint,
-            max_height: replay3do_madam::MAX_HEIGHT as c_uint,
+            max_width: SCREEN_MAX_WIDTH as c_uint,
+            max_height: SCREEN_MAX_HEIGHT as c_uint,
             aspect_ratio: 4.0 / 3.0,
         },
         timing: retro_system_timing {
             fps: 60.0,
-            sample_rate: replay3do_dsp::SAMPLE_RATE as f64,
+            sample_rate: AUDIO_SAMPLE_RATE as f64,
         },
     };
 }
@@ -355,7 +355,14 @@ unsafe extern "C" fn disk_get_image_index() -> c_uint {
 unsafe extern "C" fn disk_set_image_index(index: c_uint) -> bool {
     let mut c = lock();
     match c.machine.as_mut() {
-        Some(m) => m.insert_disc_index(index as usize).is_ok(),
+        Some(m) => {
+            if m.bus.media.has_disc() {
+                m.insert_disc_index(index as usize).is_ok()
+            } else {
+                // Tray open: only select the image, do not insert or reset.
+                m.bus.media.select_index(index as usize).is_ok()
+            }
+        }
         None => false,
     }
 }
@@ -368,10 +375,7 @@ unsafe extern "C" fn disk_get_num_images() -> c_uint {
         .unwrap_or(0) as c_uint
 }
 
-unsafe extern "C" fn disk_replace_image_index(
-    _index: c_uint,
-    info: *const retro_game_info,
-) -> bool {
+unsafe extern "C" fn disk_replace_image_index(index: c_uint, info: *const retro_game_info) -> bool {
     let Some(info) = info.as_ref() else {
         return false;
     };
@@ -380,17 +384,52 @@ unsafe extern "C" fn disk_replace_image_index(
     };
     let mut c = lock();
     match c.machine.as_mut() {
-        Some(m) => m.insert_disc(path).is_ok(),
+        Some(m) => {
+            let index = index as usize;
+            if m.bus.media.replace_index(index, &path).is_err() {
+                return false;
+            }
+            // If the replaced image is the selected one and the tray is
+            // closed, reopen it (swap policy applies).
+            if m.bus.media.current_index() == Some(index) && m.bus.media.has_disc() {
+                m.insert_disc_index(index).is_ok()
+            } else {
+                true
+            }
+        }
         None => false,
     }
 }
 
 unsafe extern "C" fn disk_add_image_index() -> bool {
-    false
+    let mut c = lock();
+    match c.machine.as_mut() {
+        Some(m) => {
+            m.bus.media.add_slot();
+            true
+        }
+        None => false,
+    }
 }
 
-unsafe extern "C" fn disk_set_initial_image(_index: c_uint, _path: *const c_char) -> bool {
-    false
+unsafe extern "C" fn disk_set_initial_image(index: c_uint, path: *const c_char) -> bool {
+    let Some(path) = cstr_opt(path) else {
+        return false;
+    };
+    let mut c = lock();
+    let Some(m) = c.machine.as_mut() else {
+        return false;
+    };
+    let labels = m.bus.media.labels();
+    if labels
+        .get(index as usize)
+        .map(|l| l == &path)
+        .unwrap_or(false)
+    {
+        m.bus.media.select_index(index as usize).is_ok()
+    } else {
+        false
+    }
 }
 
 unsafe extern "C" fn disk_get_image_path(index: c_uint, path: *mut c_char, len: usize) -> bool {
@@ -572,6 +611,27 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
         Ok(m) => m,
         Err(_) => return false,
     };
+    if !machine.bios_present() {
+        eprintln!("replay3do: no 3DO BIOS found in the system directory; boot is not possible");
+        if let Some(env) = env {
+            let msg = b"No 3DO BIOS found in the system directory\0";
+            #[repr(C)]
+            struct RetroMessage {
+                msg: *const c_char,
+                frames: c_uint,
+            }
+            let mut message = RetroMessage {
+                msg: msg.as_ptr() as *const c_char,
+                frames: 180,
+            };
+            unsafe {
+                env(
+                    6, // RETRO_ENVIRONMENT_SET_MESSAGE
+                    &mut message as *mut _ as *mut c_void,
+                );
+            }
+        }
+    }
     let mut c = lock();
     c.machine = Some(machine);
     c.nvram_path = nvram_path;
@@ -657,35 +717,59 @@ fn joypad_mask(state: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i1
 
 #[no_mangle]
 pub extern "C" fn retro_run() {
-    let mut c = lock();
-    let input_poll = c.callbacks.input_poll;
-    let input_state = c.callbacks.input_state;
+    // Frontend callbacks must not be invoked while the core lock is held.
+    let (input_poll, input_state, video, audio_batch, audio_sample) = {
+        let c = lock();
+        (
+            c.callbacks.input_poll,
+            c.callbacks.input_state,
+            c.callbacks.video_refresh,
+            c.callbacks.audio_sample_batch,
+            c.callbacks.audio_sample,
+        )
+    };
     if let Some(poll) = input_poll {
         unsafe { poll() };
     }
-    if let (Some(m), Some(state)) = (c.machine.as_mut(), input_state) {
-        m.bus.input.ports[0].buttons = joypad_mask(state);
-    }
-    let video = c.callbacks.video_refresh;
-    let audio_batch = c.callbacks.audio_sample_batch;
-    let audio_sample = c.callbacks.audio_sample;
-    if let Some(m) = c.machine.as_mut() {
-        let _ = m.run_frame();
-        let samples = std::mem::take(&mut m.audio);
-        let (fb, w, h) = m.screenshot();
-        if let Some(video) = video {
-            unsafe {
-                video(fb.as_ptr() as *const c_void, w, h, (w as usize) * 4);
-            }
+    let pad = input_state.map(|state| joypad_mask(state)).unwrap_or(0);
+
+    let (samples, frame, width, height) = {
+        let mut c = lock();
+        let Some(m) = c.machine.as_mut() else {
+            return;
+        };
+        m.bus.input.ports[0].buttons = pad;
+        if let Err(e) = m.run_frame() {
+            eprintln!("replay3do: libretro frame error: {e}");
         }
-        if let Some(batch) = audio_batch {
-            unsafe {
-                batch(samples.as_ptr(), samples.len() / 2);
-            }
-        } else if let Some(sample) = audio_sample {
-            for s in samples.chunks_exact(2) {
-                unsafe { sample(s[0], s[1]) };
-            }
+        let samples = std::mem::take(&mut m.audio);
+        let (fb, _, _) = m.screenshot();
+        // Crop the 1024-wide framebuffer to the advertised 320x240 view.
+        let width = 320usize;
+        let height = 240usize;
+        let mut frame = vec![0u32; width * height];
+        for y in 0..height {
+            let src = y * SCREEN_MAX_WIDTH;
+            frame[y * width..(y + 1) * width].copy_from_slice(&fb[src..src + width]);
+        }
+        (samples, frame, width as c_uint, height as c_uint)
+    };
+
+    if let Some(video) = video {
+        unsafe {
+            video(
+                frame.as_ptr() as *const c_void,
+                width,
+                height,
+                (width as usize) * 4,
+            );
+        }
+    }
+    if let Some(batch) = audio_batch {
+        unsafe { batch(samples.as_ptr(), samples.len() / 2) };
+    } else if let Some(sample) = audio_sample {
+        for s in samples.chunks_exact(2) {
+            unsafe { sample(s[0], s[1]) };
         }
     }
 }

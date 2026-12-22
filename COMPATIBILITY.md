@@ -8,7 +8,7 @@ actually verified from what is expected but unverified.
 | Item | Evidence |
 |---|---|
 | Workspace builds (debug + release) | `cargo build --workspace` |
-| Unit tests (CPU, MADAM, CLIO, DSP, MCP, libretro) | `cargo test --workspace` |
+| Unit tests (CPU, MADAM, CLIO, DSP, core/CD-ROM, MCP, libretro) | `cargo test --workspace` (65 tests) |
 | Integration tests (BIOS overlay boot, media, save states) | `crates/replay3do-test` |
 | CLI starts and runs headless | `replay3do run/verify/benchmark` |
 | MCP initialize + tools/list + run_frames | stdio smoke test |
@@ -37,8 +37,8 @@ Nothing above is reported as working.
 | CUE/BIN (Mode 1/2352, Mode 2/2352, 2048) | Implemented |
 | ISO (2048) | Implemented |
 | M3U playlists | Implemented |
-| ZMD (via `zmd-core`) | Implemented for the first media entry |
-| CHD | Not functional (feature stub) |
+| ZMD (via `zmd-core`) | Multi-media enumeration and selection implemented |
+| CHD (CD images) | Implemented via `chd-rs`; not verified with a real CHD |
 
 ## Disc swap policy
 
@@ -63,6 +63,8 @@ shift-register timing is a known issue.
 
 ## Audio
 
-The DSP DAC produces PCM samples at 44.1 kHz from the DAC registers, but the
-DSP instruction set is not executed yet, so audio is not meaningful for real
-software.
+The DSP executes an ALU/shifter/flags/operand/control-flow subset and the DAC
+produces PCM samples from its registers. Conditional branches and the exact
+register mapping are missing (KI-001), and the DAC cadence assumes an
+unconfirmed clock domain (KI-020), so audio from real software is not expected
+to be correct yet.

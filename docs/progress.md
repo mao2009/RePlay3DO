@@ -1,49 +1,50 @@
 # Development Progress
 
-Updated: 2026-12-22 (session 1)
+Updated: 2026-12-22 (round 2 - large-scale correction)
 
 ## Current phase
 
-Phase 11 - release candidate `v0.1.0-alpha.1` assembled; final verification and
-independent review in progress.
+Round 2: full review and correction of the initial implementation. The final
+candidate is committed on `mao2009/bullhead` (Draft PR #1) and awaiting the
+Owner's next decision.
+
+## Round 2 summary
+
+| Area | Result |
+|---|---|
+| CR-01 DSP | ALU/shifter/flags/operand/control-flow subset implemented; branches and register map remain (KI-001) |
+| CR-02 CD-ROM/XBUS | Rewritten: full CDB phase model, real-media TOC, disc ID, status FIFO, tray state |
+| CR-03 INQUIRY panic | Fixed (8-byte copy bug) + regression test |
+| CR-04 MADAM/CEL | Full-RAM addressing, axis-aligned scaling, per-cel diagnostics |
+| CR-05 CLIO | Reset events now reachable, VINT/HCNT/VCNT registers, VDL interrupt wired |
+| CR-06 CPU/device sync | One VDL interrupt per field; line-accurate scheduler still missing (KI-006) |
+| CR-07 Memory/MMIO | Sub-word MMIO no longer read-modify-writes FIFOs; big-endian lanes fixed |
+| CR-08 Save state | CD-ROM/reset/input/ZMD selection saved; bounded decode; validated sizes; atomic media restore |
+| CR-09 libretro disk control | replace/add/select/eject/initial image implemented per ABI |
+| CR-10 libretro ABI | Callbacks no longer called under the core lock, errors logged, CHD removed from advertised extensions, missing BIOS reported |
+| CR-11 CHD | Real sector reads via `chd-rs` (TOC parsing missing) |
+| CR-12 ZMD | Multi-media enumeration and selection, restored from save states |
 
 ## Lane status
 
-| Lane | Area | State | Notes |
-|---|---|---|---|
-| A | License / spec / architecture | Partial | Architecture documented; license pending Owner (`BLOCKED_LICENSE`) |
-| B | ARM60 CPU | Done (initial) | ARMv3 interpreter + 8 unit tests |
-| C | Memory / bus | Done (initial) | Full memory map, overlay, NVRAM window |
-| D | MADAM / graphics | Partial | VDL + basic CEL; scaling/rotation missing |
-| E | CLIO / interrupts / timers | Partial | Interrupt pairs, timers, DSP window |
-| F | DSP / audio | Partial | DAC + FIFO + timing; instruction semantics missing |
-| G | CD-ROM / media / disc swap | Partial | Media formats done; CD-ROM command subset |
-| H | BIOS / NVRAM / input / states | Done (initial) | BIOS load path; no BIOS available to verify |
-| I | CLI / headless / MCP | Done (initial) | 7 CLI commands, 20 MCP tools |
-| J | libretro / Android / cross | Partial | Linux .so builds; Android link blocked (no NDK) |
-| K | GUI / packaging | Partial | GUI builds; runtime blocked (no display) |
-| L | Tests / comparison / review | Done (initial) | 39 tests pass; one independent read-only review completed; game comparison blocked (no BIOS) |
+| Lane | Area | State |
+|---|---|---|
+| A | License / provenance | License pending Owner (`BLOCKED_LICENSE`); references credited |
+| B | ARM60 | 26 unit tests, 1 real bug fixed (MLA accumulate register) |
+| C | Bus / MMIO | Sub-word endianness and side-effect handling fixed |
+| D | MADAM / CEL | Scaling + full-RAM addressing; rotation missing |
+| E | CLIO / VDL / IRQ | Reset path and VDL interrupt wired; timing approximate |
+| F | DSP / audio | ALU subset; branches/clock unresolved |
+| G | CD-ROM / XBUS | Rewritten command model; real TOC; DMA missing |
+| H | BIOS / NVRAM / input / state | State hardened; BIOS boot still blocked |
+| I | Media / disc swap | CHD backend, ZMD multi-media, swap index semantics |
+| J | libretro / CLI / MCP | Disk control and callback safety fixed |
+| K | Analyzer-rs | 4 analyzers obtained/run (see verification report) |
+| L | Integration / review | 65 tests pass; independent review of the final HEAD |
 
 ## Running processes
 
-None (the Android cross-build attempt finished with a link error).
-
-## Completed features
-
-* Workspace, shared Machine API and all 11 crates build (debug + release).
-* CPU, bus, MADAM/CLIO/DSP initial devices, media, CLI, MCP, libretro, GUI.
-* `cargo test --workspace`: all tests pass.
-* CLI smoke tests: run / inspect / verify / benchmark.
-* MCP smoke test: initialize, tools/list, run_frames.
-* libretro core exports the ABI (25 `retro_*` symbols).
-
-## New defects
-
-See `KNOWN_ISSUES.md` (KI-001..KI-018). No MERGE_BLOCKER class defect known.
-
-## Latest commit
-
-Base `e78b78f` (empty repo). Candidate `2779c9d` was independently reviewed; the review fixes are in the follow-up commit on `mao2009/bullhead` (Draft PR #1).
+None. Analyzer builds finished in `/tmp/analyzer-target`.
 
 ## Build results
 
@@ -51,35 +52,28 @@ Base `e78b78f` (empty repo). Candidate `2779c9d` was independently reviewed; the
 |---|---|
 | `cargo build --workspace` | PASS |
 | `cargo build --release --workspace` | PASS |
-| `cargo test --workspace` | PASS |
+| `cargo test --workspace` | PASS (65 tests) |
 | `cargo fmt --all --check` | PASS |
-| `cargo clippy --workspace --all-targets` | PASS with warnings (documented) |
-| Android aarch64 libretro | FAILED at link (no NDK) - `BLOCKED_ENVIRONMENT` |
+| `cargo clippy --workspace --all-targets` | PASS with warnings |
+| Android aarch64 libretro | Link failure (no NDK) - `BLOCKED_ENVIRONMENT` |
 
 ## Game boot progress
 
 | Stage | State |
 |---|---|
-| 1 Build success | PASS |
-| 2 CPU instruction execution | PASS (synthetic BIOS program) |
-| 3 BIOS boot | BLOCKED_ENVIRONMENT (no BIOS) |
-| 4 BIOS video | BLOCKED_ENVIRONMENT |
-| 5 CD-ROM recognition | Partial (command subset implemented, unverified with a real game) |
-| 6 Game boot | Not verified |
-| 7 Input | Partial (register model) |
-| 8 Audio | Partial (DAC path only) |
-| 9 Save state | PASS (round-trip test) |
-| 10 Disc swap | PASS at the API/unit level; gameplay unverified |
-| 11 MCP operation | PASS (smoke test) |
-| 12 RetroArch operation | BLOCKED_ENVIRONMENT (RetroArch cannot start) |
+| Build | PASS |
+| CPU execution | PASS (synthetic BIOS) |
+| BIOS boot | BLOCKED_ENVIRONMENT (no BIOS) |
+| CD-ROM recognition | Partial (command subset, real TOC) |
+| Game boot | Not verified |
+| Disc swap | API verified; gameplay not verified |
 
 ## Next work
 
-1. Independent read-only review of the release candidate.
-2. Fix review findings classified as MERGE_BLOCKER.
-3. Owner: license decision; provide a BIOS for boot verification.
-4. Follow-up: DSP instruction semantics, CD-ROM/XBUS accuracy, CEL scaling,
-   CHD backend, GUI audio/gamepad.
+1. Owner: license decision and a BIOS image for boot verification.
+2. If a BIOS becomes available: boot trace, fix the most upstream failure.
+3. Conditional DSP branches, line-accurate VDL scheduling, CEL rotation,
+   CHD track table, GUI audio/gamepad.
 
 ## Stall time
 

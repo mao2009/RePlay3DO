@@ -680,10 +680,11 @@ impl Arm60 {
     fn mul(&mut self, insn: u32) {
         let s = insn & (1 << 20) != 0;
         let rd = ((insn >> 16) & 0xF) as usize;
+        let rn = ((insn >> 12) & 0xF) as usize;
         let rs = ((insn >> 8) & 0xF) as usize;
         let rm = (insn & 0xF) as usize;
         let acc = if insn & (1 << 21) != 0 {
-            self.reg(rd)
+            self.reg(rn)
         } else {
             0
         };
@@ -1160,6 +1161,237 @@ mod tests {
         cpu.run(&mut bus, 3);
         assert_eq!(cpu.cpsr & 0xF000_0000, flags);
         assert_eq!(cpu.r[2], 11);
+    }
+
+    fn run(code: &[u32]) -> (Arm60, FlatBus) {
+        let mut bus = bus_with(code);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, code.len() as u64);
+        (cpu, bus)
+    }
+
+    #[test]
+    fn condition_codes_gate_execution() {
+        // CMP r0,r1 sets Z (0 == 0); MOVEQ r2,#1 executes; MOVNE r3,#1 does not.
+        let (cpu, _) = run(&[
+            0xE3A0_0000, // mov r0,#0
+            0xE3A0_1000, // mov r1,#0
+            0xE150_0001, // cmp r0,r1
+            0x03A0_2001, // moveq r2,#1
+            0x13A0_3001, // movne r3,#1
+        ]);
+        assert_eq!(cpu.r[2], 1);
+        assert_eq!(cpu.r[3], 0);
+    }
+
+    #[test]
+    fn barrel_shifter_forms() {
+        let (cpu, _) = run(&[
+            0xE3A0_1004, // mov r1,#4
+            0xE1A0_0101, // mov r0,r1,lsl #2 -> 16
+            0xE1A0_0121, // mov r0,r1,lsr #2 -> 1
+            0xE1A0_0141, // mov r0,r1,asr #2 -> 1
+            0xE1A0_0161, // mov r0,r1,ror #2 -> 1
+            0xE1A0_0061, // mov r0,r1,rrx -> 2 (C was set by ror? use value)
+        ]);
+        // After the sequence the last result is r1 rotated through carry.
+        assert_eq!(cpu.r[1], 4);
+        assert_eq!(cpu.r[0], 2);
+    }
+
+    #[test]
+    fn shift_by_register_and_large_shift() {
+        let (cpu, _) = run(&[
+            0xE3A0_1020, // mov r1,#0x20
+            0xE3A0_2020, // mov r2,#0x20
+            0xE1A0_0211, // mov r0,r1,lsl r2 -> 0 (shift 32), carry = bit0
+            0xE1A0_3012, // mov r3,r2,lsr r0 -> shift by 0: no-op
+        ]);
+        assert_eq!(cpu.r[0], 0);
+        assert_eq!(cpu.r[3], 0x20);
+    }
+
+    #[test]
+    fn adc_sbc_carry_chain() {
+        // 0xFFFFFFFF + 0 -> C=0; ADC adds carry 0.
+        let (cpu, _) = run(&[
+            0xE3E0_0000, // mvn r0,#0 -> 0xFFFFFFFF
+            0xE3A0_1000, // mov r1,#0
+            0xE090_2001, // adds r2,r0,r1 -> 0xFFFFFFFF, C=0
+            0xE0A0_3001, // adc r3,r0,r1 -> 0xFFFFFFFF + 0 + 0
+        ]);
+        assert_eq!(cpu.r[2], 0xFFFF_FFFF);
+        assert_eq!(cpu.r[3], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn rsb_and_rsc() {
+        let (cpu, _) = run(&[
+            0xE3A0_0005, // mov r0,#5
+            0xE3A0_1003, // mov r1,#3
+            0xE061_2000, // rsb r2,r1,r0 -> r0 - r1 = 2
+            0xE0E1_3000, // rsc r3,r1,r0 -> r0 - r1 - !C
+        ]);
+        assert_eq!(cpu.r[2], 2);
+        // After RSB (no S) C is unchanged from MOV (C unchanged initially 0),
+        // so RSC = 5 - 3 - 1 = 1.
+        assert_eq!(cpu.r[3], 1);
+    }
+
+    #[test]
+    fn test_opcodes_set_flags() {
+        let (cpu, _) = run(&[
+            0xE3A0_000F, // mov r0,#15
+            0xE3A0_1003, // mov r1,#3
+            0xE110_0001, // tst r0,r1 -> 3
+            0xE130_0001, // teq r0,r1 -> 12
+            0xE170_0001, // cmn r0,r1 -> 18
+        ]);
+        // CMN set V (15+3 has no signed overflow), N=0, Z=0, C=0.
+        assert_eq!(cpu.cpsr & FLAG_V, 0);
+        assert_eq!(cpu.cpsr & FLAG_N, 0);
+    }
+
+    #[test]
+    fn single_transfer_addressing_modes() {
+        let mut bus = bus_with(&[
+            0xE3A0_1B01, // mov r1,#0x400
+            0xE3A0_0042, // mov r0,#0x42
+            0xE581_0000, // str r0,[r1]
+            0xE281_1004, // add r1,r1,#4
+            0xE501_0004, // str r0,[r1,#-4]
+            0xE511_2004, // ldr r2,[r1,#-4]
+            0xE5D1_3004, // ldrb r3,[r1,#-4]
+            0xE1C1_50B0, // strh r5,[r1]
+            0xE1D1_40B0, // ldrh r4,[r1]
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.r[5] = 0x1234;
+        cpu.run(&mut bus, 9);
+        assert_eq!(cpu.r[1], 0x404);
+        assert_eq!(cpu.r[2], 0x42);
+        assert_eq!(cpu.r[3], 0x00, "big-endian byte 0 of 0x00000042");
+        assert_eq!(cpu.r[4], 0x1234);
+        assert_eq!(bus.read16(0x404), 0x1234);
+    }
+
+    #[test]
+    fn unaligned_ldr_rotates() {
+        let mut bus = bus_with(&[
+            0xE3A0_1B01, // mov r1,#0x400
+            0xE591_2001, // ldr r2,[r1,#1]
+        ]);
+        bus.write_word(0x400, 0x1122_3344);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 2);
+        assert_eq!(cpu.r[2], 0x4411_2233);
+        assert_eq!(cpu.stats.unaligned, 1);
+    }
+
+    #[test]
+    fn block_transfer_modes() {
+        // STMIA and LDMIA plus STMDB/LDMDB roundtrip.
+        let (cpu, _) = run(&[
+            0xE3A0_0B02, // mov r0,#0x800
+            0xE3A0_1001, // mov r1,#1
+            0xE3A0_2002, // mov r2,#2
+            0xE8A0_0006, // stmia r0!,{r1,r2}
+            0xE3A0_0B02, // mov r0,#0x800
+            0xE890_0018, // ldmia r0,{r3,r4}
+            0xE3A0_0B03, // mov r0,#0xC00
+            0xE920_0006, // stmdb r0!,{r1,r2}
+            0xE890_0018, // ldmia r0,{r3,r4}
+        ]);
+        assert_eq!(cpu.r[3], 1);
+        assert_eq!(cpu.r[4], 2);
+    }
+
+    #[test]
+    fn swap_word_and_byte() {
+        let mut bus = bus_with(&[
+            0xE3A0_1B01, // mov r1,#0x400
+            0xE3A0_3001, // mov r3,#1
+            0xE3A0_2002, // mov r2,#2
+            0xE102_0091, // swp r0,r1,[r2]  (addr 2 -> aligned 0)
+            0xE142_1093, // swpb r1,r3,[r2]
+        ]);
+        bus.write_word(0, 0xDEAD_BEEF);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 5);
+        assert_eq!(cpu.r[0], 0xDEAD_BEEF);
+        assert_eq!(bus.mem[2], 1);
+    }
+
+    #[test]
+    fn pc_reads_as_instruction_plus_eight() {
+        let (cpu, _) = run(&[0xE1A0_000F]); // mov r0, pc
+        assert_eq!(cpu.r[0], 8);
+    }
+
+    #[test]
+    fn msr_banks_registers() {
+        // Start in SVC, set r13, switch to IRQ, set r13, switch back.
+        let (cpu, _) = run(&[
+            0xE3A0_0000 | 0x13, // mov r0,#0x13 (svc)
+            0xE129_F000,        // msr cpsr_c, r0
+            0xE3A0_D001,        // mov sp,#1
+            0xE3A0_0012,        // mov r0,#0x12 (irq)
+            0xE129_F000,        // msr cpsr_c, r0
+            0xE3A0_D002,        // mov sp,#2
+            0xE3A0_0013,        // mov r0,#0x13
+            0xE129_F000,        // msr cpsr_c, r0
+        ]);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[13], 1);
+    }
+
+    #[test]
+    fn fiq_banks_r8_to_r12() {
+        let (cpu, _) = run(&[
+            0xE3A0_8001, // mov r8,#1 (user bank)
+            0xE3A0_0011, // mov r0,#0x11 (fiq)
+            0xE129_F000, // msr cpsr_c, r0
+            0xE3A0_8002, // mov r8,#2 (fiq bank)
+            0xE3A0_001F, // mov r0,#0x1F (system)
+            0xE129_F000, // msr cpsr_c, r0
+        ]);
+        assert_eq!(cpu.r[8], 1, "user r8 restored after FIQ");
+    }
+
+    #[test]
+    fn undefined_instruction_takes_exception() {
+        let mut bus = bus_with(&[0xEE00_0010]);
+        let mut cpu = Arm60::new();
+        cpu.step(&mut bus);
+        assert_eq!(cpu.r[15], VECTOR_UNDEFINED);
+        assert_eq!(cpu.mode, Mode::Undefined);
+        assert_eq!(cpu.stats.coprocessor, 1);
+    }
+
+    #[test]
+    fn ldr_pc_branches() {
+        let mut bus = bus_with(&[
+            0xE3A0_0B01, // mov r0,#0x400
+            0xE590_F000, // ldr pc,[r0]
+        ]);
+        bus.write_word(0x400, 0x200);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 2);
+        assert_eq!(cpu.r[15], 0x200);
+    }
+
+    #[test]
+    fn mla_and_signed_long_multiply() {
+        let (cpu, _) = run(&[
+            0xE3A0_0003, // mov r0,#3
+            0xE3A0_1004, // mov r1,#4
+            0xE3A0_2005, // mov r2,#5
+            0xE025_2190, // mla r5,r1,r0,r2 -> 3*4+5 = 17
+            0xE0C3_4190, // smull r4,r3,r1,r0 -> 12
+        ]);
+        assert_eq!(cpu.r[5], 17);
+        assert_eq!(cpu.r[3], 0);
+        assert_eq!(cpu.r[4], 12);
     }
 
     #[test]

@@ -96,9 +96,11 @@ track undefined and coprocessor encodings.
 
 * 2048-register window, PLUT, framebuffer (ARGB8888, max 1024x480).
 * VDL walking with 16 bpp direct and 8 bpp CLUT line rendering.
-* CEL engine: walks the CCoB list, blits unscaled 1/2/4/6/8/16 bpp cels with
-  PLUT lookup, clipping and skip/last flags. Scaled/rotated/surface cels are
-  counted as unsupported.
+* CEL engine: walks the CCoB list, blits 1/2/4/6/8/16 bpp cels with PLUT
+  lookup, axis-aligned nearest-neighbour scaling, clipping and skip/last
+  flags. Rotated/sheared/surface-mapped cels are counted as unsupported.
+* All addresses are offsets into the full 3 MiB RAM window, so CCoB and cel
+  data may live in DRAM or VRAM.
 
 ### CLIO (`replay3do-clio`)
 
@@ -110,8 +112,10 @@ track undefined and coprocessor encodings.
 ### DSP (`replay3do-dsp`)
 
 Instruction/data memory, DAC registers, a 44.1 kHz stereo sample FIFO and
-sample timing. The instruction interpreter currently executes NOPs and counts
-all other instructions; it never pretends an unsupported instruction ran.
+sample timing. The interpreter executes the 16 ALU operations, the barrel
+shifter subset, flags, operand fetch/writeback and basic control flow (jump,
+jsr, RTS, branch-on-accumulator, sleep). Conditional branches and the exact
+register-file mapping are not implemented and are counted.
 
 ### CD-ROM (`replay3do-core::cdrom`)
 
@@ -122,15 +126,20 @@ and are counted.
 
 ### Media (`replay3do-media`)
 
-`DiscBackend` trait with CUE/BIN, ISO and ZMD implementations. `MediaManager`
-owns all known discs, the inserted disc and the swap policy. ZMD support uses
-the `zmd-core` crate. CHD has a feature stub only.
+`DiscBackend` trait with CUE/BIN, ISO, ZMD and CHD (`chd-rs`) implementations.
+`MediaManager` owns all known discs, the inserted disc, the swap policy and the
+ZMD media selection. ZMD support uses the `zmd-core` crate and enumerates every
+media object in the manifest. CHD reads raw frames directly from the archive
+but does not parse the embedded track table yet.
 
 ### Save states (`replay3do-core::savestate`)
 
 `R3DOS` magic + format version + bincode payload containing CPU, RAM, NVRAM,
-MADAM, CLIO/DSP, overlay flag, media paths/index, swap policy and frame count.
-Media is stored by path and reopened on load; disc data is never embedded.
+MADAM, CLIO/DSP, CD-ROM, reset request, overlay flag, media paths/index, ZMD
+media selection, swap policy, input state and frame count. The payload is
+byte-limited and every restored buffer is size-validated before use. Media is
+stored by path and reopened before any machine state is replaced, so a failed
+load leaves the machine untouched; disc data is never embedded.
 
 ## Front ends
 

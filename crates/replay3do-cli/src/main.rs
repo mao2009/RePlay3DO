@@ -8,11 +8,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use replay3do_core::SwapPolicy;
 use replay3do_core::{
     Machine, MachineConfig, MachineError, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT,
     PAD_START, PAD_UP,
 };
-use replay3do_media::SwapPolicy;
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -254,8 +254,8 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-impl From<replay3do_media::MediaError> for Failure {
-    fn from(value: replay3do_media::MediaError) -> Self {
+impl From<replay3do_core::MediaError> for Failure {
+    fn from(value: replay3do_core::MediaError) -> Self {
         Failure::Error(value.to_string())
     }
 }
@@ -438,7 +438,7 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
 }
 
 fn cmd_inspect(args: InspectArgs) -> Result<ExitCode, Failure> {
-    let disc = replay3do_media::open_disc(&args.disc)?;
+    let disc = replay3do_core::open_disc(&args.disc)?;
     let toc = disc.toc().clone();
     if args.json {
         let tracks: Vec<_> = toc
@@ -574,7 +574,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
         "detail": machine.bios.describe(),
     }));
     if let Some(disc) = &args.common.disc {
-        match replay3do_media::open_disc(disc) {
+        match replay3do_core::open_disc(disc) {
             Ok(d) => checks.push(json!({
                 "name": "media",
                 "status": "PASS",

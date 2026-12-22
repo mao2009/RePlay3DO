@@ -821,7 +821,6 @@ dependencies = [
  "clap",
  "replay3do-core",
  "replay3do-mcp",
- "replay3do-media",
  "serde_json",
 ]
 
@@ -845,6 +844,7 @@ dependencies = [
  "replay3do-madam",
  "replay3do-media",
  "serde",
+ "tempfile",
  "thiserror",
 ]
 
@@ -869,7 +869,6 @@ dependencies = [
  "font8x8",
  "minifb",
  "replay3do-core",
- "replay3do-media",
 ]
 
 [[package]]
@@ -877,9 +876,6 @@ name = "replay3do-libretro"
 version = "0.1.0-alpha.1"
 dependencies = [
  "replay3do-core",
- "replay3do-dsp",
- "replay3do-madam",
- "replay3do-media",
 ]
 
 [[package]]

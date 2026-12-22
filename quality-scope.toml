@@ -1,0 +1,46 @@
+# Development contract for RePlay3DO round 2 (large-scale correction).
+# Run: quality-scope check --base <sha> --head <sha>
+schema_version = 1
+
+[issue]
+id = "1"
+repository = "mao2009/RePlay3DO"
+url = "https://github.com/mao2009/RePlay3DO/pull/1"
+
+[change]
+allowed_paths = [
+  "crates/**",
+  "docs/**",
+  "scripts/**",
+  ".github/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "*.md",
+  "architecture.contract.json",
+  "documentation.contract.json",
+  "knowledge/**",
+  "knowledge-contract.toml",
+  "qa/**",
+  "quality-scope.toml",
+]
+forbidden_paths = ["target/**", "artifacts/**", "LICENSE"]
+allow_dependency_manifest_changes = true
+dependency_manifests = ["**/Cargo.toml", "Cargo.lock"]
+max_changed_files = 150
+max_added_lines = 40000
+max_deleted_lines = 15000
+
+[checks]
+required = ["fmt", "clippy", "test"]
+
+[convergence]
+require_approval = false
+
+[approval]
+required = false
+
+[freeze]
+enabled = false
+
+[follow_ups]
+allowed_targets = []

@@ -13,6 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 replay3do-core.workspace = true
-replay3do-media.workspace = true
 minifb.workspace = true
 font8x8 = "0.3"

@@ -104,3 +104,68 @@ five new P2 notes. Four were fixed directly afterwards with tests:
 
 These were addressed after the final review and covered by the test suite; no
 third review was run (over-review prevention). MERGE_BLOCKER count remains 0.
+
+## Round 2 verification
+
+Date: 2026-12-22
+Base HEAD: `54348e6`
+
+| Gate | Command | Result |
+|---|---|---|
+| Build | `cargo build --workspace` | PASS |
+| Release build | `cargo build --release --workspace` | PASS |
+| Tests | `cargo test --workspace` | PASS (65 tests) |
+| Format | `cargo fmt --all --check` | PASS |
+| Clippy | `cargo clippy --workspace --all-targets` | PASS with non-blocking warnings |
+| CLI | `replay3do run/inspect/verify/benchmark` | PASS |
+| MCP | initialize / tools/list / tools/call over stdio | PASS |
+| libretro | `.so` builds, `retro_*` exports present | PASS (build only) |
+| Media | ISO, CUE/BIN, M3U, disc swap, ZMD error path | PASS |
+| Copyrighted data | no BIOS/ROM/game/NVRAM/state committed | PASS |
+| Android arm64 | cross build | FAIL at link (no NDK) - `BLOCKED_ENVIRONMENT` |
+
+### ARM60 differential verification
+
+No reference ARM emulator (qemu-arm, Unicorn, Capstone) is installed, so
+cross-implementation differential testing could not be run. Verification is by
+spec-derived instruction tests: condition codes, barrel shifter (immediate,
+register and large shifts), ADC/SBC carry chains, RSB/RSC, test opcodes,
+single and block transfers in all addressing modes, unaligned LDR rotation,
+SWP/SWPB, PC read/write, MRS/MSR banking, FIQ r8-r12 banking, SWI/undefined
+exceptions, IRQ entry and return, MLA and signed long multiply. A real MLA bug
+(wrong accumulate register) was found and fixed this way.
+
+### CR disposition
+
+| CR | Area | Result |
+|---|---|---|
+| CR-01 | DSP semantics | PARTIAL (ALU subset implemented; branches/register map open) |
+| CR-02 | CD-ROM/XBUS | PARTIAL (CDB model, TOC, disc ID; DMA/status encoding open) |
+| CR-03 | INQUIRY panic | FIXED + regression test |
+| CR-04 | MADAM/CEL | IMPROVED (scaling, full-RAM addressing; rotation open) |
+| CR-05 | CLIO/IRQ/timer | FIXED reset path, VDL IRQ; timing approximate |
+| CR-06 | CPU/device sync | PARTIAL (per-field IRQ; no line scheduler) |
+| CR-07 | MMIO/memory map | FIXED sub-word lanes and RMW side effects |
+| CR-08 | Save state | FIXED (CD-ROM/reset/input/ZMD saved, bounded, validated, atomic media) |
+| CR-09 | libretro disk control | FIXED |
+| CR-10 | libretro ABI/execution | IMPROVED (callbacks outside lock, errors logged, honest BIOS/extension reporting) |
+| CR-11 | CHD | IMPLEMENTED (real sector reads; TOC parsing open) |
+| CR-12 | ZMD | IMPROVED (multi-media selection, save-state coherence) |
+
+### Analyzer results (round 2)
+
+Tools were cloned from the Owner's GitHub repositories and built into
+`/tmp/analyzers` with `cargo install` (no system changes, no sudo).
+
+| Analyzer | Version | Interface | Result |
+|---|---|---|---|
+| architecture-analyzer (`cargo-architecture`) | local HEAD 0.1.0 workspace | CLI | 0 architecture violations; `--strict` reports 34 unsafe-FFI warnings (libretro boundary) and 70 macro/cfg analysis-gap warnings |
+| documentation-analyzer | 0.1.0 | CLI | `OK: no diagnostics` |
+| knowledge-base | local HEAD | CLI | 3 entries validate (`pass: 3 entries, 0 qa cases`) |
+| quality-scope | local HEAD | CLI | see the final report |
+| ui-ux-analyzer | - | not run | GUI work is out of scope for this round |
+
+Detected and fixed: the architecture contract initially mixed layers (GUI and
+libretro depended directly on device crates) - the shared types are now
+re-exported by the core and the frontend dependencies were removed. The
+documentation contract needed an `engineering-notes` type for `docs/*.md`.

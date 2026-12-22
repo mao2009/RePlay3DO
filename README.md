@@ -18,12 +18,12 @@ and a minimal desktop GUI, all built around one shared Rust core.
 |---|---|
 | ARM60 CPU interpreter (ARMv3) | Implemented, unit tested |
 | Bus, memory map, ROM overlay, DMA-free MMIO | Implemented |
-| MADAM registers, VDL display, basic CEL blitter | Partial |
+| MADAM registers, VDL display, CEL blitter with scaling | Partial |
 | CLIO interrupts, timers, DSP window | Partial |
-| DSP instruction execution | Interface + DAC only (counted, not faked) |
+| DSP instruction execution | ALU subset + DAC (branches/register map partial) |
 | CUE/BIN, ISO, M3U, ZMD | Implemented |
-| CHD | Not wired (feature stub) |
-| CD-ROM command subset | Partial |
+| CHD | Implemented via `chd-rs` (TOC parsing missing) |
+| CD-ROM SCSI CDB subset, media-derived TOC | Partial |
 | BIOS loading/identification | Implemented (BIOS not bundled) |
 | NVRAM, save states | Implemented |
 | CLI / MCP / libretro / GUI | Implemented (see limitations) |

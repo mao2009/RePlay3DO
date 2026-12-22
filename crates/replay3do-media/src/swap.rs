@@ -86,6 +86,7 @@ pub struct MediaManager {
     current: Option<usize>,
     policy: SwapPolicy,
     ejected: bool,
+    media_selection: usize,
     history: Vec<String>,
 }
 
@@ -96,6 +97,7 @@ impl MediaManager {
             current: None,
             policy,
             ejected: true,
+            media_selection: 0,
             history: Vec::new(),
         }
     }
@@ -117,18 +119,19 @@ impl MediaManager {
             current: None,
             policy,
             ejected: true,
+            media_selection: 0,
             history: Vec::new(),
         };
-        if !ejected {
-            if let Some(i) = index {
-                let path = manager
-                    .slots
-                    .get(i)
-                    .ok_or_else(|| MediaError::Malformed(format!("disc index {i} out of range")))?
-                    .path
-                    .clone();
+        if let Some(i) = index {
+            if manager.slots.get(i).is_none() {
+                return Err(MediaError::Malformed(format!(
+                    "disc index {i} out of range"
+                )));
+            }
+            manager.current = Some(i);
+            if !ejected {
+                let path = manager.slots[i].path.clone();
                 manager.slots[i].disc = Some(open_disc(&path)?);
-                manager.current = Some(i);
                 manager.ejected = false;
             }
         }
@@ -161,16 +164,16 @@ impl MediaManager {
                 return Err(MediaError::Malformed("M3U playlist is empty".into()));
             }
             for entry in playlist.entries {
-                self.add_slot(entry);
+                self.find_or_add_slot(entry);
             }
             self.insert_index(0)
         } else {
-            let index = self.add_slot(path.to_path_buf());
+            let index = self.find_or_add_slot(path.to_path_buf());
             self.insert_index(index)
         }
     }
 
-    fn add_slot(&mut self, path: PathBuf) -> usize {
+    fn find_or_add_slot(&mut self, path: PathBuf) -> usize {
         if let Some(i) = self.slots.iter().position(|s| s.path == path) {
             return i;
         }
@@ -179,26 +182,35 @@ impl MediaManager {
     }
 
     /// Insert the disc at `index` of the known disc list.
+    ///
+    /// Reinserting the disc that is already selected (including after an
+    /// eject) never triggers a reset.
     pub fn insert_index(&mut self, index: usize) -> Result<SwapReport> {
-        let target = self
-            .slots
-            .get(index)
-            .ok_or_else(|| MediaError::Malformed(format!("disc index {index} out of range")))?;
-        let target_path = target.path.clone();
+        if self.slots.get(index).is_none() {
+            return Err(MediaError::Malformed(format!(
+                "disc index {index} out of range"
+            )));
+        }
+        let target_path = self.slots[index].path.clone();
+        if target_path.as_os_str().is_empty() {
+            return Err(MediaError::Malformed(format!(
+                "disc slot {index} has no image"
+            )));
+        }
 
-        if !self.ejected {
-            if let Some(cur) = self.current {
-                if cur == index {
-                    return Ok(SwapReport {
-                        changed: false,
-                        same_disc: true,
-                        reset: Some(ResetAction::None),
-                        manual_reset_required: false,
-                        from: Some(target_path.display().to_string()),
-                        to: Some(target_path.display().to_string()),
-                    });
-                }
+        if self.current == Some(index) {
+            if self.slots[index].disc.is_none() {
+                self.slots[index].disc = Some(open_disc(&target_path)?);
             }
+            self.ejected = false;
+            return Ok(SwapReport {
+                changed: true,
+                same_disc: true,
+                reset: Some(ResetAction::None),
+                manual_reset_required: false,
+                from: Some(target_path.display().to_string()),
+                to: Some(target_path.display().to_string()),
+            });
         }
 
         let from = self
@@ -211,6 +223,7 @@ impl MediaManager {
         }
         self.current = Some(index);
         self.ejected = false;
+        self.media_selection = 0;
 
         let reset = match self.policy {
             SwapPolicy::AutoReset => ResetAction::Reset,
@@ -235,7 +248,7 @@ impl MediaManager {
     /// Insert a disc by path, adding it to the disc list if it is new. No M3U is
     /// required.
     pub fn insert_path(&mut self, path: impl AsRef<Path>) -> Result<SwapReport> {
-        let index = self.add_slot(path.as_ref().to_path_buf());
+        let index = self.find_or_add_slot(path.as_ref().to_path_buf());
         self.insert_index(index)
     }
 
@@ -248,7 +261,7 @@ impl MediaManager {
         if let Some(i) = self.current {
             self.slots[i].disc = None;
         }
-        self.current = None;
+        // Keep `current` as the selected image; only the tray is open.
         self.ejected = true;
         self.history.push("eject".into());
         SwapReport {
@@ -259,6 +272,60 @@ impl MediaManager {
             from,
             to: None,
         }
+    }
+
+    /// Replace the image path of a slot. A cached disc is dropped and the
+    /// slot is reopened on the next insert.
+    pub fn replace_index(&mut self, index: usize, path: impl AsRef<Path>) -> Result<()> {
+        let slot = self
+            .slots
+            .get_mut(index)
+            .ok_or_else(|| MediaError::Malformed(format!("disc index {index} out of range")))?;
+        slot.path = path.as_ref().to_path_buf();
+        slot.disc = None;
+        Ok(())
+    }
+
+    /// Add an empty image slot (filled later by `replace_index`).
+    pub fn add_slot(&mut self) -> usize {
+        self.slots.push(Slot {
+            path: PathBuf::new(),
+            disc: None,
+        });
+        self.slots.len() - 1
+    }
+
+    /// Select an image without inserting it (used while the tray is open).
+    pub fn select_index(&mut self, index: usize) -> Result<()> {
+        if self.slots.get(index).is_none() {
+            return Err(MediaError::Malformed(format!(
+                "disc index {index} out of range"
+            )));
+        }
+        self.current = Some(index);
+        Ok(())
+    }
+
+    /// Number of selectable media objects in the inserted disc (ZMD).
+    pub fn media_count(&self) -> usize {
+        self.current
+            .and_then(|i| self.slots[i].disc.as_ref())
+            .map(|d| d.media_count())
+            .unwrap_or(0)
+    }
+
+    /// Select a media object inside the inserted disc.
+    pub fn select_media(&mut self, index: usize) -> Result<()> {
+        let i = self.current.ok_or(MediaError::NoDisc)?;
+        let disc = self.slots[i].disc.as_mut().ok_or(MediaError::NoDisc)?;
+        disc.select_media(index)?;
+        self.media_selection = index;
+        self.history.push(format!("select media {index}"));
+        Ok(())
+    }
+
+    pub fn media_selection(&self) -> usize {
+        self.media_selection
     }
 
     pub fn has_disc(&self) -> bool {

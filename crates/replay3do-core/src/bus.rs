@@ -188,7 +188,11 @@ impl DeviceBus {
             0x034 => {
                 let off = addr - CLIO_BASE;
                 if (0x500..0x600).contains(&off) {
-                    self.cdrom.read(off, &mut self.media)
+                    if (0x580..0x5C0).contains(&off) {
+                        self.cdrom.read_data_word(&mut self.media)
+                    } else {
+                        self.cdrom.read(off, &mut self.media)
+                    }
                 } else {
                     self.clio.peek(off)
                 }
@@ -236,7 +240,7 @@ impl DeviceBus {
                 self.madam.poke(off, value);
                 if off == REG_SPRSTRT {
                     let Self { madam, ram, .. } = self;
-                    madam.run_pending_cel(&mut ram[DRAM_SIZE..RAM_SIZE]);
+                    madam.run_pending_cel(&mut ram[..RAM_SIZE]);
                 }
             }
             0x034 => {
@@ -244,7 +248,15 @@ impl DeviceBus {
                 let off = addr - CLIO_BASE;
                 if (0x500..0x600).contains(&off) {
                     self.stats.cdrom_writes += 1;
-                    self.cdrom.write(off, value, &mut self.media);
+                    match off {
+                        0x580..=0x5BF => self
+                            .cdrom
+                            .write_command(&value.to_be_bytes(), &mut self.media),
+                        0x5C0..=0x5FF => self
+                            .cdrom
+                            .write_param(&value.to_be_bytes(), &mut self.media),
+                        _ => self.cdrom.write(off, value, &mut self.media),
+                    }
                 } else {
                     match self.clio.poke(off, value) {
                         ClioEvent::None => {}
@@ -274,8 +286,25 @@ impl Bus for DeviceBus {
             self.stats.nvram_accesses += 1;
             return self.nvram.read(i) as u32;
         }
-        let w = self.read_word(addr & !3);
-        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+        match addr >> 20 {
+            0x032 => self.input.read(addr - SPORT_BASE) & 0xFF,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                if (0x580..0x5C0).contains(&off) {
+                    self.cdrom.read_data_byte(&mut self.media)
+                } else if (0x500..0x600).contains(&off) {
+                    self.cdrom.read(off & !3, &mut self.media) & 0xFF
+                } else {
+                    let w = self.clio.peek_raw(off & !3);
+                    (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+                }
+            }
+            _ => 0xFF,
+        }
     }
 
     fn read16(&mut self, addr: u32) -> u32 {
@@ -287,8 +316,31 @@ impl Bus for DeviceBus {
             let a = addr as usize;
             return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]) as u32;
         }
-        let w = self.read_word(addr & !3);
-        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            return self.nvram.read(i) as u32;
+        }
+        match addr >> 20 {
+            0x032 => self.input.read(addr - SPORT_BASE) & 0xFFFF,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                if (0x580..0x5C0).contains(&off) {
+                    let hi = self.cdrom.read_data_byte(&mut self.media);
+                    let lo = self.cdrom.read_data_byte(&mut self.media);
+                    (hi << 8) | lo
+                } else if (0x500..0x600).contains(&off) {
+                    self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
+                } else {
+                    let w = self.clio.peek_raw(off & !3);
+                    (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+                }
+            }
+            _ => 0xFFFF,
+        }
     }
 
     fn read32(&mut self, addr: u32) -> u32 {
@@ -309,11 +361,33 @@ impl Bus for DeviceBus {
             self.nvram.write(i, value as u8);
             return;
         }
-        let aligned = addr & !3;
-        let shift = (3 - (addr & 3)) * 8;
-        let old = self.read_word(aligned);
-        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-        self.write_word(aligned, new);
+        match addr >> 20 {
+            0x032 => self.input.write(addr - SPORT_BASE, value),
+            0x033 => {
+                let off = addr - MADAM_BASE;
+                let shift = (3 - (addr & 3)) * 8;
+                let old = self.madam.peek(off & !3);
+                let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                self.madam.poke(off & !3, new);
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                match off {
+                    0x580..=0x5BF => self.cdrom.write_command(&[value as u8], &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&[value as u8], &mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.write(off & !3, value, &mut self.media)
+                    }
+                    _ => {
+                        let shift = (3 - (addr & 3)) * 8;
+                        let old = self.clio.peek_raw(off & !3);
+                        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                        self.clio.poke(off & !3, new);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn write16(&mut self, addr: u32, value: u32) {
@@ -326,11 +400,34 @@ impl Bus for DeviceBus {
             self.ram[a..a + 2].copy_from_slice(&(value as u16).to_be_bytes());
             return;
         }
-        let aligned = addr & !3;
-        let shift = if addr & 2 == 0 { 16 } else { 0 };
-        let old = self.read_word(aligned);
-        let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
-        self.write_word(aligned, new);
+        match addr >> 20 {
+            0x032 => self.input.write(addr - SPORT_BASE, value),
+            0x033 => {
+                let off = addr - MADAM_BASE;
+                let shift = if addr & 2 == 0 { 16 } else { 0 };
+                let old = self.madam.peek(off & !3);
+                let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
+                self.madam.poke(off & !3, new);
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                let bytes = (value as u16).to_be_bytes();
+                match off {
+                    0x580..=0x5BF => self.cdrom.write_command(&bytes, &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&bytes, &mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.write(off & !3, value, &mut self.media)
+                    }
+                    _ => {
+                        let shift = if addr & 2 == 0 { 16 } else { 0 };
+                        let old = self.clio.peek_raw(off & !3);
+                        let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
+                        self.clio.poke(off & !3, new);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn write32(&mut self, addr: u32, value: u32) {

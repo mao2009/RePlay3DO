@@ -13,5 +13,5 @@ zmd-core.workspace = true
 chd = { package = "chd-rs", version = "0.1", optional = true }
 
 [features]
-default = []
+default = ["chd"]
 chd = ["dep:chd"]

@@ -12,7 +12,8 @@ use replay3do_cpu::Arm60;
 use replay3do_madam::Madam;
 use serde::{Deserialize, Serialize};
 
-use crate::bus::DeviceBus;
+use crate::bus::{DeviceBus, ResetKind};
+use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
@@ -44,13 +45,17 @@ pub struct SaveState {
     pub nvram: Nvram,
     pub madam: Madam,
     pub clio: Clio,
+    pub cdrom: Cdrom,
+    pub reset_request: Option<ResetKind>,
     pub rom_overlay: bool,
     pub media_paths: Vec<PathBuf>,
     pub media_index: Option<usize>,
     pub media_ejected: bool,
+    pub media_selection: usize,
     pub swap_policy: String,
     pub frames: u64,
     pub input_buttons: [u16; 2],
+    pub input_selected: usize,
 }
 
 impl SaveState {
@@ -63,13 +68,17 @@ impl SaveState {
             nvram: bus.nvram.clone(),
             madam: bus.madam.clone(),
             clio: bus.clio.clone(),
+            cdrom: bus.cdrom.clone(),
+            reset_request: bus.reset_request,
             rom_overlay: bus.rom_overlay,
             media_paths: bus.media.labels().into_iter().map(PathBuf::from).collect(),
             media_index: bus.media.current_index(),
             media_ejected: !bus.media.has_disc(),
+            media_selection: bus.media.media_selection(),
             swap_policy: bus.media.policy().as_str().to_string(),
             frames,
             input_buttons: [bus.input.ports[0].buttons, bus.input.ports[1].buttons],
+            input_selected: bus.input.selected,
         }
     }
 

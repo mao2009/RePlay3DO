@@ -28,6 +28,12 @@ pub const REG_INT1_PENDING: u32 = 0x60;
 pub const REG_INT1_CLEAR: u32 = 0x64;
 pub const REG_INT1_MASK: u32 = 0x68;
 pub const REG_INT1_MASK_CLEAR: u32 = 0x6C;
+pub const REG_CSTAT: u32 = 0x28;
+pub const REG_WDOG: u32 = 0x2C;
+pub const REG_VINT0: u32 = 0x08;
+pub const REG_VINT1: u32 = 0x0C;
+pub const REG_HCNT: u32 = 0x30;
+pub const REG_VCNT: u32 = 0x34;
 pub const REG_ROM_SELECT: u32 = 0x84;
 pub const REG_TIMER_BASE: u32 = 0x100;
 pub const REG_TIMER_END: u32 = 0x17C;
@@ -38,6 +44,18 @@ pub const REG_DSP_START_STOP: u32 = 0x17FC;
 
 pub const RESET_SOFT: u32 = 0x10;
 pub const RESET_CLEAR_DIPIR: u32 = 0x20;
+pub const CSTAT_PON: u32 = 0x01;
+pub const CSTAT_ROLLOVER: u32 = 0x02;
+pub const CSTAT_WDOG_MASK: u32 = 0x0C;
+pub const CSTAT_DIPIR_RESET: u32 = 0x40;
+pub const CSTAT_CLEAR_ON_ZERO_MASK: u32 = CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET;
+pub const WDOG_RESTART: u32 = 0x0B;
+pub const VINT_MASK: u32 = 0x7FF;
+pub const HCNT_MASK: u32 = 0x7FF;
+pub const VCNT_MASK: u32 = 0x7FF;
+pub const VCNT_FIELD: u32 = 0x800;
+/// Approximate interrupt bit used for the vertical display interrupt.
+pub const INT_VDL: u32 = 1 << 8;
 
 /// Reset request produced by a register write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +208,35 @@ impl Clio {
                 self.dsp.imem_write(addr, value as u16);
                 self.stats.dsp_imem_writes += 1;
             }
+            REG_CSTAT => {
+                let cstat = (value
+                    & !(RESET_SOFT
+                        | RESET_CLEAR_DIPIR
+                        | CSTAT_CLEAR_ON_ZERO_MASK
+                        | CSTAT_WDOG_MASK))
+                    | (self.reg(REG_CSTAT) & CSTAT_WDOG_MASK)
+                    | (self.reg(REG_CSTAT) & value & CSTAT_CLEAR_ON_ZERO_MASK);
+                let mut cstat = cstat;
+                if value & (RESET_SOFT | RESET_CLEAR_DIPIR) == (RESET_SOFT | RESET_CLEAR_DIPIR) {
+                    cstat |= CSTAT_DIPIR_RESET;
+                }
+                self.set_reg(REG_CSTAT, cstat);
+                if value & RESET_SOFT != 0 {
+                    return if value & RESET_CLEAR_DIPIR != 0 {
+                        ClioEvent::DipirReset
+                    } else {
+                        ClioEvent::SoftReset
+                    };
+                }
+            }
+            REG_WDOG => {
+                if value & 0x0F == WDOG_RESTART {
+                    self.set_reg(REG_WDOG, WDOG_RESTART);
+                }
+            }
+            REG_VINT0 | REG_VINT1 => self.set_reg(offset, value & VINT_MASK),
+            REG_HCNT => self.set_reg(offset, value & HCNT_MASK),
+            REG_VCNT => self.set_reg(offset, value & (VCNT_MASK | VCNT_FIELD)),
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_write(value),
             REG_DSP_RESET => self.dsp.reset(),
             REG_DSP_START_STOP => self.dsp.set_running(value > 0),
@@ -236,6 +283,12 @@ impl Clio {
         (self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK)) != 0
     }
 
+    /// Raise the vertical display interrupt (approximate: one per field).
+    pub fn raise_vdl_interrupt(&mut self) {
+        let pending = self.reg(REG_INT0_PENDING);
+        self.set_reg(REG_INT0_PENDING, pending | INT_VDL);
+    }
+
     pub fn raise_interrupt(&mut self, bit: u32) {
         let pending = self.reg(REG_INT0_PENDING);
         self.set_reg(REG_INT0_PENDING, pending | bit);
@@ -265,6 +318,18 @@ mod tests {
         c.poke(REG_TIMER_BASE + 12, 1); // prescale 1
         c.tick(1);
         assert!(c.reg(REG_INT0_PENDING) & 1 != 0);
+    }
+
+    #[test]
+    fn cstat_reset_requests_are_reachable() {
+        let mut c = Clio::new();
+        assert_eq!(c.poke(REG_CSTAT, RESET_SOFT), ClioEvent::SoftReset);
+        assert_eq!(
+            c.poke(REG_CSTAT, RESET_SOFT | RESET_CLEAR_DIPIR),
+            ClioEvent::DipirReset
+        );
+        // A plain write does not request a reset.
+        assert_eq!(c.poke(REG_CSTAT, 0), ClioEvent::None);
     }
 
     #[test]

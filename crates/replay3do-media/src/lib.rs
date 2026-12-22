@@ -7,6 +7,8 @@
 //! Nothing in this crate bundles copyrighted disc data. Disc images must be
 //! supplied by the user.
 
+#[cfg(feature = "chd")]
+pub mod chd;
 pub mod cue;
 pub mod iso;
 pub mod m3u;
@@ -158,6 +160,22 @@ pub trait DiscBackend: Send {
     fn read_raw_sector(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR_SIZE]) -> Result<bool>;
     /// Read the user data (2048 bytes) of one sector.
     fn read_sector(&mut self, lba: u32, out: &mut [u8; MODE1_SECTOR_SIZE]) -> Result<bool>;
+
+    /// Number of selectable media objects inside this image (e.g. ZMD discs).
+    fn media_count(&self) -> usize {
+        1
+    }
+
+    /// Select one of [`DiscBackend::media_count`] media objects.
+    fn select_media(&mut self, index: usize) -> Result<()> {
+        if index == 0 {
+            Ok(())
+        } else {
+            Err(MediaError::Unsupported(format!(
+                "media index {index} is not selectable in this image"
+            )))
+        }
+    }
 }
 
 /// Copy the user data out of a raw sector.
@@ -213,10 +231,7 @@ pub fn open_disc(path: impl AsRef<Path>) -> Result<Box<dyn DiscBackend>> {
 fn open_chd(path: &Path) -> Result<Box<dyn DiscBackend>> {
     #[cfg(feature = "chd")]
     {
-        let _ = path;
-        Err(MediaError::Unsupported(
-            "CHD backend is not wired yet (feature 'chd' is experimental)".into(),
-        ))
+        Ok(Box::new(chd::ChdDisc::open(path)?))
     }
     #[cfg(not(feature = "chd"))]
     {

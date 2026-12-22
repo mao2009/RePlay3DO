@@ -36,6 +36,29 @@ emulator.
 * Documentation set (README EN/JA, architecture, build, MCP, compatibility,
   known issues, third-party notices).
 
+### Round 2 corrections (same version, development branch)
+
+* CPU: fixed MLA accumulating the wrong register; corrected SBC/RSC carry-in
+  and flag updates without the S bit; 26 CPU tests.
+* Bus/MMIO: big-endian sub-word lanes; byte/halfword writes no longer
+  read-modify-write FIFOs.
+* MADAM/CEL: full 3 MiB RAM addressing, axis-aligned nearest-neighbour
+  scaling, PLUT and packed PRE0 handling, VDL line rendering from full RAM.
+* CLIO: reachable reset events, VINT/HCNT/VCNT registers, VDL interrupt.
+* DSP: ALU operations, shifter subset, flags, operand fetch/writeback and
+  basic control flow.
+* CD-ROM: SCSI CDB phase model, media-derived TOC, ISO disc ID, status FIFO,
+  tray state, interrupt pending; fixed the INQUIRY buffer overflow.
+* Media: CHD backend via `chd-rs`; ZMD multi-media selection; track-to-file
+  CUE association and checked offsets; Mode 2 Form 2 payloads.
+* Save states: include CD-ROM, reset request, input and ZMD selection; bounded
+  and validated decoding; media reopened before any state is replaced.
+* libretro: disk control replace/add/select/eject/initial image, callbacks
+  outside the lock, logged frame errors, honest extension list and BIOS
+  message.
+* Analyzer-rs: architecture/documentation/knowledge-base/quality-scope
+  contracts added and run.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction

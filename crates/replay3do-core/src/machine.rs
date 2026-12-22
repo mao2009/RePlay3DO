@@ -172,7 +172,7 @@ impl Machine {
         if report.reset_action() == ResetAction::Reset && !report.same_disc {
             self.reset();
         }
-        self.bus.cdrom.notify_disc_change();
+        self.bus.cdrom.notify_disc_change(true);
         self.log(format!(
             "disc insert: {} -> {} (policy {}, reset {:?})",
             report.from.clone().unwrap_or_else(|| "none".into()),
@@ -188,13 +188,13 @@ impl Machine {
         if report.reset_action() == ResetAction::Reset && !report.same_disc {
             self.reset();
         }
-        self.bus.cdrom.notify_disc_change();
+        self.bus.cdrom.notify_disc_change(true);
         Ok(report)
     }
 
     pub fn eject_disc(&mut self) -> SwapReport {
         let report = self.bus.media.eject();
-        self.bus.cdrom.notify_disc_change();
+        self.bus.cdrom.notify_disc_change(false);
         report
     }
 
@@ -227,6 +227,9 @@ impl Machine {
                 ..Default::default()
             });
         }
+        // Approximate vertical-display interrupt: one per field. Line-accurate
+        // VDL scheduling is a known issue (KI-006).
+        self.bus.clio.raise_vdl_interrupt();
         let start = self.cpu.cycles;
         let mut target = start + CYCLES_PER_FRAME;
         let mut executed = 0u64;
@@ -261,7 +264,7 @@ impl Machine {
     fn end_frame(&mut self) {
         {
             let DeviceBus { madam, ram, .. } = &mut self.bus;
-            madam.render_frame(&ram[DRAM_SIZE..RAM_SIZE]);
+            madam.render_frame(&ram[..RAM_SIZE]);
         }
         self.frames += 1;
         if self.config.audio_enabled {
@@ -482,6 +485,16 @@ impl Machine {
     }
 
     fn apply_state(&mut self, state: SaveState) -> Result<(), MachineError> {
+        // Reopen media first: it is the only fallible step, so a failure
+        // leaves the current machine untouched.
+        let policy = SwapPolicy::parse(&state.swap_policy).unwrap_or(SwapPolicy::AutoReset);
+        let media = MediaManager::from_paths(
+            state.media_paths.clone(),
+            state.media_index,
+            state.media_ejected,
+            policy,
+        )?;
+
         if state.rom_crc32 != self.bios.crc32 {
             self.log("warning: save state was created with a different BIOS".to_string());
         }
@@ -492,18 +505,19 @@ impl Machine {
         self.bus.nvram.path = nvram_path;
         self.bus.madam = state.madam;
         self.bus.clio = state.clio;
+        self.bus.cdrom = state.cdrom;
+        self.bus.reset_request = state.reset_request;
         self.bus.rom_overlay = state.rom_overlay;
         self.frames = state.frames;
         self.bus.input.ports[0].buttons = state.input_buttons[0];
         self.bus.input.ports[1].buttons = state.input_buttons[1];
-        let policy = SwapPolicy::parse(&state.swap_policy).unwrap_or(SwapPolicy::AutoReset);
-        self.bus.media = MediaManager::from_paths(
-            state.media_paths,
-            state.media_index,
-            state.media_ejected,
-            policy,
-        )?;
-        self.bus.cdrom.reset();
+        self.bus.input.selected = state.input_selected;
+        self.bus.media = media;
+        if self.bus.media.has_disc() && state.media_selection > 0 {
+            if let Err(e) = self.bus.media.select_media(state.media_selection) {
+                self.log(format!("warning: could not restore media selection: {e}"));
+            }
+        }
         self.log("save state loaded".to_string());
         Ok(())
     }

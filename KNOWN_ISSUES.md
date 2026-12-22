@@ -1,49 +1,53 @@
 # Known Issues
 
-All items are `KNOWN_ISSUE` unless marked. An issue is a `MERGE_BLOCKER` only
-for license violations, copyrighted data, host damage, security, an unbuildable
-deliverable or faked results - none are currently open in that class.
+Round 2 (`v0.1.0-alpha.1` correction pass) state. An item is a `MERGE_BLOCKER`
+only for license violations, copyrighted data, host damage, security issues, an
+unbuildable deliverable or faked results - none are currently open in that
+class.
 
 ## Emulation accuracy
 
-| ID | Severity | Area | Description | Workaround |
+| ID | Severity | Area | Description | Status |
 |---|---|---|---|---|
-| KI-001 | High | DSP | DSP instruction semantics are not implemented. Only NOPs execute; every other instruction is counted in `dsp.stats.unsupported`. Audio from real software is therefore not meaningful. | None. The DAC/FIFO path works for tests. |
-| KI-002 | High | CD-ROM | The XBUS CD-ROM implements a command subset and a simplified FIFO protocol. Real game boot from disc is unverified and likely incomplete. | Use ISO/CUE dumps; report commands in logs. |
-| KI-003 | High | MADAM | CEL engine only supports unscaled, non-rotated, non-surface-mapped cels. Scaling, rotation, perspective, transparency/overlay modes and CLUT DMA are incomplete. | None. Unsupported CCoBs are counted. |
-| KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines only; other bit depths and the full CLUT DMA path are missing. | None. |
-| KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT serial timing is a simple register model. | None. |
-| KI-006 | Medium | CPU | No prefetch/data abort generation, no coprocessor support (raises undefined), cycle counts are approximate (1 cycle per instruction plus bus waits). | None. |
-| KI-007 | Medium | Media | CHD is not functional (`chd` feature is a stub). | Convert to CUE/BIN or ISO. |
-| KI-008 | Low | Media | ZMD support handles the first media entry of the manifest; multi-media selection is not implemented. | Extract the desired disc manually. |
-| KI-009 | Low | Media | Multi-file CUE sheets assume the usual contiguous file layout; unusual pregap layouts may be misaddressed. | Use a single-file CUE. |
+| KI-001 | High | DSP | ALU operations, shifter subset, flags, operand fetch/writeback and basic control flow are implemented. Conditional branches (`BRCONDTAB`), the exact register-file mapping (`REGCONV`/`RMAP`) and multiplier pipeline exactness are not. Unsupported encodings are counted. | Partial |
+| KI-002 | High | CD-ROM | SCSI-style CDB subset (INQUIRY, READ(6/10), READ CAPACITY, READ TOC from real media, REQUEST SENSE, TEST UNIT READY, START STOP, PREVENT/ALLOW), status byte FIFO and disc ID from the ISO volume descriptor. Exact 3DO XBUS status encoding, DMA and FIFO timing are not implemented. | Partial |
+| KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
+| KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
+| KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
+| KI-006 | High | Timing | Video is rendered at field end and one VDL interrupt is raised per field; there is no line-accurate VDL/DMA scheduler. | Not implemented |
+| KI-007 | Medium | CPU | No prefetch/data abort generation, no coprocessor support (raises undefined), cycle counts are approximate (one cycle per instruction plus bus waits). | Partial |
+| KI-008 | Medium | CPU | Conditional 1111 (NV) is treated as never. ARMv3 has no Thumb/BX; those encodings are not specially diagnosed. | Partial |
+| KI-009 | Medium | CHD | CD CHD sector reads are implemented via `chd-rs`, but the embedded track table is not parsed: one data track covers the image and audio-track byte order is unhandled. Not verified with a real CHD in this environment. | Partial |
+| KI-010 | Low | ZMD | All media objects are enumerable and selectable, and the selection is restored from save states. Multi-file CUE inside ZMD, archive-level disc identity and non-STORE entries are limited by the CUE assumptions. | Partial |
+| KI-011 | Low | Media | Multi-file CUE addressing uses one base convention (file 0 starts at LBA 0, later files at their first track). Unusual pregap layouts may be misaddressed. | Partial |
+| KI-012 | Low | Save state | A state made with a different BIOS loads with a warning instead of being rejected. | By design |
 
 ## Platforms and front ends
 
 | ID | Severity | Area | Description |
 |---|---|---|---|
-| KI-010 | Medium | GUI | No audio output backend, no gamepad backend and no fullscreen toggle. The GUI cannot be run in this environment (no display). |
-| KI-011 | Medium | libretro | Runtime loading in RetroArch was not verified (`libjack.so.0` missing). Disk control callbacks are basic. |
-| KI-012 | Medium | Android | `aarch64-linux-android` compiles but cannot link without an Android NDK. No Android runtime verification. |
-| KI-013 | Low | Windows/macOS | Build paths exist but no cross toolchain was available; not built or run. |
+| KI-013 | Medium | GUI | No audio output, no gamepad backend, no fullscreen toggle. The GUI cannot run in this environment (no display server). |
+| KI-014 | Medium | libretro | Runtime loading in RetroArch is unverified (`libjack.so.0` missing). `retro_get_memory_data` pointers become invalid after a save-state load; use them only between calls. |
+| KI-015 | Medium | Android | `aarch64-linux-android` compiles but cannot link without an Android NDK. No Android runtime verification. |
+| KI-016 | Low | Windows/macOS | Build paths exist but no cross toolchain was available; not built or run. |
 
 ## Verification gaps
 
 | ID | Severity | Area | Description |
 |---|---|---|---|
-| KI-014 | High | BIOS | No 3DO BIOS is available in this environment: BIOS boot and video output are `BLOCKED_ENVIRONMENT`. |
-| KI-015 | High | Games | No commercial game has been verified to boot (needs BIOS and a more complete CD-ROM/DSP/MADAM path). |
-| KI-016 | Medium | Disc swap | The auto/no/manual-reset policies are implemented and unit tested, but the Psychic Detective 1->2->3->1 gameplay path has not been reproduced. |
+| KI-017 | High | BIOS | No 3DO BIOS or compatible Boot ROM is available in the environment: BIOS boot and video output are `BLOCKED_ENVIRONMENT`. |
+| KI-018 | High | Games | No commercial game has been verified to boot. |
+| KI-019 | Medium | Disc swap | Auto/no/manual reset policies are implemented and tested at the API level; the Psychic Detective 1->2->3->1 gameplay path has not been reproduced. |
+| KI-020 | Low | DSP clock | The DAC cadence uses a 25 MHz-derived tick constant while the machine feeds 12.5 MHz ARM cycles (~22 kHz effective). The 3DO DSP clock topology is unconfirmed; recorded as an open question, not guessed. |
 
-## Licensing
+## Licensing and tooling
 
 | ID | Severity | Area | Description |
 |---|---|---|---|
-| KI-017 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). Not a code defect, but it blocks public redistribution. |
-| KI-019 | Low | DSP | Sample timing assumes a 25 MHz system tick while the machine feeds ARM cycles (12.5 MHz), so the DAC cadence is ~22 kHz. Suspected, not proven: the 3DO DSP clock topology is not established here. |
-| KI-018 | Low | Analyzers | Only `documentation-analyzer` is installed. The other analyzer-rs tools have no prebuilt binary in this environment and were not run. |
+| KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
+| KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
 
 ## Reporting
 
-Include the RePlay3DO version, the command line, the disc/BIOS checksums, the
-JSON summary (`--json`) and the log lines.
+Include the RePlay3DO version, command line, disc/BIOS checksums, the JSON
+summary (`--json`) and log lines.

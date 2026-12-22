@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use font8x8::UnicodeFonts;
 use minifb::{Key, Scale, Window, WindowOptions};
 use replay3do_core::{
-    Machine, MachineConfig, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_START, PAD_UP,
+    Machine, MachineConfig, SwapPolicy, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT,
+    PAD_START, PAD_UP,
 };
-use replay3do_media::SwapPolicy;
 
 const VIEW_W: usize = 320;
 const VIEW_H: usize = 240;

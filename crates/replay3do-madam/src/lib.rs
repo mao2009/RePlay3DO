@@ -268,13 +268,13 @@ impl Madam {
         if self.clut_bypass {
             for x in 0..w {
                 let c = Self::vram_read16(vram, bitmap + (x as u32) * 2);
-                self.framebuffer[dst + x] = Self::rgb555_to_argb(c);
+                self.framebuffer[dst + x] = Madam::rgb555_to_argb(c);
             }
         } else {
             for x in 0..w {
                 let idx = vram.get((bitmap as usize) + x).copied().unwrap_or(0) as usize;
                 let c = self.plut[idx % PLUT_ENTRIES];
-                self.framebuffer[dst + x] = Self::rgb555_to_argb(c);
+                self.framebuffer[dst + x] = Madam::rgb555_to_argb(c);
             }
         }
     }
@@ -313,14 +313,17 @@ impl Madam {
             let mut cursor = ccb + 24;
 
             let mut hdx: i32 = 1 << 16;
+            let mut hdy: i32 = 0;
+            let mut vdx: i32 = 0;
             let mut vdy: i32 = 1 << 16;
             let mut pre0 = 0u32;
             let mut pre1 = 0u32;
             if flags & CCB_LDSIZE != 0 {
                 hdx = (Self::vram_read32(vram, cursor) as i32) >> 4;
-                cursor += 4; // HDY
-                vdy = Self::vram_read32(vram, cursor + 4) as i32;
-                cursor += 12;
+                hdy = (Self::vram_read32(vram, cursor + 4) as i32) >> 4;
+                vdx = Self::vram_read32(vram, cursor + 8) as i32;
+                vdy = Self::vram_read32(vram, cursor + 12) as i32;
+                cursor += 16;
             }
             if flags & CCB_LDPRS != 0 {
                 cursor += 8;
@@ -353,11 +356,8 @@ impl Madam {
 
             if flags & CCB_SKIP != 0 {
                 self.stats.cel_skipped += 1;
-            } else if hdx != 1 << 16 || vdy != 1 << 16 {
-                self.stats.cel_unsupported += 1;
-                self.stats.last_unsupported_ccb = flags;
             } else {
-                self.blit_cel(vram, source, pre0, pre1, x, y);
+                self.blit_cel(vram, source, pre0, pre1, x, y, hdx, hdy, vdx, vdy);
             }
 
             ccb = next;
@@ -369,9 +369,21 @@ impl Madam {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn blit_cel(&mut self, vram: &mut [u8], source: u32, pre0: u32, pre1: u32, x: i32, y: i32) {
+    fn blit_cel(
+        &mut self,
+        ram: &mut [u8],
+        source: u32,
+        pre0: u32,
+        pre1: u32,
+        x: i32,
+        y: i32,
+        hdx: i32,
+        hdy: i32,
+        vdx: i32,
+        vdy: i32,
+    ) {
         let bpp = match pre0 & 7 {
-            1 => 1,
+            1 => 1u32,
             2 => 2,
             3 => 4,
             4 => 6,
@@ -383,15 +395,24 @@ impl Madam {
                 return;
             }
         };
-        let width = ((pre1 & 0x7FF) + 1) as i32;
-        let height = (((pre0 >> 6) & 0x3FF) + 1) as i32;
-        if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+        let src_w = ((pre1 & 0x7FF) + 1) as i64;
+        let src_h = (((pre0 >> 6) & 0x3FF) + 1) as i64;
+        if src_w <= 0 || src_h <= 0 || src_w > 1024 || src_h > 1024 {
             self.stats.cel_unsupported += 1;
             return;
         }
+        // Axis-aligned nearest-neighbour scaling. Rotation/shear needs the
+        // inverse affine transform and is not implemented.
+        if hdy != 0 || vdx != 0 || hdx <= 0 || vdy <= 0 {
+            self.stats.cel_unsupported += 1;
+            self.stats.last_unsupported_ccb = pre0;
+            return;
+        }
+        let dst_w = ((src_w * hdx as i64) >> 16).max(1);
+        let dst_h = ((src_h * vdy as i64) >> 16).max(1);
         let dst_bpp = self.display_bpp.max(1);
         let dst_width = self.display_width.max(1) as i32;
-        let row_bits = width as usize * bpp as usize;
+        let row_bits = src_w as usize * bpp as usize;
         let linear = pre0 & (1 << 4) != 0;
         let src_stride = if linear {
             row_bits.div_ceil(8)
@@ -405,45 +426,57 @@ impl Madam {
         };
 
         self.stats.cel_count += 1;
-        for row in 0..height {
-            let dy = y + row;
-            if dy < 0 || dy >= MAX_HEIGHT as i32 {
+        for dy in 0..dst_h {
+            let sy = ((dy << 16) / vdy as i64).min(src_h - 1);
+            let dy_abs = y as i64 + dy;
+            if dy_abs < 0 || dy_abs >= MAX_HEIGHT as i64 {
                 continue;
             }
-            for col in 0..width {
-                let dx = x + col;
-                if dx < 0 || dx >= dst_width {
+            for dx in 0..dst_w {
+                let sx = ((dx << 16) / hdx as i64).min(src_w - 1);
+                let dx_abs = x as i64 + dx;
+                if dx_abs < 0 || dx_abs >= dst_width as i64 {
                     continue;
                 }
-                let idx = if bpp == 16 {
-                    // 16 bpp: read a big-endian halfword.
-                    let a = source as usize + (row as usize * src_stride) + col as usize * 2;
-                    Self::vram_read16(vram, a as u32) as u32
-                } else {
-                    let bit = row as usize * src_stride * 8 + col as usize * bpp as usize;
-                    let byte = source as usize + bit / 8;
-                    let raw = vram.get(byte).copied().unwrap_or(0) as u32;
-                    let shift = 8usize.saturating_sub(bit % 8).saturating_sub(bpp as usize);
-                    (raw >> shift) & ((1u32 << bpp) - 1)
-                };
-                let color = if bpp == 16 {
-                    idx as u16
-                } else {
-                    self.plut[(idx as usize) % PLUT_ENTRIES]
-                };
-                let argb = Self::rgb555_to_argb(color);
-                // Mirror the pixel into the display framebuffer for immediate
-                // visibility and into VRAM so the VDL pass sees it too.
-                let dst_line = dy as usize;
-                let row_off = dst_line * MAX_WIDTH + dx as usize;
+                let color = self.cel_pixel(ram, source, src_stride, bpp, sx, sy);
+                let argb = Madam::rgb555_to_argb(color);
+                let row_off = dy_abs as usize * MAX_WIDTH + dx_abs as usize;
                 self.framebuffer[row_off] = argb;
                 if dst_bpp == 2 {
-                    let addr = self.display_base + dy as u32 * dst_width as u32 * 2 + dx as u32 * 2;
-                    Self::vram_write16(vram, addr, color);
+                    let addr = self.display_base
+                        + dy_abs as u32 * dst_width as u32 * 2
+                        + dx_abs as u32 * 2;
+                    Self::vram_write16(ram, addr, color);
+                } else if dst_bpp == 1 {
+                    let addr = self.display_base + dy_abs as u32 * dst_width as u32 + dx_abs as u32;
+                    if let Some(b) = ram.get_mut(addr as usize) {
+                        *b = color as u8;
+                    }
                 }
                 self.stats.cel_pixels += 1;
             }
         }
+    }
+
+    fn cel_pixel(
+        &self,
+        ram: &[u8],
+        source: u32,
+        src_stride: usize,
+        bpp: u32,
+        sx: i64,
+        sy: i64,
+    ) -> u16 {
+        if bpp == 16 {
+            let a = source as usize + sy as usize * src_stride + sx as usize * 2;
+            return Self::vram_read16(ram, a as u32);
+        }
+        let bit = sy as usize * src_stride * 8 + sx as usize * bpp as usize;
+        let byte = source as usize + bit / 8;
+        let raw = ram.get(byte).copied().unwrap_or(0) as u32;
+        let shift = 8usize.saturating_sub(bit % 8).saturating_sub(bpp as usize);
+        let index = (raw >> shift) & ((1u32 << bpp) - 1);
+        self.plut[(index as usize) % PLUT_ENTRIES]
     }
 }
 
@@ -478,6 +511,47 @@ mod tests {
         assert_eq!(m.stats.vdl_frames, 1);
         assert_eq!(m.framebuffer[0], 0xFFFF_0000);
         assert_eq!(m.framebuffer[1], 0xFF00_FF00);
+    }
+
+    #[test]
+    fn cel_scales_two_by_two_to_four_by_four() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // Source: 2x2 16 bpp pixels (blue, green / red, white).
+        let pixels: [u16; 4] = [0x001F, 0x03E0, 0x7C00, 0x7FFF];
+        for (i, p) in pixels.iter().enumerate() {
+            ram[0x400 + i * 2..0x400 + i * 2 + 2].copy_from_slice(&p.to_be_bytes());
+        }
+        // CCoB at 0x200: LAST | CCBPRE | LDSIZE.
+        let flags = CCB_LAST | CCB_CCBPRE | CCB_LDSIZE | CCB_SPABS | CCB_PPABS;
+        let words = [flags, 0, 0x400, 0, 0, 0];
+        for (i, w) in words.iter().enumerate() {
+            let a = 0x200 + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        // LDSIZE: HDX=2.0, HDY=0, VDX=0, VDY=2.0 (16.16 shifted by 4 in the CCoB).
+        let cursor = 0x200 + 24;
+        for (i, w) in [2u32 << 20, 0, 0, 2u32 << 16].iter().enumerate() {
+            let a = cursor + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        // PRE0: 16 bpp, height-1 = 1; PRE1: width-1 = 1.
+        let a = cursor + 16;
+        ram[a..a + 4].copy_from_slice(&0x46u32.to_be_bytes());
+        ram[a + 4..a + 8].copy_from_slice(&1u32.to_be_bytes());
+
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_count, 1);
+        assert_eq!(m.stats.cel_pixels, 16);
+        // 4x4 nearest-neighbour: each source pixel becomes a 2x2 block.
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x001F));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x001F));
+        assert_eq!(m.framebuffer[2], Madam::rgb555_to_argb(0x03E0));
+        assert_eq!(m.framebuffer[MAX_WIDTH], Madam::rgb555_to_argb(0x001F));
+        assert_eq!(m.framebuffer[2 * MAX_WIDTH], Madam::rgb555_to_argb(0x7C00));
+        // Destination VRAM is written too.
+        assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x001F);
     }
 
     #[test]

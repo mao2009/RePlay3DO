@@ -15,11 +15,20 @@ use crate::{
 };
 
 /// A disc image stored inside a ZMD archive.
+struct ZmdMedia {
+    label: String,
+    data_entry: String,
+    cue_entry: Option<String>,
+    data_size: u64,
+}
+
 pub struct ZmdDisc {
     label: String,
     path: PathBuf,
     archive: ZmdArchive<File>,
-    /// Entry holding the raw track data.
+    media: Vec<ZmdMedia>,
+    current: usize,
+    /// Entry holding the raw track data of the selected media.
     data_entry: String,
     data_size: u64,
     form: SectorForm,
@@ -118,46 +127,68 @@ impl ZmdDisc {
         let mut archive = ZmdArchive::open(&path)?;
         let probe = archive.probe();
         let manifest = archive.manifest().clone();
-        let media = manifest
-            .media
-            .first()
-            .ok_or_else(|| MediaError::Malformed("ZMD archive has no media entry".into()))?;
-        let data_entry = media
-            .files
-            .iter()
-            .find(|f| {
-                let f = f.to_ascii_lowercase();
-                f.ends_with(".bin") || f.ends_with(".iso")
-            })
-            .cloned()
-            .unwrap_or_else(|| media.entry.clone());
-        let cue_entry = media
-            .files
-            .iter()
-            .chain(std::iter::once(&media.entry))
-            .find(|f| f.to_ascii_lowercase().ends_with(".cue"))
-            .cloned();
-        let data_size = archive
-            .entry_info(&data_entry)
-            .map(|e| e.size)
-            .ok_or_else(|| MediaError::Malformed(format!("ZMD entry missing: {data_entry}")))?;
-        let (form, toc) = match cue_entry.as_ref() {
-            Some(cue) => {
-                let text = archive.read_range(cue, 0, 65536)?;
-                let text = String::from_utf8_lossy(&text).into_owned();
-                parse_cue_text(&text, data_size, &data_entry)
-            }
-            None => parse_cue_text("", data_size, &data_entry),
-        };
+        if manifest.media.is_empty() {
+            return Err(MediaError::Malformed(
+                "ZMD archive has no media entry".into(),
+            ));
+        }
+        let mut media = Vec::new();
+        for (i, m) in manifest.media.iter().enumerate() {
+            let data_entry = m
+                .files
+                .iter()
+                .find(|f| {
+                    let f = f.to_ascii_lowercase();
+                    f.ends_with(".bin") || f.ends_with(".iso")
+                })
+                .cloned()
+                .unwrap_or_else(|| m.entry.clone());
+            let cue_entry = m
+                .files
+                .iter()
+                .chain(std::iter::once(&m.entry))
+                .find(|f| f.to_ascii_lowercase().ends_with(".cue"))
+                .cloned();
+            let data_size = archive.entry_info(&data_entry).map(|e| e.size).unwrap_or(0);
+            media.push(ZmdMedia {
+                label: m
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("{} #{}", probe.title, i + 1)),
+                data_entry,
+                cue_entry,
+                data_size,
+            });
+        }
+        let first = &media[0];
+        let (form, toc) = Self::build_toc(&mut archive, first)?;
+        let data_entry = first.data_entry.clone();
+        let data_size = first.data_size;
         Ok(Self {
             label: probe.title,
             path,
             archive,
+            media,
+            current: 0,
             data_entry,
             data_size,
             form,
             toc,
         })
+    }
+
+    fn build_toc(
+        archive: &mut ZmdArchive<File>,
+        media: &ZmdMedia,
+    ) -> Result<(SectorForm, DiscToc)> {
+        match media.cue_entry.as_ref() {
+            Some(cue) => {
+                let text = archive.read_range(cue, 0, 65536)?;
+                let text = String::from_utf8_lossy(&text).into_owned();
+                Ok(parse_cue_text(&text, media.data_size, &media.data_entry))
+            }
+            None => Ok(parse_cue_text("", media.data_size, &media.data_entry)),
+        }
     }
 
     fn read_entry_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -210,6 +241,23 @@ impl DiscBackend for ZmdDisc {
             }
         }
         Ok(true)
+    }
+
+    fn media_count(&self) -> usize {
+        self.media.len()
+    }
+
+    fn select_media(&mut self, index: usize) -> Result<()> {
+        let media = self.media.get(index).ok_or_else(|| {
+            MediaError::Malformed(format!("ZMD media index {index} out of range"))
+        })?;
+        let (form, toc) = Self::build_toc(&mut self.archive, media)?;
+        self.form = form;
+        self.toc = toc;
+        self.data_entry = media.data_entry.clone();
+        self.data_size = media.data_size;
+        self.current = index;
+        Ok(())
     }
 
     fn read_sector(&mut self, lba: u32, out: &mut [u8; MODE1_SECTOR_SIZE]) -> Result<bool> {

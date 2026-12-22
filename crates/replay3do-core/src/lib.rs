@@ -21,4 +21,13 @@ pub use machine::{
     ARM_CLOCK_HZ, CYCLES_PER_FRAME, FRAME_RATE_HZ,
 };
 pub use nvram::{Nvram, NVRAM_SIZE as NVRAM_BYTES};
+pub use replay3do_media::{
+    open_disc, DiscToc, MediaError, ResetAction, SwapPolicy, SwapReport, TrackKind,
+};
+/// Maximum display width supported by the MADAM model.
+pub const SCREEN_MAX_WIDTH: usize = replay3do_madam::MAX_WIDTH;
+/// Maximum display height supported by the MADAM model.
+pub const SCREEN_MAX_HEIGHT: usize = replay3do_madam::MAX_HEIGHT;
+/// Audio output sample rate.
+pub const AUDIO_SAMPLE_RATE: u32 = replay3do_dsp::SAMPLE_RATE;
 pub use savestate::{read_state, write_state, SaveState, StateError, STATE_VERSION};
