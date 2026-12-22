@@ -30,10 +30,15 @@ pub struct CueDisc {
 
 fn msf_to_lba(msf: &str) -> Option<u32> {
     let mut it = msf.split(':');
-    let m: u32 = it.next()?.parse().ok()?;
-    let s: u32 = it.next()?.parse().ok()?;
-    let f: u32 = it.next()?.parse().ok()?;
-    Some((m * 60 + s) * 75 + f)
+    let m: u64 = it.next()?.parse().ok()?;
+    let s: u64 = it.next()?.parse().ok()?;
+    let f: u64 = it.next()?.parse().ok()?;
+    let lba = m
+        .checked_mul(60)?
+        .checked_add(s)?
+        .checked_mul(75)?
+        .checked_add(f)?;
+    u32::try_from(lba).ok()
 }
 
 fn parse_form(token: &str) -> Option<SectorForm> {
@@ -227,22 +232,24 @@ impl CueDisc {
             let file_index = tracks[i].file_index;
             let raw = tracks[i].info.form.raw_size() as u64;
             let file_sectors = (files[file_index].metadata()?.len() / raw) as u32;
+            // Use the same base convention as the offset loop above: file 0
+            // starts at disc LBA 0, later files at their first track.
+            let base = if file_index == 0 {
+                0
+            } else {
+                tracks
+                    .iter()
+                    .find(|t| t.file_index == file_index)
+                    .map(|t| t.info.start_lba)
+                    .unwrap_or(0)
+            };
+            let file_end = base.saturating_add(file_sectors);
             let next = tracks
                 .iter()
                 .skip(i + 1)
                 .find(|t| t.file_index == file_index)
                 .map(|t| t.info.start_lba);
-            let end = match next {
-                Some(n) => n,
-                None => {
-                    let base = tracks
-                        .iter()
-                        .find(|t| t.file_index == file_index)
-                        .map(|t| t.info.start_lba)
-                        .unwrap_or(0);
-                    base + file_sectors
-                }
-            };
+            let end = next.map(|n| n.min(file_end)).unwrap_or(file_end);
             tracks[i].info.sectors = end.saturating_sub(start);
         }
 
@@ -320,5 +327,18 @@ impl DiscBackend for CueDisc {
         let n = user.len().min(MODE1_SECTOR_SIZE);
         out[..n].copy_from_slice(&user[..n]);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::msf_to_lba;
+
+    #[test]
+    fn msf_parsing_and_overflow() {
+        assert_eq!(msf_to_lba("00:02:00"), Some(150));
+        assert_eq!(msf_to_lba("01:00:00"), Some(4500));
+        assert_eq!(msf_to_lba("0x:00:00"), None);
+        assert_eq!(msf_to_lba("4000000000:00:00"), None);
     }
 }

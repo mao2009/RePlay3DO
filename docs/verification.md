@@ -89,3 +89,18 @@ Findings and Supervisor disposition:
 No reviewer finding was accepted blindly: each was checked against the code
 before fixing. The reviewer could not run builds or git in its session, so its
 build-related claims remain covered by this report's own gate results.
+
+### Post re-review follow-ups
+
+The second independent review (`fb63e3a`) verified all seven fixes and reported
+five new P2 notes. Four were fixed directly afterwards with tests:
+
+* N1: libretro core options are now read back with `GET_VARIABLE` and applied
+  to the swap policy and DSP audio setting.
+* N2: Mode 2 / 2336 Form 2 sectors now return the 2324-byte payload.
+* N3: save-state files are size-checked before being read into memory.
+* N4: the CUE offset and length loops now use one base convention.
+* N5: MSF parsing uses checked arithmetic and rejects overflowing values.
+
+These were addressed after the final review and covered by the test suite; no
+third review was run (over-review prevention). MERGE_BLOCKER count remains 0.

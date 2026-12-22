@@ -200,6 +200,15 @@ fn mode2_form2_payload_is_2324_bytes() {
 }
 
 #[test]
+fn mode2_2336_form2_payload_is_2324_bytes() {
+    let mut raw = vec![0u8; 2336];
+    raw[2] = 0x20; // form 2 bit in the subheader
+    let payload =
+        replay3do_media::user_data_from_raw(&raw, replay3do_media::SectorForm::Mode2_2336).unwrap();
+    assert_eq!(payload.len(), 2324);
+}
+
+#[test]
 fn zmd_garbage_is_an_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.zmd");

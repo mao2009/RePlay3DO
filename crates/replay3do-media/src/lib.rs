@@ -176,7 +176,14 @@ pub fn user_data_from_raw(raw: &[u8], form: SectorForm) -> Option<&[u8]> {
                 raw.get(24..24 + 2048)
             }
         }
-        SectorForm::Mode2_2336 => raw.get(8..8 + 2048),
+        SectorForm::Mode2_2336 => {
+            let subheader = raw.get(0..4)?;
+            if subheader[2] & 0x20 != 0 {
+                raw.get(8..8 + 2324)
+            } else {
+                raw.get(8..8 + 2048)
+            }
+        }
         SectorForm::Audio_2352 => None,
     }
 }

@@ -440,6 +440,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
     let env = lock().callbacks.environment;
     let mut system_dir: Option<PathBuf> = None;
     let mut save_dir: Option<PathBuf> = None;
+    let mut options = (SwapPolicy::AutoReset, true);
     if let Some(env) = env {
         unsafe {
             let mut fmt = RETRO_PIXEL_FORMAT_XRGB8888;
@@ -503,6 +504,34 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
                 RETRO_ENVIRONMENT_SET_VARIABLES,
                 variables.as_ptr() as *mut c_void,
             );
+            let mut swap_policy = SwapPolicy::AutoReset;
+            let mut dsp_audio = true;
+            let mut var = retro_variable {
+                key: b"replay3do_swap_policy\0".as_ptr() as *const c_char,
+                value: ptr::null(),
+            };
+            if env(
+                RETRO_ENVIRONMENT_GET_VARIABLE,
+                &mut var as *mut _ as *mut c_void,
+            ) {
+                if let Some(v) = cstr_opt(var.value) {
+                    swap_policy = SwapPolicy::parse(v.split(';').next_back().unwrap_or(&v))
+                        .unwrap_or(SwapPolicy::AutoReset);
+                }
+            }
+            let mut var = retro_variable {
+                key: b"replay3do_dsp_audio\0".as_ptr() as *const c_char,
+                value: ptr::null(),
+            };
+            if env(
+                RETRO_ENVIRONMENT_GET_VARIABLE,
+                &mut var as *mut _ as *mut c_void,
+            ) {
+                if let Some(v) = cstr_opt(var.value) {
+                    dsp_audio = !v.to_ascii_lowercase().contains("disabled");
+                }
+            }
+            options = (swap_policy, dsp_audio);
             let controller_types = [
                 retro_controller_description {
                     desc: b"3DO Gamepad\0".as_ptr() as *const c_char,
@@ -535,8 +564,8 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
         bios_path: system_dir.as_deref().and_then(find_bios),
         disc_path,
         nvram_path: nvram_path.clone(),
-        swap_policy: SwapPolicy::AutoReset,
-        audio_enabled: true,
+        swap_policy: options.0,
+        audio_enabled: options.1,
         debug: false,
     };
     let machine = match Machine::new(config) {

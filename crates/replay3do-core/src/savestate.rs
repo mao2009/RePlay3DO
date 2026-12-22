@@ -163,6 +163,14 @@ pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), Stat
 }
 
 pub fn read_state(path: &std::path::Path) -> Result<SaveState, StateError> {
+    // Reject oversized files before loading them into memory.
+    let len = std::fs::metadata(path)?.len();
+    if len > MAX_STATE_BYTES + 9 {
+        return Err(StateError::Corrupt(format!(
+            "state file is {len} bytes, limit is {}",
+            MAX_STATE_BYTES + 9
+        )));
+    }
     let bytes = std::fs::read(path)?;
     SaveState::decode(&bytes)
 }
