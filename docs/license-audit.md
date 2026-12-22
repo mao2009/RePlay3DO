@@ -391,8 +391,8 @@ The five suspicious items (not proven copying, not cleared):
    comment).
 
 These are documented as `PROVENANCE_REVIEW_REQUIRED`. No `LIKELY_COPY` was
-found. The round-10 screening scan (§14) found no whole-file containment
-above the 0.30 threshold and one local-match flag (`cpu/src/lib.rs`, 0.649,
+found. The round-10 screening scan (§15) found no whole-file containment
+above the 0.30 threshold (with the 128-token minimum) and one local-match flag (`cpu/src/lib.rs`, 0.649,
 manual confirmation: a 12-line re-export list matched against identifiers in
 structure mode, not a translation). A token-window scan cannot prove
 independence, so the five items stay open.
@@ -497,7 +497,7 @@ SHA-256, settings, matcher id) and a self-authored fixture suite.
 | Reference | `opera-libretro/libopera` @ `ad9d717a`, 61 files (C and headers) |
 | Candidate Rust files compared | 27 of 27 |
 | Matcher / window | `token-window-v2`, window 12, structure mode |
-| Whole-file containment >= 0.30 | 0 files |
+| Whole-file containment >= 0.30 (and >= 128 tokens) | 0 files |
 | Highest local coverage | 0.649 (`replay3do-cpu/src/lib.rs`, 12 lines, 57 tokens) |
 | Next highest local coverage | 0.016 (`replay3do-libretro/src/lib.rs`) |
 | `arm.rs` local coverage | 0.002 |

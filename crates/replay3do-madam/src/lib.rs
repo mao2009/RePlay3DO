@@ -552,10 +552,11 @@ impl Madam {
                 let argb = Madam::rgb555_to_argb(color);
                 let row_off = dy_abs as usize * MAX_WIDTH + dx_abs as usize;
                 self.framebuffer[row_off] = argb;
-                // The VDL walker's current bitmap base is authoritative: a
-                // VDL entry without the bitmap-override word leaves
-                // `display_base` stale, so write back through `vdl.bitmap`.
-                let base = self.vdl.bitmap;
+                // Write-back base: `display_base` is the last VDL entry's
+                // bitmap override. `vdl.bitmap` is a per-line cursor advanced
+                // at field end, so it is not usable here. The reference uses
+                // MADAM REGCTL3 + XY2OFF; that addressing is KI-033.
+                let base = self.display_base;
                 if dst_bpp == 2 {
                     let addr = base + dy_abs as u32 * dst_width as u32 * 2 + dx_abs as u32 * 2;
                     Self::vram_write16(ram, addr, color);

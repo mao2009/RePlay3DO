@@ -13,7 +13,7 @@ class.
 | KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake is implemented (data-ready/status-ready) and the Boot ROM consumes real sectors (137 by frame 1200). The data FIFO is byte-wide for word/halfword reads. The boot code does not yet drive XBUS DMA (KI-025). | Partial |
 | KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
 | KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
-| KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
+| KI-005 | Medium | CLIO | Timer scan-period semantics are approximate (truncating, see KI-034); SPORT is a simple register model, not the serial protocol. | Partial |
 | KI-006 | High | Timing | VCNT/HCNT scanline counters, the VINT compare interrupt and a line-accurate VDL walker are implemented; there is no line-accurate DMA scheduler and the field/PAL model remains partial. | Partial |
 | KI-007 | Medium | CPU | No prefetch/data abort generation, no coprocessor support (raises undefined), cycle counts are approximate (one cycle per instruction plus bus waits). | Partial |
 | KI-008 | Medium | CPU | Conditional 1111 (NV) is treated as never. ARMv3 has no Thumb/BX; those encodings are not specially diagnosed. | Partial |
@@ -55,8 +55,10 @@ class.
 | KI-025 | Medium | XBUS | The XBUS DMA path is exercised by synthetic unit tests (transfer, bounds, done bit, FIQ 29) but was not triggered by the boot ROM in the observed runs (`xbus_dmas = 0`). |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
 
-| KI-031 | High | CD-ROM | `0x83` READ_ID is unimplemented and deliberately unsupported (no fabricated payload). The OS issues it after startup; the reference's payload is drive-persona data of unproven provenance, so implementing it needs a provenance decision first. | Open |
-| KI-032 | Low | Save state | The save-state format version was bumped to 2 in round 10 (MADAM VDL state); older states are rejected with `BadVersion`. | By design |
+| KI-031 | High | CD-ROM | `0x83` READ_ID is unimplemented and deliberately unsupported (no fabricated payload). The OS issues it after startup; the reference's payload is drive-persona data of unproven provenance, so implementing it needs a provenance decision first. |
+| KI-032 | Low | Save state | The save-state format version was bumped to 2 in round 10 (MADAM VDL state); older states are rejected with `BadVersion`. |
+| KI-033 | Medium | MADAM | CEL VRAM write-back uses `display_base` (last VDL bitmap override) rather than the reference's REGCTL3 + XY2OFF addressing; a VDL without the override word can leave it stale. |
+| KI-034 | Medium | CLIO | Timer register write semantics are simplified: 0x200/0x208 are plain overwrites (reference OR-on-write), 0x204/0x20C clear arms are inert, and 0x220 is not masked to 0x3FF. The timer scan period truncates instead of using 16.16 fixed point. |
 
 ## Reporting
 

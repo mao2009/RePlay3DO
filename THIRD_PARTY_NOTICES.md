@@ -70,7 +70,7 @@ SOFTWARE.
 
 RePlay3DO was written independently in Rust. The following projects were
 studied for hardware behaviour (register maps, memory map, boot sequence,
-disc-swap evidence). **No verbatim copy was found; structural similarity in the DSP shifter/ALU and CLIO CSTAT is still under provenance review (see `docs/license-audit.md` §13.3).**
+disc-swap evidence). **No verbatim copy was found; the structural-similarity items listed in `docs/license-audit.md` §13.3 are still under provenance review.**
 
 * **Opera / opera-libretro** - https://github.com/libretro/opera-libretro and
   the Owner's fork https://github.com/mao2009/opera-libretro

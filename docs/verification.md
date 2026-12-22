@@ -377,6 +377,6 @@ Date: 2026-12-22. Base HEAD: `9a450e9`.
   whole-file containment flags; highest local coverage 0.649 in
   `cpu/src/lib.rs`, manually confirmed as a normalization false positive.
 * **Quality gates.** `cargo build` and `--release` PASS; `cargo test
-  --workspace` 144 passed at `86f5fe3`; fmt PASS; clippy warnings only;
+  --workspace` 148 passed at the final round-10 tree; fmt PASS; clippy warnings only;
   `cargo deny` bans/sources OK, licenses/advisories fail only on the known
   unlicensed own crates and zip/bincode advisories.
