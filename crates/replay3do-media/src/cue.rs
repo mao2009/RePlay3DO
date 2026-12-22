@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    user_data_from_raw, DiscBackend, DiscToc, MediaError, Result, SectorForm, TrackInfo, TrackKind,
-    MODE1_SECTOR_SIZE, RAW_SECTOR_SIZE,
+    confine_path, msf_to_lba, user_data_from_raw, DiscBackend, DiscToc, MediaError, Result,
+    SectorForm, TrackInfo, TrackKind, MODE1_SECTOR_SIZE, RAW_SECTOR_SIZE,
 };
 
 #[derive(Debug)]
@@ -28,19 +28,6 @@ pub struct CueDisc {
     toc: DiscToc,
 }
 
-fn msf_to_lba(msf: &str) -> Option<u32> {
-    let mut it = msf.split(':');
-    let m: u64 = it.next()?.parse().ok()?;
-    let s: u64 = it.next()?.parse().ok()?;
-    let f: u64 = it.next()?.parse().ok()?;
-    let lba = m
-        .checked_mul(60)?
-        .checked_add(s)?
-        .checked_mul(75)?
-        .checked_add(f)?;
-    u32::try_from(lba).ok()
-}
-
 fn parse_form(token: &str) -> Option<SectorForm> {
     match token.to_ascii_uppercase().as_str() {
         "MODE1/2048" => Some(SectorForm::Mode1_2048),
@@ -54,6 +41,11 @@ fn parse_form(token: &str) -> Option<SectorForm> {
 
 impl CueDisc {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_within(path, None)
+    }
+
+    /// Open a CUE sheet, confining every referenced file to `root` when given.
+    pub fn open_within(path: impl AsRef<Path>, root: Option<&Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let text = std::fs::read_to_string(&path)?;
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -130,11 +122,14 @@ impl CueDisc {
                             .unwrap_or_default()
                             .to_string()
                     };
-                    let p = if Path::new(&name).is_absolute() {
+                    let mut p = if Path::new(&name).is_absolute() {
                         PathBuf::from(&name)
                     } else {
                         dir.join(&name)
                     };
+                    if let Some(root) = root {
+                        p = confine_path(&p, root)?;
+                    }
                     if !p.exists() {
                         return Err(MediaError::Malformed(format!(
                             "CUE references missing file: {}",
@@ -332,7 +327,7 @@ impl DiscBackend for CueDisc {
 
 #[cfg(test)]
 mod tests {
-    use super::msf_to_lba;
+    use crate::msf_to_lba;
 
     #[test]
     fn msf_parsing_and_overflow() {

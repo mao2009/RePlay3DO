@@ -209,6 +209,47 @@ fn mode2_2336_form2_payload_is_2324_bytes() {
 }
 
 #[test]
+fn media_referenced_paths_are_confined_to_the_root() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let bin = outside.path().join("secret.bin");
+    std::fs::write(&bin, vec![0u8; 2352]).unwrap();
+
+    // CUE inside the root referencing a file outside it.
+    let cue = root.path().join("evil.cue");
+    let mut f = std::fs::File::create(&cue).unwrap();
+    writeln!(f, "FILE \"{}\" BINARY", bin.display()).unwrap();
+    writeln!(f, "  TRACK 01 MODE1/2352").unwrap();
+    writeln!(f, "    INDEX 01 00:00:00").unwrap();
+    drop(f);
+
+    // Without a root the CUE is accepted (CLI behaviour)...
+    let mut open = MediaManager::new(SwapPolicy::AutoReset);
+    assert!(open.open(&cue).is_ok());
+    // ...but with a root the referenced path is rejected.
+    let mut confined = MediaManager::new(SwapPolicy::AutoReset);
+    confined.set_allowed_root(Some(root.path().to_path_buf()));
+    let err = match confined.open(&cue) {
+        Ok(_) => panic!("CUE referencing an outside file must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("outside the allowed root"),
+        "{err}"
+    );
+
+    // M3U with a parent-directory entry.
+    let iso = outside.path().join("disc.iso");
+    std::fs::write(&iso, vec![0u8; 2048]).unwrap();
+    let m3u = root.path().join("evil.m3u");
+    std::fs::write(&m3u, "../disc.iso\n").unwrap();
+    let mut confined = MediaManager::new(SwapPolicy::AutoReset);
+    confined.set_allowed_root(Some(root.path().to_path_buf()));
+    assert!(confined.open(&m3u).is_err());
+}
+
+#[test]
 fn zmd_garbage_is_an_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.zmd");

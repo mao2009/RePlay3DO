@@ -408,8 +408,10 @@ impl Madam {
             self.stats.last_unsupported_ccb = pre0;
             return;
         }
-        let dst_w = ((src_w * hdx as i64) >> 16).max(1);
-        let dst_h = ((src_h * vdy as i64) >> 16).max(1);
+        // Guest-controlled scale factors: clip to the visible area so a
+        // crafted CCoB cannot make the blitter loop for hours.
+        let dst_w = ((src_w * hdx as i64) >> 16).clamp(1, MAX_WIDTH as i64);
+        let dst_h = ((src_h * vdy as i64) >> 16).clamp(1, MAX_HEIGHT as i64);
         let dst_bpp = self.display_bpp.max(1);
         let dst_width = self.display_width.max(1) as i32;
         let row_bits = src_w as usize * bpp as usize;

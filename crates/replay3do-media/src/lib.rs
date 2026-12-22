@@ -53,6 +53,41 @@ impl From<zmd_core::ZmdError> for MediaError {
 
 pub type Result<T> = std::result::Result<T, MediaError>;
 
+/// Parse `mm:ss:ff` into an LBA without overflowing.
+pub fn msf_to_lba(msf: &str) -> Option<u32> {
+    let mut it = msf.split(':');
+    let m: u64 = it.next()?.trim().parse().ok()?;
+    let s: u64 = it.next()?.trim().parse().ok()?;
+    let f: u64 = it.next()?.trim().parse().ok()?;
+    let lba = m
+        .checked_mul(60)?
+        .checked_add(s)?
+        .checked_mul(75)?
+        .checked_add(f)?;
+    u32::try_from(lba).ok()
+}
+
+/// Resolve `path` and require it to stay inside `root`.
+///
+/// This is the boundary for paths referenced *inside* media files (CUE
+/// `FILE` lines, M3U entries, save-state media lists), not just command-line
+/// arguments.
+pub fn confine_path(path: &Path, root: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| MediaError::Unsupported(format!("cannot resolve {}: {e}", path.display())))?;
+    let root = root.canonicalize().map_err(|e| {
+        MediaError::Unsupported(format!("cannot resolve root {}: {e}", root.display()))
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(MediaError::Unsupported(format!(
+            "path outside the allowed root: {}",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
 /// Physical layout of the sectors of one track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
@@ -208,6 +243,14 @@ pub fn user_data_from_raw(raw: &[u8], form: SectorForm) -> Option<&[u8]> {
 
 /// Open a disc image from a path, detecting the format from the extension.
 pub fn open_disc(path: impl AsRef<Path>) -> Result<Box<dyn DiscBackend>> {
+    open_disc_within(path, None)
+}
+
+/// Open a disc image, confining any paths referenced inside it to `root`.
+pub fn open_disc_within(
+    path: impl AsRef<Path>,
+    root: Option<&Path>,
+) -> Result<Box<dyn DiscBackend>> {
     let path = path.as_ref();
     let ext = path
         .extension()
@@ -215,7 +258,7 @@ pub fn open_disc(path: impl AsRef<Path>) -> Result<Box<dyn DiscBackend>> {
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "cue" => Ok(Box::new(cue::CueDisc::open(path)?)),
+        "cue" => Ok(Box::new(cue::CueDisc::open_within(path, root)?)),
         "iso" => Ok(Box::new(iso::IsoDisc::open(path)?)),
         "zmd" => Ok(Box::new(zmd::ZmdDisc::open(path)?)),
         "chd" => open_chd(path),

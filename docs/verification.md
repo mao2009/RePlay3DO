@@ -9,7 +9,7 @@ Host: Frey, Linux x86_64, Rust 1.100.1 stable
 |---|---|---|
 | Build | `cargo build --workspace` | PASS |
 | Release build | `cargo build --release --workspace` | PASS |
-| Tests | `cargo test --workspace` | PASS (39 tests) |
+| Tests | `cargo test --workspace` | PASS (39 tests at the round-1 candidate; 65 at the round-2 HEAD) |
 | Format | `cargo fmt --all --check` | PASS |
 | Clippy | `cargo clippy --workspace --all-targets` | PASS with non-blocking warnings |
 | CLI start | `replay3do --help`, `run`, `inspect`, `verify`, `benchmark` | PASS |
@@ -114,7 +114,7 @@ Base HEAD: `54348e6`
 |---|---|---|
 | Build | `cargo build --workspace` | PASS |
 | Release build | `cargo build --release --workspace` | PASS |
-| Tests | `cargo test --workspace` | PASS (65 tests) |
+| Tests | `cargo test --workspace` | PASS (66 tests) |
 | Format | `cargo fmt --all --check` | PASS |
 | Clippy | `cargo clippy --workspace --all-targets` | PASS with non-blocking warnings |
 | CLI | `replay3do run/inspect/verify/benchmark` | PASS |
@@ -169,3 +169,27 @@ Detected and fixed: the architecture contract initially mixed layers (GUI and
 libretro depended directly on device crates) - the shared types are now
 re-exported by the core and the frontend dependencies were removed. The
 documentation contract needed an `engineering-notes` type for `docs/*.md`.
+
+### Independent review of the round-2 candidate
+
+| Field | Value |
+|---|---|
+| Reviewer | `reviewer` subagent (separate session/context), model SubQ Savant 1.4 Free (`subq-savant-1.4-free`, opencode-go) |
+| Review SHA | `82f0307` |
+| Base SHA | `54348e6` |
+| Result | BLOCK: 1 MERGE_BLOCKER (R2-01), then OK after fixes |
+
+| ID | Severity | Finding | Disposition |
+|---|---|---|---|
+| R2-01 | MAJOR | MCP sandbox could be bypassed through paths embedded in CUE/M3U/save-state content | FIXED: media paths are confined to the allowed root (`confine_path`), including save-state media lists; regression test added |
+| R2-02 | MEDIUM | ZMD cue parser could overflow MSF arithmetic | FIXED: shared checked `msf_to_lba` |
+| R2-03 | MEDIUM | READ TOC MSF conversion could overflow | FIXED: saturating add + BCD clamp |
+| R2-04 | MEDIUM | ZMD `read_sector` used the last track's sector form | FIXED: uses the form of the track containing the LBA |
+| R2-05 | MEDIUM | Crafted CEL scale factors could hang the blitter | FIXED: destination clipped to the visible area |
+| R2-06 | MINOR | Stale test count in the round-1 table | FIXED |
+
+The reviewer had no shell in its session, so it could not run tests or read the
+committed diff; its findings were checked against the code by the Supervisor
+before fixing. Residual risk recorded: a crafted save-state length prefix may
+still cause a large allocation; serde's cautious size hint and the 64 MiB input
+limit bound it, but no fuzz test was run.

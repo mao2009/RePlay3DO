@@ -446,10 +446,10 @@ impl Cdrom {
         }
         let first_track = tracks[0].number;
         let last_track = tracks[tracks.len() - 1].number;
-        let to_bcd = |n: u32| -> u8 { (((n / 10) << 4) | (n % 10)) as u8 };
+        let to_bcd = |n: u32| -> u8 { ((((n / 10) % 10) << 4) | (n % 10)) as u8 };
         let lba_bytes = |lba: u32| -> [u8; 4] {
             if msf {
-                let lba = lba + 150;
+                let lba = lba.saturating_add(150);
                 let m = lba / (75 * 60);
                 let s = (lba / 75) % 60;
                 let f = lba % 75;

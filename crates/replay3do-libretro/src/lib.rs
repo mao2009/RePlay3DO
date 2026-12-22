@@ -606,6 +606,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
         swap_policy: options.0,
         audio_enabled: options.1,
         debug: false,
+        allowed_root: None,
     };
     let machine = match Machine::new(config) {
         Ok(m) => m,

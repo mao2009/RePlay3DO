@@ -82,6 +82,9 @@ struct CommonArgs {
     /// Enable destructive debugger functions.
     #[arg(long)]
     debug: bool,
+    /// Confinement root for media-referenced paths (set by the mcp command).
+    #[arg(skip)]
+    allowed_root: Option<PathBuf>,
 }
 
 impl CommonArgs {
@@ -93,6 +96,7 @@ impl CommonArgs {
             swap_policy: self.swap_policy.into(),
             audio_enabled: !self.no_audio,
             debug: self.debug,
+            allowed_root: self.allowed_root.clone(),
         }
     }
 }
@@ -668,10 +672,12 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
 }
 
 fn cmd_mcp(args: McpArgs) -> Result<ExitCode, Failure> {
-    let machine = build_machine(&args.common)?;
     let root = args
         .allowed_root
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut common = args.common.clone();
+    common.allowed_root = Some(root.clone());
+    let machine = build_machine(&common)?;
     replay3do_mcp::serve_stdio(machine, root, args.common.debug)?;
     Ok(ExitCode::SUCCESS)
 }

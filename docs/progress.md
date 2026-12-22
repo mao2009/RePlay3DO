@@ -40,7 +40,7 @@ Owner's next decision.
 | I | Media / disc swap | CHD backend, ZMD multi-media, swap index semantics |
 | J | libretro / CLI / MCP | Disk control and callback safety fixed |
 | K | Analyzer-rs | 4 analyzers obtained/run (see verification report) |
-| L | Integration / review | 65 tests pass; independent review of the final HEAD |
+| L | Integration / review | 66 tests pass; final independent review completed (1 blocker found and fixed) |
 
 ## Running processes
 
@@ -52,7 +52,7 @@ None. Analyzer builds finished in `/tmp/analyzer-target`.
 |---|---|
 | `cargo build --workspace` | PASS |
 | `cargo build --release --workspace` | PASS |
-| `cargo test --workspace` | PASS (65 tests) |
+| `cargo test --workspace` | PASS (66 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
 | Android aarch64 libretro | Link failure (no NDK) - `BLOCKED_ENVIRONMENT` |

@@ -47,6 +47,8 @@ pub struct MachineConfig {
     pub swap_policy: SwapPolicy,
     pub audio_enabled: bool,
     pub debug: bool,
+    /// Confine paths referenced inside media files (MCP sandbox).
+    pub allowed_root: Option<PathBuf>,
 }
 
 /// Result of running one frame.
@@ -121,6 +123,7 @@ impl Machine {
             None => Nvram::new(),
         };
         let mut media = MediaManager::new(config.swap_policy);
+        media.set_allowed_root(config.allowed_root.clone());
         if let Some(disc) = config.disc_path.as_ref() {
             media.open(disc)?;
         }
@@ -493,6 +496,7 @@ impl Machine {
             state.media_index,
             state.media_ejected,
             policy,
+            self.bus.media.allowed_root().cloned(),
         )?;
 
         if state.rom_crc32 != self.bios.crc32 {

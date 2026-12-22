@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    m3u::Playlist, open_disc, DiscBackend, DiscToc, MediaError, Result, MODE1_SECTOR_SIZE,
+    m3u::Playlist, open_disc_within, DiscBackend, DiscToc, MediaError, Result, MODE1_SECTOR_SIZE,
     RAW_SECTOR_SIZE,
 };
 
@@ -87,6 +87,7 @@ pub struct MediaManager {
     policy: SwapPolicy,
     ejected: bool,
     media_selection: usize,
+    allowed_root: Option<PathBuf>,
     history: Vec<String>,
 }
 
@@ -98,6 +99,7 @@ impl MediaManager {
             policy,
             ejected: true,
             media_selection: 0,
+            allowed_root: None,
             history: Vec::new(),
         }
     }
@@ -109,6 +111,7 @@ impl MediaManager {
         index: Option<usize>,
         ejected: bool,
         policy: SwapPolicy,
+        allowed_root: Option<PathBuf>,
     ) -> Result<Self> {
         let mut slots = Vec::with_capacity(paths.len());
         for path in paths {
@@ -120,6 +123,7 @@ impl MediaManager {
             policy,
             ejected: true,
             media_selection: 0,
+            allowed_root,
             history: Vec::new(),
         };
         if let Some(i) = index {
@@ -131,11 +135,21 @@ impl MediaManager {
             manager.current = Some(i);
             if !ejected {
                 let path = manager.slots[i].path.clone();
-                manager.slots[i].disc = Some(open_disc(&path)?);
+                let root = manager.allowed_root.clone();
+                manager.slots[i].disc = Some(open_disc_within(&path, root.as_deref())?);
                 manager.ejected = false;
             }
         }
         Ok(manager)
+    }
+
+    /// Restrict paths referenced inside media files (CUE/M3U) to `root`.
+    pub fn set_allowed_root(&mut self, root: Option<PathBuf>) {
+        self.allowed_root = root;
+    }
+
+    pub fn allowed_root(&self) -> Option<&PathBuf> {
+        self.allowed_root.as_ref()
     }
 
     pub fn policy(&self) -> SwapPolicy {
@@ -152,6 +166,16 @@ impl MediaManager {
 
     /// Load a disc or an M3U playlist and insert its first disc.
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<SwapReport> {
+        let root = self.allowed_root.clone();
+        self.open_within(path, root.as_deref())
+    }
+
+    /// Open a disc or playlist with an explicit confinement root.
+    pub fn open_within(
+        &mut self,
+        path: impl AsRef<Path>,
+        root: Option<&Path>,
+    ) -> Result<SwapReport> {
         let path = path.as_ref();
         if path
             .extension()
@@ -159,7 +183,7 @@ impl MediaManager {
             .map(|e| e.eq_ignore_ascii_case("m3u"))
             .unwrap_or(false)
         {
-            let playlist = Playlist::parse(path)?;
+            let playlist = Playlist::parse_within(path, root)?;
             if playlist.entries.is_empty() {
                 return Err(MediaError::Malformed("M3U playlist is empty".into()));
             }
@@ -200,7 +224,8 @@ impl MediaManager {
 
         if self.current == Some(index) {
             if self.slots[index].disc.is_none() {
-                self.slots[index].disc = Some(open_disc(&target_path)?);
+                let root = self.allowed_root.clone();
+                self.slots[index].disc = Some(open_disc_within(&target_path, root.as_deref())?);
             }
             self.ejected = false;
             return Ok(SwapReport {
@@ -219,7 +244,8 @@ impl MediaManager {
             .map(|s| s.path.display().to_string());
 
         if self.slots[index].disc.is_none() {
-            self.slots[index].disc = Some(open_disc(&target_path)?);
+            let root = self.allowed_root.clone();
+            self.slots[index].disc = Some(open_disc_within(&target_path, root.as_deref())?);
         }
         self.current = Some(index);
         self.ejected = false;

@@ -76,12 +76,10 @@ fn parse_cue_text(text: &str, data_size: u64, data_entry: &str) -> (SectorForm, 
                 let msf = w.next().unwrap_or("00:00:00");
                 if idx == "01" {
                     if let Some(t) = cur.as_mut() {
-                        let mut it = msf.split(':');
-                        let m: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let s: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let f: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        t.start_lba = (m * 60 + s) * 75 + f;
-                        t.file_offset = t.start_lba as u64 * form.raw_size() as u64;
+                        if let Some(lba) = crate::msf_to_lba(msf) {
+                            t.start_lba = lba;
+                            t.file_offset = t.start_lba as u64 * form.raw_size() as u64;
+                        }
                     }
                 }
             }
@@ -263,7 +261,12 @@ impl DiscBackend for ZmdDisc {
     fn read_sector(&mut self, lba: u32, out: &mut [u8; MODE1_SECTOR_SIZE]) -> Result<bool> {
         let mut raw = [0u8; RAW_SECTOR_SIZE];
         self.read_raw_sector(lba, &mut raw)?;
-        let Some(user) = user_data_from_raw(&raw, self.form) else {
+        let form = self
+            .toc
+            .track_for_lba(lba)
+            .map(|t| t.form)
+            .unwrap_or(self.form);
+        let Some(user) = user_data_from_raw(&raw, form) else {
             return Ok(false);
         };
         let n = user.len().min(MODE1_SECTOR_SIZE);
