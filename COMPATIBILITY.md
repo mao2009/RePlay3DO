@@ -8,14 +8,14 @@ actually verified from what is expected but unverified.
 | Item | Evidence |
 |---|---|
 | Workspace builds (debug + release) | `cargo build --workspace` |
-| Unit tests (CPU, MADAM, CLIO, DSP, core/CD-ROM, MCP, libretro) | `cargo test --workspace` (65 tests) |
+| Unit tests (CPU, MADAM, CLIO, DSP, core/CD-ROM, MCP, libretro) | `cargo test --workspace` (80 tests) |
 | Integration tests (BIOS overlay boot, media, save states) | `crates/replay3do-test` |
 | CLI starts and runs headless | `replay3do run/verify/benchmark` |
 | MCP initialize + tools/list + run_frames | stdio smoke test |
 | libretro core builds and exports the ABI | `libreplay3do_libretro.so`, 25 `retro_*` symbols |
 | Performance (release, this host) | ~153 fps for the headless test workload |
 
-## Boot status (round 3)
+## Boot status (round 5)
 
 Using the local Opera Boot ROM (not bundled) RePlay3DO loads and executes the
 real Boot ROM, but does not yet load the in-disc 3DO OS. The Opera reference
@@ -26,7 +26,7 @@ Portfolio strings and `CD001`). No game boot is claimed.
 |---|---|---|
 | Boot ROM runs | yes | yes |
 | Hardware init | partial | yes |
-| CD-ROM commands | 5 issued (TEST UNIT READY class) | yes |
+| CD-ROM commands | 38 by frame 1800 (TEST UNIT READY polling) | yes |
 | In-disc OS loaded | no | yes (frame 600) |
 | Game start | no | verified in earlier sessions |
 

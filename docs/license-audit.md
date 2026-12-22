@@ -1,8 +1,11 @@
 # License and Code Provenance Audit
 
-RePlay3DO `v0.1.0-alpha.1`, audited at HEAD `3887490` (round 4, 2026-12-22).
-The first inventory was taken at `27e0b39`; it was re-run at `3887490`
-(67 tracked files, 11 commits, largest Git blob 44 KB, no binary/ROM objects).
+RePlay3DO `v0.1.0-alpha.1`, audited through round 5 (2026-12-22).
+Round-5 start HEAD: `15646fd`. Review SHA: `af7a1a8`. This document is
+committed after the review SHA, so the final HEAD is the commit containing it.
+The first inventory was taken at `27e0b39`; it was re-run at `3887490` and again
+for round 5 (67 tracked files before the round-5 documents, 12 commits at
+`af7a1a8`, largest Git blob 44 KB, no binary/ROM objects).
 
 This audit supports the Owner's MIT-adoption decision. It is an engineering
 audit, not legal advice, and it does not finalize the license.
@@ -13,7 +16,7 @@ In scope:
 
 * every tracked Rust source, test, script and document (67 tracked files),
 * `Cargo.toml` / `Cargo.lock` and all direct and transitive dependencies,
-* the full Git history (11 commits),
+* the full Git history (12 commits at the review SHA),
 * the build artifacts (`replay3do`, `replay3do-gui`,
   `libreplay3do_libretro.so`),
 * the reference projects consulted while implementing.
@@ -44,7 +47,7 @@ record review, and independent review.
 
 | Component | Origin | Classification |
 |---|---|---|
-| All `crates/**/*.rs` | authored in this project (AI-assisted, supervised), no vendored code | `MIT_COMPATIBLE` |
+| All `crates/**/*.rs` | authored in this project (AI-assisted, supervised), no vendored code | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | Hardware constants, register offsets, memory map | public 3DO documentation, cross-checked by observing Opera | `MIT_COMPATIBLE` (facts); `NOTICE_REQUIRED` for the Opera/FreeDO credit |
 | Boot/disc-swap evidence (Psychic Detective, NVRAM) | Opera verification artifacts under `~/opera-verify` | `NOTICE_REQUIRED` |
 | `Cargo.lock` dependencies | crates.io | `NOTICE_REQUIRED` (kept under their own licenses) |
@@ -105,7 +108,7 @@ Direct dependencies: `serde`, `serde_json`, `thiserror`, `clap`, `bincode`,
 
 ## 6. Git history and artifact audit
 
-* 9 commits, all from this development line.
+* 12 commits at the review SHA, all from this development line.
 * No blob larger than 44 KB.
 * No BIOS, Boot ROM, game disc, NVRAM, save state, archive, image or audio
   file in any commit or in the working tree.
@@ -132,8 +135,8 @@ No `LICENSE_CONFLICT` was found in the distributed code or its dependencies.
 
 | Review item | Action |
 |---|---|
-| LR-01 (HEAD pin) | Inventory re-run at `3887490`; figures above updated. |
-| LR-02 (no license texts) | `THIRD_PARTY_LICENSES.md` generated from the cargo registry sources (154 packages, 1.4 MB); `THIRD_PARTY_NOTICES.md` references it. Five packages ship no license file in their crate source (`r-efi`, `sdl2-sys`, `winapi-i686-pc-windows-gnu`, `winapi-x86_64-pc-windows-gnu`, `zmd-core`); their metadata expressions are recorded instead. |
+| LR-01 (HEAD pin) | Inventory re-run at `3887490` and at `af7a1a8`; figures above updated. |
+| LR-02 (no license texts) | `THIRD_PARTY_LICENSES.md` generated from the cargo registry sources (154 packages, 1.4 MB); `THIRD_PARTY_NOTICES.md` references it. Four packages still ship no license file in their crate source (`r-efi`, `winapi-i686-pc-windows-gnu`, `winapi-x86_64-pc-windows-gnu`, `zmd-core`); their metadata expressions are recorded instead. `sdl2-sys`' bundled SDL text is now included after the generator was extended to search subdirectories. |
 | LR-03 (verdict too strong) | Headline changed to `PROVENANCE_REVIEW_REQUIRED`; MIT remains the direction. |
 | LR-04 (aggregated inventory) | `docs/dependency-licenses.md` now lists every package; the MIT election for dual-licensed crates is recorded in the notices. |
 | LR-05 (MPL in allow list) | MPL-2.0 removed from `deny.toml`; an MPL dependency now needs an explicit Owner exception. |
@@ -216,13 +219,13 @@ limitation, not a clean bill of health.
 
 | Subsystem | Reference | RePlay3DO | Independence evidence | Classification |
 |---|---|---|---|---|
-| ARM60 | `opera_arm.c`, giant C switch, macros, `CPU.USER`/`CPU.CASH` arrays | `replay3do-cpu/src/arm.rs`, one Rust method per instruction class, `Mode` enum, banked arrays | different decomposition, identifiers, comments and control flow; semantics from the ARM architecture | `MIT_COMPATIBLE` |
-| MADAM/CEL | `opera_madam.c`, full CEL pipeline | `replay3do-madam/src/lib.rs`, simplified VDL/CCoB blitter | different structure and a documented subset | `MIT_COMPATIBLE` |
-| CLIO | `opera_clio.c`, FIFO/DMA/timer state machine | `replay3do-clio/src/lib.rs`, register window, simple timers | different model | `MIT_COMPATIBLE` |
-| DSP | `opera_dsp.c`, 1520-line interpreter with precomputed tables | `replay3do-dsp/src/lib.rs`, tag-based ALU subset | no tables or code copied; field layout from hardware behaviour | `MIT_COMPATIBLE` |
-| CD-ROM/XBUS | `opera_cdrom.c`, `opera_xbus*.c` | `replay3do-core/src/cdrom.rs`, simplified CDB model | different structure and scope | `MIT_COMPATIBLE` |
-| DMA | `clio_handle_dma` | `DeviceBus::xbus_dma` | behaviour observed, code different | `MIT_COMPATIBLE` |
-| Constants / tables | register offsets, memory map | same numeric values where hardware defines them | facts from public hardware docs, not expression | `MIT_COMPATIBLE` |
+| ARM60 | `opera_arm.c`, giant C switch, macros, `CPU.USER`/`CPU.CASH` arrays | `replay3do-cpu/src/arm.rs`, one Rust method per instruction class, `Mode` enum, banked arrays | different decomposition, identifiers, comments and control flow; semantics from the ARM architecture | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| MADAM/CEL | `opera_madam.c`, full CEL pipeline | `replay3do-madam/src/lib.rs`, simplified VDL/CCoB blitter | different structure and a documented subset | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| CLIO | `opera_clio.c`, FIFO/DMA/timer state machine | `replay3do-clio/src/lib.rs`, register window, simple timers | different model | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| DSP | `opera_dsp.c`, 1520-line interpreter with precomputed tables | `replay3do-dsp/src/lib.rs`, tag-based ALU subset | no tables or code copied; field layout from hardware behaviour | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| CD-ROM/XBUS | `opera_cdrom.c`, `opera_xbus*.c` | `replay3do-core/src/cdrom.rs`, simplified CDB model | different structure and scope | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| DMA | `clio_handle_dma` | `DeviceBus::xbus_dma` | behaviour observed, code different | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| Constants / tables | register offsets, memory map | same numeric values where hardware defines them | facts from public hardware docs, not expression | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | Boot handling | `opera_bios.c` table, `opera_boot.h` | no Boot code; external ROM path | no Boot code in the tree | `NOT_APPLICABLE` |
 
 AI-assisted code: the Rust was generated in this project under supervision.
@@ -231,7 +234,10 @@ That says nothing about model training data; the limitation is recorded in
 
 ### CR-R4-L03: FreeDO/Opera commercial conditions
 
-Verbatim points from the FreeDO/Opera `LICENSE` (quoted for audit):
+Summary of the FreeDO/Opera `LICENSE`, followed by the verbatim excerpt (the
+LICENSE file lives in the opera-libretro worktree, outside this repository, at
+`/home/loach/src/opera-libretro/LICENSE`; it starts with
+"Opera / FreeDO licensing"):
 
 * owners may develop closed-source derivative work,
 * non-commercial uses of the sources **or knowledge obtained by studying or
@@ -239,6 +245,26 @@ Verbatim points from the FreeDO/Opera `LICENSE` (quoted for audit):
 * commercial uses of the sources **or knowledge** are forbidden without
   owners' approval,
 * these notes take precedence over the GNU LGPL.
+
+Verbatim excerpt:
+
+```
+*   The owners and original authors of the FreeDO have full right to
+*   develop closed source derivative work.
+
+*   Any non-commercial uses of the FreeDO sources or any knowledge
+*   obtained by studying or reverse engineering of the sources, or
+*   any other material published by FreeDO have to be accompanied
+*   with full credits.
+
+*   Any commercial uses of FreeDO sources or any knowledge obtained
+*   by studying or reverse engineering of the sources, or any other
+*   material published by FreeDO is strictly forbidden without
+*   owners approval.
+
+The above notes are taking precedence over GNU LGPL in conflicting
+situations.
+```
 
 Classification of our activities:
 
@@ -259,15 +285,15 @@ it records the facts, credits the authors, and asks for Owner/legal review.
 
 | Package | Version | Official source | License expression | Copyright / text |
 |---|---|---|---|---|
-| r-efi | 7.2.0 (also 5.3.0 in the tree) | github.com/r-efi/r-efi | MIT OR Apache-2.0 OR LGPL-2.1-or-later | metadata only in the crate source; MIT elected by RePlay3DO |
-| sdl2-sys | 0.38.1 | github.com/rust-sdl2/rust-sdl2 | MIT AND Zlib | SDL `LICENSE.txt` is present; the crate's own MIT text is in the upstream repo |
+| r-efi | 7.2.0 | github.com/r-efi/r-efi | MIT OR Apache-2.0 OR LGPL-2.1-or-later | metadata only in the crate source; MIT elected by RePlay3DO |
+| sdl2-sys | 0.38.1 | github.com/rust-sdl2/rust-sdl2 | MIT AND Zlib | bundled `SDL/LICENSE.txt` is now included in the bundle; the crate's own MIT text is in the upstream repo |
 | winapi-i686-pc-windows-gnu | 0.4.0 | github.com/retep998/winapi-rs | MIT/Apache-2.0 | shim crate, no license file; upstream text; not in Linux artifacts |
 | winapi-x86_64-pc-windows-gnu | 0.4.0 | github.com/retep998/winapi-rs | MIT/Apache-2.0 | same |
 | zmd-core | 0.1.0 | github.com/mao2009/zmd-rs | MIT | MIT text in the zmd-rs workspace (`Copyright (c) 2026 loach`) |
 
-`THIRD_PARTY_LICENSES.md` reproduces every license text found locally and
-marks these five sections with their metadata expression. They are not silently
-treated as unlicensed.
+`THIRD_PARTY_LICENSES.md` reproduces every license text found locally (including
+bundled subproject texts) and marks the remaining sections with their metadata
+expression. They are not silently treated as unlicensed.
 
 ## 12. ZMD / zip advisory assessment
 
@@ -279,8 +305,8 @@ treated as unlicensed.
   declared size, unauthenticated AES entries, local-header name mismatch).
 * Reachability in RePlay3DO: our media layer uses bounded random access
   (`ZmdArchive::read_at`/`read_range`), not `extract`. The vulnerable extraction
-  APIs are reachable through `zmd-core`'s public API, not through our code
-  path. Until `zmd-core` updates:
+  APIs are not called by any API we use directly; `zmd-core`'s internals were
+  not inspected, so the read path itself is not proven safe. Until `zmd-core` updates:
   - do not process untrusted ZMD files (KI-027),
   - do not call ZMD extraction APIs from RePlay3DO.
 * Permanent removal of ZMD or a format change is out of scope; the fix belongs
@@ -288,3 +314,20 @@ treated as unlicensed.
 
 `bincode` 1.3 is unmaintained (`RUSTSEC-2025-0141`, no patch available); tracked
 as KI-028 for a future format change.
+
+## Appendix: provenance comparison notes
+
+These notes record what was compared by hand. They are not a similarity scan.
+
+| Subsystem | Reference files read | Key differences observed |
+|---|---|---|
+| ARM60 | `libopera/opera_arm.c` | Reference: one large C switch on `(cmd >> 24) & 0xF`, macros (`ARM_MUL_MASK`, `ARM_SDS_SIGN`), `CPU.USER[]`/`CPU.CASH[]` arrays and a `cond_flags_cross` table. RePlay3DO: Rust `Arm60` struct, `Mode` enum, separate methods (`data_processing`, `single_transfer`, `block_transfer`, `mul`, `swap`, `branch`, `try_mrs_msr`), no shared identifiers, comments or tables. |
+| MADAM/CEL | `libopera/opera_madam.c` | Reference: full C CEL pipeline with many bitfield structs. RePlay3DO: a small register file plus a simplified VDL walker and CCoB blitter; the supported subset is documented. |
+| CLIO | `libopera/opera_clio.c` | Reference: FIFO/DMA/timer state machine with C structs. RePlay3DO: register window, two interrupt pairs, simple down-counters. |
+| DSP | `libopera/opera_dsp.c` | Reference: 1520-line interpreter with precomputed `INSTTRAS` tables. RePlay3DO: tag-based fetch with a small ALU/shifter subset; no table was copied. |
+| CD-ROM/XBUS | `libopera/opera_cdrom.c`, `opera_xbus*.c` | Reference: full drive state machine. RePlay3DO: CDB subset over a simplified FIFO model. |
+| DMA | `clio_handle_dma` | RePlay3DO: `DeviceBus::xbus_dma` bounded by the writable region. |
+| Boot | `opera_bios.c`, `opera_boot.h` | RePlay3DO has no Boot code; the external ROM is run through the normal BIOS path. |
+
+AI-assisted code caveat: the Rust was produced in this project under
+supervision. This is a statement about origin, not a legal conclusion.

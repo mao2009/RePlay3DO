@@ -3,8 +3,8 @@
 //! Register layout (XBUS decode):
 //! * `0x500..0x540` device select / status,
 //! * `0x540..0x580` poll and status FIFO,
-//! * `0x580..0x5C0` command FIFO (write) / data FIFO (read),
-//! * `0x5C0..0x600` parameter FIFO.
+//! * `0x580..0x5C0` command FIFO (write) / FIFO status (read),
+//! * `0x5C0..0x600` parameter FIFO (write) / data FIFO (read).
 //!
 //! The device speaks the SCSI-like command set used by CD-ROM drives. A
 //! command is a full CDB: the opcode goes to the command FIFO and the
@@ -165,6 +165,11 @@ impl Cdrom {
         !self.status_fifo.is_empty()
     }
 
+    /// Currently selected XBUS device (side-effect free).
+    pub fn peek_selected(&self) -> u32 {
+        self.selected
+    }
+
     /// Number of bytes waiting in the data FIFO (diagnostics/tests).
     pub fn queued_bytes(&self) -> usize {
         self.out.len()
@@ -201,7 +206,7 @@ impl Cdrom {
                 }
                 poll
             }
-            0x580..=0x5BF => self.read_data_byte(media),
+            0x580..=0x5BF => self.read_status_byte(),
             _ => 0,
         }
     }

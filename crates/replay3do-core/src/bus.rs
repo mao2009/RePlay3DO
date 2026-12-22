@@ -162,10 +162,10 @@ impl DeviceBus {
             0x034 => {
                 let off = addr - CLIO_BASE;
                 if (0x500..0x600).contains(&off) {
-                    if (0x580..0x5C0).contains(&off) {
-                        self.cdrom.peek_data_byte() as u8
-                    } else {
-                        self.cdrom.peek_status() as u8
+                    match off {
+                        0x5C0..=0x5FF => self.cdrom.peek_data_byte() as u8,
+                        0x580..=0x5BF => self.cdrom.peek_status() as u8,
+                        _ => self.cdrom.peek_selected() as u8,
                     }
                 } else {
                     let w = self.clio.peek_raw(off & !3);
@@ -680,6 +680,24 @@ mod tests {
         b.write32(MADAM_BASE + 0x008, 0x1234);
         assert_eq!(b.mmio_log.len(), 2);
         assert_eq!(b.mmio_log[1].0, 1);
+    }
+
+    #[test]
+    fn xbus_status_and_data_registers_have_distinct_directions() {
+        let mut b = bus();
+        // INQUIRY CDB byte by byte.
+        b.write8(CLIO_BASE + 0x580, 0x12);
+        for byte in [0u32, 0, 0, 36, 0] {
+            b.write8(CLIO_BASE + 0x5C0, byte);
+        }
+        // Status FIFO holds GOOD (0); data starts with the peripheral byte.
+        assert_eq!(b.read8(CLIO_BASE + 0x580), 0);
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x05);
+        // The peek path must agree with the read path.
+        assert_eq!(
+            b.peek8(CLIO_BASE + 0x5C0) as u32,
+            b.read8(CLIO_BASE + 0x5C0)
+        );
     }
 
     #[test]

@@ -65,21 +65,31 @@ def main() -> None:
             bundle.append("")
             continue
         found = set()
+        candidates = []
         for pattern in ("LICENSE*", "COPYING*", "NOTICE*", "UNLICENSE*", "license*"):
-            for f in sorted(src.glob(pattern)):
-                if not f.is_file() or f.name in found:
+            candidates.extend(src.glob(pattern))
+            # Bundled subprojects (e.g. SDL inside sdl2-sys) keep their text deeper.
+            candidates.extend(src.glob(f"*/{pattern}"))
+            candidates.extend(src.glob(f"*/*/{pattern}"))
+        for f in sorted(set(candidates)):
+            if not f.is_file() or f.name in found:
+                continue
+            try:
+                if f.stat().st_size > 500_000:
                     continue
-                found.add(f.name)
-                try:
-                    text = f.read_text(errors="replace").strip()
-                except OSError:
-                    continue
-                bundle.append(f"### {f.name}")
-                bundle.append("")
-                bundle.append("```")
-                bundle.append(text)
-                bundle.append("```")
-                bundle.append("")
+            except OSError:
+                continue
+            found.add(str(f.relative_to(src)))
+            try:
+                text = f.read_text(errors="replace").strip()
+            except OSError:
+                continue
+            bundle.append(f"### {f.relative_to(src)}")
+            bundle.append("")
+            bundle.append("```")
+            bundle.append(text)
+            bundle.append("```")
+            bundle.append("")
         if not found:
             missing.append(p["name"])
             bundle.append("(no license file found in the package source)")
