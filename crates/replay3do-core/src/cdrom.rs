@@ -2,23 +2,28 @@
 //!
 //! Register layout (XBUS decode):
 //! * `0x500..0x540` device select / status,
-//! * `0x540..0x580` poll and status FIFO,
-//! * `0x580..0x5C0` command FIFO (write) / FIFO status (read),
+//! * `0x540..0x580` poll register,
+//! * `0x580..0x5C0` command FIFO (write) / response FIFO (read),
 //! * `0x5C0..0x600` parameter FIFO (write) / data FIFO (read).
 //!
-//! The device speaks the SCSI-like command set used by CD-ROM drives. A
-//! command is a full CDB: the opcode goes to the command FIFO and the
-//! remaining CDB bytes go to the parameter FIFO. The command executes once the
-//! whole CDB has arrived.
+//! # Protocol
 //!
-//! Implemented commands: TEST UNIT READY, REQUEST SENSE, INQUIRY, READ(6),
-//! READ(10), READ CAPACITY, READ TOC, START STOP UNIT, PREVENT/ALLOW MEDIUM
-//! REMOVAL. Unsupported commands set an illegal-request sense key and are
-//! counted; they are never reported as success.
+//! The 3DO drive is driven by **7-byte command packets written to `0x580`**,
+//! not by standard SCSI CDBs. Observed packet layout for the read command:
 //!
-//! Not implemented (known issue): exact 3DO XBUS status encoding, DMA, and
-//! hardware-accurate FIFO timing. The status byte protocol is a simplified
-//! SCSI phase model.
+//! ```text
+//! [0x10, minutes, seconds, frames, 0, 0, sector_count]
+//! ```
+//!
+//! The address is MSF with the CD 2-second lead-in (LBA = (m*60+s)*75+f-150).
+//! The drive answers with a response byte stream on `0x580`, terminated by
+//! `0xE3`, and sector data on `0x5C0`. Other commands used during boot are
+//! `0x82`, `0x8B`, `0x8C`, `0x8D` (drive identification/configuration).
+//!
+//! The response bytes were derived from observed drive behaviour; the packet
+//! layout is inferred from the sector data actually returned (each read was
+//! matched against the disc image). Commands that are not understood get no
+//! fabricated success response; they are counted.
 
 use std::collections::VecDeque;
 
@@ -26,20 +31,20 @@ use replay3do_media::MediaManager;
 use serde::{Deserialize, Serialize};
 
 pub const SECTOR_SIZE: u32 = 2048;
+/// Command packet length in bytes.
+pub const PACKET_LEN: usize = 7;
+/// End-of-response marker used by the drive.
+pub const RESPONSE_END: u8 = 0xE3;
+/// Read command.
+pub const CMD_READ: u8 = 0x10;
 
 pub const STATUS_DATA_AVAILABLE: u32 = 1 << 0;
 pub const STATUS_BUSY: u32 = 1 << 1;
 pub const STATUS_MEDIA_CHANGED: u32 = 1 << 2;
 pub const STATUS_ERROR: u32 = 1 << 3;
 pub const STATUS_MESSAGE: u32 = 1 << 4;
-
-/// SCSI status bytes used by the simplified phase model.
-pub const SCSI_STATUS_GOOD: u8 = 0x00;
-pub const SCSI_STATUS_CHECK_CONDITION: u8 = 0x01;
-
-const SENSE_NONE: u8 = 0x00;
-const SENSE_ILLEGAL_REQUEST: u8 = 0x05;
-const SENSE_UNIT_ATTENTION: u8 = 0x06;
+/// Poll bit indicating a response byte is available.
+pub const POLL_RESPONSE: u32 = 0x10;
 
 /// Identity of the inserted disc, derived from its TOC and ISO volume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,25 +72,20 @@ pub struct CdromStats {
 pub struct Cdrom {
     pub selected: u32,
     pub status: u32,
-    pub sense: u8,
+    pub poll: u32,
     pub current_lba: u32,
     pub pending_sectors: u32,
     pub disc_leadout: u32,
     pub tray_locked: bool,
-    /// XBUS poll flags. Bit 0x80 (device ready) is set at power-on, as
-    /// observed on the reference implementation.
-    pub poll: u32,
     pub tray_open: bool,
     pub disc_changed: bool,
     pub interrupt_pending: bool,
     pub last_command: u8,
     pub command_name: String,
     pub disc_id: DiscId,
-    params: Vec<u8>,
-    expected_params: usize,
-    command_active: bool,
+    packet: Vec<u8>,
     out: VecDeque<u8>,
-    status_fifo: VecDeque<u8>,
+    response: VecDeque<u8>,
     pub stats: CdromStats,
 }
 
@@ -100,38 +100,32 @@ impl Cdrom {
         Self {
             selected: 0,
             status: 0,
-            sense: SENSE_NONE,
+            poll: 0,
             current_lba: 0,
             pending_sectors: 0,
             disc_leadout: 0,
             tray_locked: false,
-            poll: 0x80,
             tray_open: true,
             disc_changed: true,
             interrupt_pending: false,
             last_command: 0,
             command_name: String::new(),
             disc_id: DiscId::default(),
-            params: Vec::new(),
-            expected_params: 0,
-            command_active: false,
+            packet: Vec::with_capacity(PACKET_LEN),
             out: VecDeque::new(),
-            status_fifo: VecDeque::new(),
+            response: VecDeque::new(),
             stats: CdromStats::default(),
         }
     }
 
     pub fn reset(&mut self) {
         self.status = 0;
-        self.sense = SENSE_NONE;
-        self.poll = 0x80;
+        self.poll = 0;
         self.current_lba = 0;
         self.pending_sectors = 0;
         self.out.clear();
-        self.status_fifo.clear();
-        self.params.clear();
-        self.expected_params = 0;
-        self.command_active = false;
+        self.response.clear();
+        self.packet.clear();
         self.interrupt_pending = false;
     }
 
@@ -140,13 +134,11 @@ impl Cdrom {
         self.tray_open = !inserted;
         self.disc_changed = true;
         self.status |= STATUS_MEDIA_CHANGED;
-        self.sense = SENSE_UNIT_ATTENTION;
         self.interrupt_pending = true;
         self.disc_id = DiscId::default();
         self.stats.disc_changes += 1;
     }
 
-    /// Consume the pending CD-ROM interrupt (wired to CLIO by the bus).
     pub fn take_interrupt(&mut self) -> bool {
         if self.interrupt_pending {
             self.interrupt_pending = false;
@@ -162,12 +154,7 @@ impl Cdrom {
     }
 
     pub fn has_status(&self) -> bool {
-        !self.status_fifo.is_empty()
-    }
-
-    /// Currently selected XBUS device (side-effect free).
-    pub fn peek_selected(&self) -> u32 {
-        self.selected
+        !self.response.is_empty()
     }
 
     /// Number of bytes waiting in the data FIFO (diagnostics/tests).
@@ -175,21 +162,23 @@ impl Cdrom {
         self.out.len()
     }
 
-    /// Side-effect free data read: returns the next queued byte (0 if the
-    /// FIFO is empty) without fetching or popping.
+    /// Number of response bytes waiting (diagnostics/tests).
+    pub fn queued_status(&self) -> usize {
+        self.response.len()
+    }
+
+    /// Side-effect free data peek: the next queued byte, or 0.
     pub fn peek_data_byte(&self) -> u32 {
         self.out.front().copied().unwrap_or(0) as u32
     }
 
-    /// Side-effect free status read: no FIFO is consumed.
+    /// Side-effect free response peek.
     pub fn peek_status(&self) -> u32 {
-        if let Some(s) = self.status_fifo.front() {
-            *s as u32
-        } else if self.has_data() {
-            STATUS_DATA_AVAILABLE
-        } else {
-            self.status
-        }
+        self.response.front().copied().unwrap_or(0) as u32
+    }
+
+    pub fn peek_selected(&self) -> u32 {
+        self.selected
     }
 
     /// Read a CD-ROM register.
@@ -197,22 +186,28 @@ impl Cdrom {
         match offset {
             0x500..=0x53F => self.selected,
             0x540..=0x57F => {
-                let mut poll = self.poll;
-                if self.has_data() {
-                    poll |= STATUS_DATA_AVAILABLE;
-                }
-                if self.has_status() {
-                    poll |= STATUS_MESSAGE;
-                }
-                poll
+                // The reference reports response-pending (0x10) for status
+                // commands and 0 during sector transfer; data availability is
+                // not signalled through this register.
+                let value = self.poll;
+                value
             }
             0x580..=0x5BF => self.read_status_byte(),
+            0x5C0..=0x5FF => self.read_data_byte(media),
             _ => 0,
         }
     }
 
-    /// Byte read of the data register without a read-modify-write of the
-    /// FIFO (a word read would pop four bytes and discard three).
+    /// Read one response byte (register `0x580`).
+    pub fn read_status_byte(&mut self) -> u32 {
+        let value = self.response.pop_front().unwrap_or(0);
+        if self.response.is_empty() {
+            self.poll = 0;
+        }
+        value as u32
+    }
+
+    /// Read one data byte (register `0x5C0`).
     pub fn read_data_byte(&mut self, media: &mut MediaManager) -> u32 {
         if let Some(b) = self.out.pop_front() {
             return b as u32;
@@ -222,6 +217,15 @@ impl Cdrom {
             return self.out.pop_front().unwrap_or(0) as u32;
         }
         0
+    }
+
+    /// Read four data bytes as a big-endian word.
+    pub fn read_data_word(&mut self, media: &mut MediaManager) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            value = (value << 8) | self.read_data_byte(media);
+        }
+        value
     }
 
     fn fetch_sector(&mut self, media: &mut MediaManager) -> bool {
@@ -238,7 +242,6 @@ impl Cdrom {
                 self.pending_sectors = 0;
                 self.status |= STATUS_ERROR;
                 self.stats.read_errors += 1;
-                self.sense = SENSE_ILLEGAL_REQUEST;
                 false
             }
         }
@@ -249,13 +252,13 @@ impl Cdrom {
         match offset {
             0x500..=0x53F => self.selected = value,
             0x540..=0x57F => {
+                // Writing bit 0 resets the FIFOs on the reference.
                 if value & 1 != 0 {
-                    self.status = 0;
                     self.out.clear();
-                    self.status_fifo.clear();
+                    self.response.clear();
                     self.pending_sectors = 0;
                 }
-                self.poll = (value & !1) | 0x80;
+                self.poll = value & !1;
             }
             0x580..=0x5BF => self.write_command(&value.to_be_bytes(), media),
             0x5C0..=0x5FF => self.write_param(&value.to_be_bytes(), media),
@@ -263,173 +266,103 @@ impl Cdrom {
         }
     }
 
-    /// Push bytes into the command FIFO. The first byte starts a CDB, the
-    /// following bytes are its parameters.
+    /// Push bytes into the command FIFO. Every complete 7-byte packet is
+    /// executed.
     pub fn write_command(&mut self, bytes: &[u8], media: &mut MediaManager) {
         for &b in bytes {
-            if !self.command_active {
-                self.begin_command(b, media);
-                self.command_active = self.expected_params > 0;
-            } else {
-                self.write_param_byte(b, media);
+            self.packet.push(b);
+            if self.packet.len() == PACKET_LEN {
+                let packet: [u8; PACKET_LEN] =
+                    self.packet.as_slice().try_into().expect("length checked");
+                self.packet.clear();
+                self.execute_packet(packet, media);
             }
         }
     }
 
-    /// Push bytes into the parameter FIFO.
+    /// Parameter FIFO. The 3DO command packets are sent whole through
+    /// `0x580`, so parameter bytes are appended to the current packet.
     pub fn write_param(&mut self, bytes: &[u8], media: &mut MediaManager) {
-        for &b in bytes {
-            if self.command_active {
-                self.write_param_byte(b, media);
-            }
-        }
+        self.write_command(bytes, media);
     }
 
-    fn write_param_byte(&mut self, b: u8, media: &mut MediaManager) {
-        self.params.push(b);
-        if self.expected_params > 0 && self.params.len() >= self.expected_params {
-            self.execute_command(media);
-            self.command_active = false;
-        }
+    fn push_response(&mut self, bytes: &[u8]) {
+        self.response.extend(bytes.iter().copied());
     }
 
-    /// Read the FIFO status byte (register 0x580).
-    pub fn read_status_byte(&mut self) -> u32 {
-        if let Some(status) = self.status_fifo.pop_front() {
-            status as u32
-        } else if self.has_data() {
-            STATUS_DATA_AVAILABLE
-        } else {
-            self.status
-        }
-    }
-
-    /// Read four data-FIFO bytes as a big-endian word.
-    pub fn read_data_word(&mut self, media: &mut MediaManager) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..4 {
-            value = (value << 8) | self.read_data_byte(media);
-        }
-        value
-    }
-
-    fn begin_command(&mut self, cmd: u8, media: &mut MediaManager) {
-        self.last_command = cmd;
+    fn execute_packet(&mut self, packet: [u8; PACKET_LEN], media: &mut MediaManager) {
         self.stats.commands += 1;
-        self.stats.last_command = cmd;
-        self.params.clear();
-        self.out.clear();
-        self.status_fifo.clear();
-        self.status &= !STATUS_ERROR;
-        self.command_name = match cmd {
-            0x00 => "TEST UNIT READY",
-            0x03 => "REQUEST SENSE",
-            0x06 => "MODE SENSE(6)",
-            0x08 => "READ(6)",
-            0x12 => "INQUIRY",
-            0x1B => "START STOP UNIT",
-            0x1E => "PREVENT/ALLOW",
-            0x25 => "READ CAPACITY",
-            0x28 => "READ(10)",
-            0x43 => "READ TOC",
-            _ => "UNKNOWN",
-        }
-        .to_string();
-        // Remaining bytes of a 6-byte or 10-byte CDB.
-        self.expected_params = match cmd {
-            0x08 | 0x00 | 0x03 | 0x06 | 0x12 | 0x1B | 0x1E => 5,
-            0x25 | 0x28 | 0x43 => 9,
-            _ => 0,
-        };
-        if self.expected_params == 0 {
-            self.execute_command(media);
-        }
-    }
-
-    fn push_status(&mut self, status: u8) {
-        self.status_fifo.push_back(status);
-        self.interrupt_pending = true;
-    }
-
-    fn execute_command(&mut self, media: &mut MediaManager) {
+        self.stats.last_command = packet[0];
+        self.last_command = packet[0];
         self.refresh_disc_info(media);
-        match self.last_command {
-            0x00 => {
-                self.sense = SENSE_NONE;
-                self.push_status(SCSI_STATUS_GOOD);
+        // The reference reports a pending response in the poll register for
+        // status commands, but not for sector reads.
+        self.poll = if packet[0] == CMD_READ {
+            0
+        } else {
+            POLL_RESPONSE
+        };
+        match packet[0] {
+            0x10 => {
+                self.command_name = "READ".into();
+                let lba = msf_to_lba(packet[1], packet[2], packet[3]);
+                let count = (packet[6] as u32).max(1);
+                self.current_lba = lba;
+                self.pending_sectors = count;
+                self.push_response(&[CMD_READ, RESPONSE_END]);
             }
-            0x03 => {
-                self.out.push_back(self.sense);
-                self.out.extend(std::iter::repeat_n(0, 17));
-                self.sense = SENSE_NONE;
-                self.push_status(SCSI_STATUS_GOOD);
-            }
-            0x06 => {
-                // MODE SENSE(6): minimal header, no block descriptor.
-                let alloc = self.params.get(3).copied().unwrap_or(4) as usize;
-                let resp = [0x03u8, 0x00, 0x00, 0x00];
-                self.out.extend(resp.into_iter().take(alloc));
-                self.push_status(SCSI_STATUS_GOOD);
-            }
-            0x12 => {
-                let alloc = self.params.get(3).copied().unwrap_or(36) as usize;
-                let mut resp = vec![0u8; 36];
-                resp[0] = 0x05; // CD-ROM device
-                resp[1] = 0x80; // removable
-                resp[2] = 0x02; // SCSI-2
-                resp[3] = 0x02;
-                resp[4] = 31;
-                resp[8..11].copy_from_slice(b"3DO");
-                resp[16..24].copy_from_slice(b"CD-ROM  ");
-                resp[32..36].copy_from_slice(b"0001");
-                let n = alloc.min(resp.len());
-                self.out.extend(resp.into_iter().take(n));
-                self.push_status(SCSI_STATUS_GOOD);
-            }
-            0x08 => {
-                let lba = (((self.params[0] as u32) & 0x1F) << 16)
-                    | ((self.params[1] as u32) << 8)
-                    | self.params[2] as u32;
-                let count = if self.params[3] == 0 {
-                    256
-                } else {
-                    self.params[3] as u32
-                };
-                self.start_read(lba, count);
-                self.push_status(SCSI_STATUS_GOOD);
-            }
-            0x28 => {
-                let lba = u32::from_be_bytes([
-                    self.params[1],
-                    self.params[2],
-                    self.params[3],
-                    self.params[4],
+            0x82 => {
+                self.command_name = "DRIVE_STATUS".into();
+                self.push_response(&[
+                    0x82,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    RESPONSE_END,
                 ]);
-                let count = u16::from_be_bytes([self.params[6], self.params[7]]) as u32;
-                self.start_read(lba, count);
-                self.push_status(SCSI_STATUS_GOOD);
             }
-            0x25 => {
-                let last = self.disc_leadout.saturating_sub(1);
-                self.out.extend(last.to_be_bytes());
-                self.out.extend(SECTOR_SIZE.to_be_bytes());
-                self.push_status(SCSI_STATUS_GOOD);
+            0x8B => {
+                self.command_name = "DRIVE_ID".into();
+                // Version 1.1, region 0x47, firmware 0x0C34.
+                self.push_response(&[0x8B, 0x00, 0x01, 0x01, 0x47, 0x0C, 0x34, RESPONSE_END]);
             }
-            0x43 => {
-                self.build_toc(media);
-                self.push_status(SCSI_STATUS_GOOD);
+            0x8C => {
+                self.command_name = "DRIVE_CONFIG".into();
+                self.push_response(&[
+                    0x8C,
+                    0x00,
+                    0x14,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x02,
+                    0x00,
+                    0x00,
+                    RESPONSE_END,
+                ]);
             }
-            0x1B | 0x1E => {
-                self.sense = SENSE_NONE;
-                self.push_status(SCSI_STATUS_GOOD);
+            0x8D => {
+                self.command_name = "DRIVE_MODE".into();
+                self.push_response(&[0x8D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, RESPONSE_END]);
             }
-            _ => {
+            other => {
+                self.command_name = format!("UNKNOWN {other:#04x}");
                 self.stats.unsupported_commands += 1;
-                self.sense = SENSE_ILLEGAL_REQUEST;
                 self.status |= STATUS_ERROR;
-                self.push_status(SCSI_STATUS_CHECK_CONDITION);
             }
         }
+        // Only claim a pending response when there really is one; otherwise a
+        // guest polling for it would wait forever.
+        self.poll = if self.response.is_empty() {
+            0
+        } else {
+            POLL_RESPONSE
+        };
     }
 
     fn refresh_disc_info(&mut self, media: &mut MediaManager) {
@@ -455,8 +388,6 @@ impl Cdrom {
     /// Read the ISO9660 primary volume descriptor (sector 16) for the disc ID.
     fn read_iso_volume(&mut self, media: &mut MediaManager) {
         let mut sector = [0u8; SECTOR_SIZE as usize];
-        // The volume descriptor normally lives at LBA 16 relative to the data
-        // track; try both 16 and the first data track start + 16.
         let candidates = [
             16u32,
             media
@@ -485,63 +416,12 @@ impl Cdrom {
             }
         }
     }
+}
 
-    fn build_toc(&mut self, media: &mut MediaManager) {
-        let Some(toc) = media.toc() else {
-            self.sense = SENSE_UNIT_ATTENTION;
-            return;
-        };
-        let msf = self.params.get(1).copied().unwrap_or(0) & 1 != 0;
-        let first = self.params.get(5).copied().unwrap_or(0);
-        let tracks = &toc.tracks;
-        if tracks.is_empty() {
-            return;
-        }
-        let first_track = tracks[0].number;
-        let last_track = tracks[tracks.len() - 1].number;
-        let to_bcd = |n: u32| -> u8 { ((((n / 10) % 10) << 4) | (n % 10)) as u8 };
-        let lba_bytes = |lba: u32| -> [u8; 4] {
-            if msf {
-                let lba = lba.saturating_add(150);
-                let m = lba / (75 * 60);
-                let s = (lba / 75) % 60;
-                let f = lba % 75;
-                [0, to_bcd(m), to_bcd(s), to_bcd(f)]
-            } else {
-                lba.to_be_bytes()
-            }
-        };
-        self.out.push_back(first_track);
-        self.out.push_back(last_track);
-        self.out.extend([0, 0]);
-        for track in tracks {
-            if track.number < first {
-                continue;
-            }
-            let control = match track.kind {
-                replay3do_media::TrackKind::Audio => 0x10,
-                replay3do_media::TrackKind::Data => 0x14,
-            };
-            self.out.push_back(0);
-            self.out.push_back(control);
-            self.out.push_back(track.number);
-            self.out.push_back(0);
-            self.out.extend(lba_bytes(track.start_lba));
-        }
-        // Lead-out.
-        self.out.push_back(0);
-        self.out.push_back(0x14);
-        self.out.push_back(0xAA);
-        self.out.push_back(0);
-        self.out.extend(lba_bytes(toc.leadout_lba));
-    }
-
-    fn start_read(&mut self, lba: u32, count: u32) {
-        self.current_lba = lba;
-        self.pending_sectors = count;
-        self.status &= !STATUS_MEDIA_CHANGED;
-        self.disc_changed = false;
-    }
+/// MSF address with the CD 2-second lead-in to an LBA.
+pub fn msf_to_lba(minutes: u8, seconds: u8, frames: u8) -> u32 {
+    let absolute = (minutes as u32 * 60 + seconds as u32) * 75 + frames as u32;
+    absolute.saturating_sub(150)
 }
 
 #[cfg(test)]
@@ -552,13 +432,11 @@ mod tests {
     fn iso(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("disc.iso");
         let mut data = vec![0u8; 2048 * 20];
-        // ISO9660 primary volume descriptor at sector 16.
         let pvd = &mut data[16 * 2048..17 * 2048];
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[40..44].copy_from_slice(b"TEST");
         pvd[80..84].copy_from_slice(&20u32.to_le_bytes());
-        // Pattern in sector 18.
         for (i, b) in data[18 * 2048..19 * 2048].iter_mut().enumerate() {
             *b = (i & 0xFF) as u8;
         }
@@ -573,94 +451,71 @@ mod tests {
         m
     }
 
-    fn drain(cd: &mut Cdrom, media: &mut MediaManager) -> Vec<u8> {
-        let mut out = Vec::new();
-        while cd.has_data() {
-            out.push(cd.read_data_byte(media) as u8);
+    fn send(cd: &mut Cdrom, media: &mut MediaManager, packet: [u8; 7]) {
+        cd.write_command(&packet, media);
+    }
+
+    #[test]
+    fn read_packet_returns_the_addressed_sector() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        // MSF 00:02:18 (frames are binary: 18 = 0x12) -> LBA 18.
+        send(&mut cd, &mut media, [0x10, 0x00, 0x02, 0x12, 0, 0, 1]);
+        assert_eq!(cd.queued_status(), 2);
+        assert_eq!(cd.read_status_byte(), 0x10);
+        assert_eq!(cd.read_status_byte(), RESPONSE_END as u32);
+        let mut sector = Vec::new();
+        for _ in 0..2048 {
+            sector.push(cd.read_data_byte(&mut media) as u8);
         }
-        out
-    }
-
-    #[test]
-    fn inquiry_identifies_the_device_without_panicking() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut media = media(&iso(dir.path()));
-        let mut cd = Cdrom::new();
-        cd.write_command(&[0x12], &mut media);
-        cd.write_param(&[0, 0, 0, 36, 0], &mut media);
-        let out = drain(&mut cd, &mut media);
-        assert_eq!(out.len(), 36);
-        assert_eq!(&out[8..11], b"3DO");
-        assert_eq!(&out[16..24], b"CD-ROM  ");
-        assert!(cd.has_status());
-    }
-
-    #[test]
-    fn read_toc_comes_from_the_inserted_media() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut media = media(&iso(dir.path()));
-        let mut cd = Cdrom::new();
-        cd.write_command(&[0x43], &mut media);
-        cd.write_param(&[0, 0, 0, 0, 0, 0, 0, 0x10, 0], &mut media);
-        let out = drain(&mut cd, &mut media);
-        assert_eq!(out[0], 1); // first track
-        assert_eq!(out[1], 1); // last track
-        assert_eq!(out[2..4], [0, 0]);
-        // Lead-out descriptor is the last 8 bytes: track 0xAA at LBA 20.
-        let leadout = &out[out.len() - 8..];
-        assert_eq!(leadout[2], 0xAA);
-        assert_eq!(u32::from_be_bytes(leadout[4..8].try_into().unwrap()), 20);
-    }
-
-    #[test]
-    fn read10_returns_sector_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut media = media(&iso(dir.path()));
-        let mut cd = Cdrom::new();
-        cd.write_command(&[0x28], &mut media);
-        // flags, LBA=18, group, length=1, control
-        cd.write_param(&[0, 0, 0, 0, 18, 0, 0, 1, 0], &mut media);
-        let out = drain(&mut cd, &mut media);
-        assert_eq!(out.len(), 2048);
-        assert_eq!(out[0], 0);
-        assert_eq!(out[1], 1);
+        assert_eq!(sector[0], 0);
+        assert_eq!(sector[1], 1);
         assert_eq!(cd.stats.sectors_read, 1);
     }
 
     #[test]
-    fn peek_status_does_not_consume_the_fifo() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut media = media(&iso(dir.path()));
-        let mut cd = Cdrom::new();
-        cd.write_command(&[0x12], &mut media);
-        cd.write_param(&[0, 0, 0, 36, 0], &mut media);
-        assert!(cd.has_status());
-        let _ = cd.peek_status();
-        assert!(cd.has_status(), "peeking must not pop the status FIFO");
+    fn msf_addresses_include_the_two_second_lead_in() {
+        assert_eq!(msf_to_lba(0, 2, 0), 0);
+        assert_eq!(msf_to_lba(0, 2, 1), 1);
+        assert_eq!(msf_to_lba(0, 5, 2), 227);
+        assert_eq!(msf_to_lba(0, 0, 0), 0);
     }
 
     #[test]
-    fn mode_sense_returns_a_minimal_header() {
+    fn drive_identification_commands_respond() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
-        cd.write_command(&[0x06], &mut media);
-        cd.write_param(&[0, 0, 0, 4, 0], &mut media);
-        let out = drain(&mut cd, &mut media);
-        assert_eq!(out, vec![3, 0, 0, 0]);
-    }
-
-    #[test]
-    fn unsupported_command_sets_check_condition() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut media = media(&iso(dir.path()));
-        let mut cd = Cdrom::new();
-        cd.write_command(&[0x7F], &mut media);
-        assert_eq!(cd.stats.unsupported_commands, 1);
-        assert_eq!(cd.sense, SENSE_ILLEGAL_REQUEST);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let response: Vec<u8> = (0..cd.queued_status())
+            .map(|_| cd.read_status_byte() as u8)
+            .collect();
         assert_eq!(
-            cd.status_fifo.pop_front(),
-            Some(SCSI_STATUS_CHECK_CONDITION)
+            response,
+            vec![0x8B, 0, 1, 1, 0x47, 0x0C, 0x34, RESPONSE_END]
         );
+        assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn unknown_command_is_counted_not_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x7F, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.stats.unsupported_commands, 1);
+        assert_eq!(cd.queued_status(), 0);
+        assert!(cd.status & STATUS_ERROR != 0);
+    }
+
+    #[test]
+    fn poll_reports_a_pending_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        assert_eq!(cd.read(0x540, &mut media), 0);
+        send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.read(0x540, &mut media), POLL_RESPONSE);
     }
 }

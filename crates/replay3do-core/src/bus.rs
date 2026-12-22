@@ -376,12 +376,14 @@ impl DeviceBus {
                 if (0x500..0x600).contains(&off) {
                     self.stats.cdrom_writes += 1;
                     match off {
+                        // The XBUS FIFOs are byte wide: a 32-bit store pushes
+                        // its low byte (the reference casts to uint8_t).
                         0x580..=0x5BF => self
                             .cdrom
-                            .write_command(&value.to_be_bytes(), &mut self.media),
+                            .write_command(&[(value & 0xFF) as u8], &mut self.media),
                         0x5C0..=0x5FF => self
                             .cdrom
-                            .write_param(&value.to_be_bytes(), &mut self.media),
+                            .write_param(&[(value & 0xFF) as u8], &mut self.media),
                         _ => self.cdrom.write(off, value, &mut self.media),
                     }
                 } else {
@@ -566,10 +568,10 @@ impl Bus for DeviceBus {
             }
             0x034 => {
                 let off = addr - CLIO_BASE;
-                let bytes = (value as u16).to_be_bytes();
+                let byte = [(value & 0xFF) as u8];
                 match off {
-                    0x580..=0x5BF => self.cdrom.write_command(&bytes, &mut self.media),
-                    0x5C0..=0x5FF => self.cdrom.write_param(&bytes, &mut self.media),
+                    0x580..=0x5BF => self.cdrom.write_command(&byte, &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&byte, &mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
                         self.cdrom.write(off & !3, value, &mut self.media)
                     }
@@ -646,18 +648,17 @@ mod tests {
     fn peek8_does_not_consume_cdrom_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("disc.iso");
-        std::fs::write(&iso, vec![0u8; 2048 * 4]).unwrap();
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
         let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
         media.open(&iso).unwrap();
         let mut b = DeviceBus::new(BiosImage::absent(), media, Nvram::new());
-        b.cdrom.write_command(&[0x28], &mut b.media);
-        b.cdrom
-            .write_param(&[0, 0, 0, 0, 1, 0, 0, 1, 0], &mut b.media);
-        // Nothing is fetched until the FIFO is actually read.
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        // Nothing is fetched until the data FIFO is actually read.
         assert_eq!(b.cdrom.queued_bytes(), 0);
         let _ = b.peek8(CLIO_BASE + 0x5C0);
         assert_eq!(b.cdrom.queued_bytes(), 0, "peek must not fetch a sector");
-        // A real read fetches the sector and pops one byte.
         let _ = b.read8(CLIO_BASE + 0x5C0);
         let before = b.cdrom.queued_bytes();
         assert_eq!(before, 2047);
@@ -684,20 +685,22 @@ mod tests {
 
     #[test]
     fn xbus_status_and_data_registers_have_distinct_directions() {
-        let mut b = bus();
-        // INQUIRY CDB byte by byte.
-        b.write8(CLIO_BASE + 0x580, 0x12);
-        for byte in [0u32, 0, 0, 36, 0] {
-            b.write8(CLIO_BASE + 0x5C0, byte);
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        let mut b = DeviceBus::new(BiosImage::absent(), media, Nvram::new());
+        // READ packet for MSF 00:02:00 (LBA 0), one sector.
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
         }
-        // Status FIFO holds GOOD (0); data starts with the peripheral byte.
-        assert_eq!(b.read8(CLIO_BASE + 0x580), 0);
-        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x05);
-        // The peek path must agree with the read path.
-        assert_eq!(
-            b.peek8(CLIO_BASE + 0x5C0) as u32,
-            b.read8(CLIO_BASE + 0x5C0)
-        );
+        // Response FIFO at 0x580: command echo then end marker.
+        assert_eq!(b.read8(CLIO_BASE + 0x580), 0x10);
+        assert_eq!(b.read8(CLIO_BASE + 0x580), 0xE3);
+        // Data FIFO at 0x5C0: the sector bytes.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
     }
 
     #[test]

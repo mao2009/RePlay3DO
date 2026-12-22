@@ -94,6 +94,17 @@ emulator.
   ZMD/zip advisory assessment.
 * Shared differential-analysis reuse notes.
 
+### Round 6 (3DO CD-ROM packet protocol)
+
+* CD-ROM rewritten around the real 3DO protocol: 7-byte packets at `0x580`,
+  responses at `0x580`, data at `0x5C0`, MSF-addressed read command `0x10`.
+* XBUS command writes now push one byte per 32-bit store, matching the
+  reference byte-wide FIFO.
+* Drive identification responses (`0x82`, `0x8B`, `0x8C`, `0x8D`) and a data
+  FIFO fed from the disc.
+* The Boot ROM issues read packets; sector transfer and OS load are still not
+  reached (poll handshake).
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction

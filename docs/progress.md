@@ -1,49 +1,34 @@
 # Development Progress
 
-Updated: 2026-12-22 (round 5)
+Updated: 2026-12-22 (round 6 - large-scale CD-ROM implementation)
 
 ## Current phase
 
-Round 5: CD-ROM/XBUS correction and additional code-provenance audit.
-Candidate on `mao2009/bullhead` (Draft PR #1).
+Round 6: large-scale implementation of the 3DO CD-ROM/XBUS protocol and boot
+retry. Candidate on `mao2009/bullhead` (Draft PR #1).
 
-## Boot investigation (round 5)
+## CD-ROM protocol (round 6)
 
 | Item | Result |
 |---|---|
-| Start HEAD | `15646fd` |
-| XBUS register direction | Fixed: `0x580` is the FIFO status byte, `0x5C0` is data. Reads and writes now follow the reference layout. |
-| CD-ROM commands | 38 issued by frame 1800 (TEST UNIT READY polling) |
-| Sector reads | 0 |
-| XBUS DMA | not triggered |
+| Protocol identified | 7-byte command packets written to `0x580`; response bytes read from `0x580`; sector data from `0x5C0` |
+| Read command | `0x10, minutes, seconds, frames, 0, 0, sector_count` (MSF with 2-second lead-in) |
+| Evidence | every read packet was matched against the real disc image; reconstructed sectors uniquely identified the LBA (e.g. `[10,00,02,46,00,00,01]` -> LBA 70, `[10,00,05,02,00,00,01]` -> LBA 227) |
+| Init commands | `0x82`, `0x8B`, `0x8C`, `0x8D` with observed response streams ending in `0xE3` |
+| Implemented in RePlay3DO | packet assembly, command decode, response FIFO, MSF decode, data FIFO fetch from media |
+| Boot with the ROM | read packets are issued (352 commands by frame 600) |
+| Sector data transferred | 0 - the Boot ROM waits in a poll loop before reading the data FIFO |
 | OS load | not reached |
-| First XBUS register divergence | poll `0x540` at PC `0x484`: reference `0x10`, ours `0x80`; reference status FIFO `0x82` |
 
-The remaining gap is the CD-ROM device state machine (poll/status semantics),
-which would need a faithful model of the drive phases.
+The earlier assumption that the drive uses standard SCSI CDBs was wrong for
+this interface; `0x06`/`0x83` are 3DO packet commands, not SCSI opcodes.
 
-## License audit (round 5)
+## Other work
 
-* Additional audit sections: per-subsystem provenance comparison, audit target
-  record, FreeDO commercial-condition classification, five packages without
-  license files, and the ZMD/zip advisory assessment
-  (`docs/license-audit.md` §11-12).
-* `zip` 2.6.1 via `zmd-core` is affected by six advisories; patched versions
-  are `>= 9.0.0` / `>= 9.0.5`. The vulnerable APIs are archive extraction, not
-  RePlay3DO's bounded read path. Untrusted ZMD processing stays restricted.
-* MIT remains the recommended direction; verdict stays
-  `PROVENANCE_REVIEW_REQUIRED` until the FreeDO knowledge question is resolved.
-* `docs/analysis-framework.md` records what can be shared with future
-  RePlaySS/RePlayPSX/compatible-BIOS work and what is 3DO specific.
-
-## Agent usage (round 5)
-
-| Item | Value |
-|---|---|
-| Launched | 2 (code review, license review) |
-| Completed | 2 |
-| Failed | 0 |
-| Max parallel | 2 |
+* Reference MMIO traces with PCs were compared; the XBUS register direction
+  was corrected in round 5 and the packet write path now pushes one byte per
+  32-bit store (matching the reference's `uint8_t` cast).
+* Media: ZMD multi-media selection, CHD backend (round 2) unchanged.
 
 ## Build results
 
@@ -54,17 +39,15 @@ which would need a faithful model of the drive phases.
 | `cargo test --workspace` | PASS (79 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
-| `cargo-architecture check` | 0 violations (warnings only) |
-| `documentation-analyzer check` | OK |
-| `knowledge-base validate` | PASS (4 entries) |
-| `quality-scope check` | see final report |
+| Analysers | see final report |
 
 ## Remaining blockers
 
-1. CD-ROM drive phase model (poll/status) so the Boot ROM can read sectors.
-2. XBUS DMA has not been driven by boot code.
-3. Owner decisions: MIT adoption, merge/tag/release, advisory remediation.
+1. The Boot ROM's poll loop after a read packet never terminates in RePlay3DO;
+   the drive handshake bits it waits for are not modelled yet.
+2. No OS control transfer, no game boot.
+3. Owner decisions: MIT adoption, merge/tag/release, advisories.
 
 ## Elapsed time
 
-About 25 minutes of work plus 5 minutes of review waiting.
+See the final report.

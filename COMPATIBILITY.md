@@ -26,7 +26,7 @@ Portfolio strings and `CD001`). No game boot is claimed.
 |---|---|---|
 | Boot ROM runs | yes | yes |
 | Hardware init | partial | yes |
-| CD-ROM commands | 38 by frame 1800 (TEST UNIT READY polling) | yes |
+| CD-ROM commands | 352 by frame 600 (packet protocol); read packets issued | yes |
 | In-disc OS loaded | no | yes (frame 600) |
 | Game start | no | verified in earlier sessions |
 

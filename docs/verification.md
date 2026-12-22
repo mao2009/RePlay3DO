@@ -317,3 +317,19 @@ from the allow list, `cargo deny` added to CI.
   FreeDO commercial-condition classification, five packages without license
   files, ZMD/zip advisory assessment (`docs/license-audit.md` §11-12).
 * Shared-analysis reuse notes: `docs/analysis-framework.md`.
+
+## Round 6 (3DO CD-ROM packet protocol)
+
+* The 3DO drive protocol was identified from reference observation: 7-byte
+  command packets at `0x580`, responses at `0x580`, data at `0x5C0`.
+* The read packet `0x10` carries an MSF address with the CD lead-in. This was
+  proven by matching every reconstructed 2048-byte sector against the disc
+  image: `[10,00,02,00,...]` -> LBA 0, `[10,00,02,46,...]` -> LBA 70,
+  `[10,00,05,02,...]` -> LBA 227.
+* RePlay3DO now implements packet assembly, the init command responses
+  (`0x82`, `0x8B`, `0x8C`, `0x8D`), the `0x10` read command, the response
+  FIFO and the data FIFO. The Boot ROM issues read packets.
+* Not reached: the Boot ROM's poll loop after a read packet does not terminate,
+  so no sector data is consumed and the OS is not loaded.
+* Unit tests cover MSF conversion, read packets returning the addressed
+  sector, drive identification, unknown-command accounting and poll state.

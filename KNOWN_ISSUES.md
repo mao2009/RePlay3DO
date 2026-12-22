@@ -10,7 +10,7 @@ class.
 | ID | Severity | Area | Description | Status |
 |---|---|---|---|---|
 | KI-001 | High | DSP | ALU operations, shifter subset, flags, operand fetch/writeback and basic control flow are implemented. Conditional branches (`BRCONDTAB`), the exact register-file mapping (`REGCONV`/`RMAP`) and multiplier pipeline exactness are not. Unsupported encodings are counted. | Partial |
-| KI-002 | High | CD-ROM | SCSI-style CDB subset (INQUIRY, READ(6/10), READ CAPACITY, READ TOC from real media, REQUEST SENSE, TEST UNIT READY, START STOP, PREVENT/ALLOW), status byte FIFO and disc ID from the ISO volume descriptor. Exact 3DO XBUS status encoding, DMA and FIFO timing are not implemented. | Partial |
+| KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake after a read packet is not complete, so no sector is consumed by the Boot ROM, and DMA is not implemented. | Partial |
 | KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
 | KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
 | KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
@@ -49,7 +49,7 @@ class.
 | KI-027 | High | Supply chain | `zip` advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0548) are reachable through `zmd-core`; do not process untrusted ZMD archives until it is updated. |
 | KI-028 | Medium | Supply chain | `bincode` 1.3 is unmaintained (RUSTSEC-2025-0141); a successor format should be evaluated. |
 | KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
-| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and reaches CD-ROM command issuance, but does not load the in-disc OS. The first MMIO divergence is localized (after 3,966 identical accesses, following the XBUS helper) but not explained yet. |
+| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM, speaks the CD packet protocol and issues read packets, but does not load the in-disc OS: the Boot ROM waits in a poll loop before reading sector data. |
 | KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; the Boot ROM does issue CD-ROM commands (5), but no sector was transferred by DMA. |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
 
