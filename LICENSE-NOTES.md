@@ -36,3 +36,12 @@ advisories through `zmd-core`) are tracked separately.
 
 No LICENSE file and no `license` field have been added: the MIT decision is the
 Owner's.
+
+## Round 7 audit verdict
+
+`docs/license-audit.md` §13 records **`MIT_ADOPTION_PENDING_LEGAL_REVIEW`**:
+technical independence is supported (no copied or translated reference code
+found; 0 LIKELY_COPY), dependencies are permissive, and the unresolved item is
+the legal effect of the FreeDO/Opera knowledge and commercial-use clause on
+independently written code. MIT remains the Owner's preferred direction; no
+LICENSE file or license field has been added.

@@ -331,3 +331,86 @@ These notes record what was compared by hand. They are not a similarity scan.
 
 AI-assisted code caveat: the Rust was produced in this project under
 supervision. This is a statement about origin, not a legal conclusion.
+
+## 13. Round 7 deep audit (independent review results)
+
+Two independent read-only reviews were run in parallel: a license review and a
+cross-language provenance comparison. The reviews had no shell access; their
+conclusions are source-reading based.
+
+### 13.1 Reference license facts
+
+* Opera LICENSE (local checkout `ad9d717a`, not `ff40046`): FreeDO modified
+  LGPL plus the knowledge/commercial notes, and a trapexit contribution grant
+  of LGPL-2.1-or-later that does not replace the inherited terms.
+* 5DO reproduces the FreeDO notice and adds that commercial use of the
+  FreeDO-derived code requires prior written approval and that non-commercial
+  use must credit FreeDO, 4DO and Opera/libopera.
+* 4DO's own LICENSE is **not available locally**; its terms are unverified.
+* Opera Boot is GPL-2.0-only and external; running it does not extend GPL to
+  RePlay3DO, and it is not distributed.
+
+### 13.2 Activity classification (technical, not legal)
+
+| Activity | Status under the FreeDO/Opera text as written |
+|---|---|
+| Public hardware specifications | not FreeDO material |
+| Observing emulator behaviour | ambiguous; plausibly "knowledge" - LEGAL_REVIEW_REQUIRED |
+| Reading source | explicitly covered by the knowledge clause |
+| Copying / translating code | covered by the LGPL and the notes; MIT incompatible |
+| Executing the external Opera Boot ROM | separate program; no GPL effect on RePlay3DO |
+
+No code copying or translation was found. Whether the knowledge clause can
+restrict independently written code is a legal question and is not decided
+here.
+
+### 13.3 Provenance comparison (manual, no similarity scanner)
+
+Counts across ARM60, MADAM/CEL/VDL, CLIO, DSP, CD-ROM/XBUS, DMA, constants and
+boot handling:
+
+| Classification | Count |
+|---|---|
+| HARDWARE_FACT | 15 |
+| GENERIC_PATTERN | 3 |
+| SUSPICIOUS_SIMILARITY | 5 |
+| LIKELY_COPY | 0 |
+
+The five suspicious items (not proven copying, not cleared):
+
+1. `0xBADACCE5` unmapped-read sentinel (a FreeDO-invented value, not hardware).
+2. DSP barrel-shifter case pairing, clip constants and the `8/24` expression.
+3. DSP ALU case grouping and order.
+4. CLIO CSTAT write sequence (hardware-forced semantics, line-for-line
+   composition).
+5. ROM fetch cost 17 derived from the reference's 35/2 (acknowledged in a
+   comment).
+
+These are documented as `PROVENANCE_REVIEW_REQUIRED`. No `LIKELY_COPY` was
+found. A similarity scanner has still not been run.
+
+### 13.4 MIT verdict
+
+**`MIT_ADOPTION_PENDING_LEGAL_REVIEW`** (technical independence: positive;
+legal eligibility: unresolved).
+
+Reasons:
+
+* The Rust expression appears original and can carry MIT as a copyright
+  matter; dependencies are all permissive and keep their notices.
+* MIT grants commercial use and sublicensing. If the FreeDO/Opera knowledge
+  clause is enforceable against this development, an MIT grant could exceed
+  the rights held. That is the open legal question.
+* If legal review finds the clause binding: `MIT_ADOPTION_PENDING_PERMISSION`
+  (needs written approval) or `MIT_ADOPTION_POSSIBLE_WITH_REMEDIATION`.
+* If it finds the clause inapplicable or unenforceable:
+  `MIT_ADOPTION_RECOMMENDED`.
+* It is not `MIT_ADOPTION_NOT_SUPPORTED`: no confirmed copyright conflict
+  exists in the distributed tree.
+
+Additional notice gap found and fixed: Antonio SJ Musumeci (trapexit) is a
+listed project author and was missing from the credits; he is now credited in
+`THIRD_PARTY_NOTICES.md`.
+
+Remaining administrative step: a LICENSE file and `license` fields can only be
+added after the Owner's decision.

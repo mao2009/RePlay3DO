@@ -49,6 +49,8 @@ pub const STATUS_ERROR: u32 = 1 << 3;
 pub const STATUS_MESSAGE: u32 = 1 << 4;
 /// Poll bit indicating a response byte is available.
 pub const POLL_RESPONSE: u32 = 0x10;
+/// Maximum response bytes buffered (hardware FIFO depth is unconfirmed).
+pub const RESPONSE_FIFO_CAPACITY: usize = 32;
 
 /// Identity of the inserted disc, derived from its TOC and ISO volume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +71,7 @@ pub struct CdromStats {
     pub disc_changes: u64,
     pub interrupts: u64,
     pub last_command: u8,
+    pub response_overflows: u64,
 }
 
 /// CD-ROM device state.
@@ -135,6 +138,14 @@ impl Cdrom {
 
     /// Called by the machine when a disc is inserted or ejected.
     pub fn notify_disc_change(&mut self, inserted: bool) {
+        // A disc change invalidates any buffered response or in-flight
+        // sector transfer and any partially assembled packet.
+        self.out.clear();
+        self.response.clear();
+        self.packet.clear();
+        self.pending_sectors = 0;
+        self.current_lba = 0;
+        self.poll = 0;
         self.tray_open = !inserted;
         self.disc_changed = true;
         self.status |= STATUS_MEDIA_CHANGED;
@@ -260,6 +271,7 @@ impl Cdrom {
                 if value & 1 != 0 {
                     self.out.clear();
                     self.response.clear();
+                    self.packet.clear();
                     self.pending_sectors = 0;
                 }
                 self.poll = value & !1;
@@ -292,7 +304,13 @@ impl Cdrom {
     }
 
     fn push_response(&mut self, bytes: &[u8]) {
-        self.response.extend(bytes.iter().copied());
+        for &b in bytes {
+            if self.response.len() >= RESPONSE_FIFO_CAPACITY {
+                self.stats.response_overflows += 1;
+                break;
+            }
+            self.response.push_back(b);
+        }
     }
 
     fn execute_packet(&mut self, packet: [u8; PACKET_LEN], media: &mut MediaManager) {
@@ -300,21 +318,20 @@ impl Cdrom {
         self.stats.last_command = packet[0];
         self.last_command = packet[0];
         self.refresh_disc_info(media);
-        self.poll = if packet[0] == CMD_READ {
-            0
-        } else {
-            POLL_RESPONSE
-        };
         match packet[0] {
             0x10 => {
                 self.command_name = "READ".into();
                 let lba = msf_to_lba(packet[1], packet[2], packet[3]);
                 let count = (packet[6] as u32).max(1);
+                // A new READ replaces any unconsumed transfer.
+                self.out.clear();
                 self.current_lba = lba;
                 self.pending_sectors = count;
                 self.push_response(&[CMD_READ, RESPONSE_END]);
             }
             0x82 => {
+                // Provenance: response bytes observed from the reference
+                // drive implementation (not hardware documentation).
                 self.command_name = "DRIVE_STATUS".into();
                 self.push_response(&[
                     0x82,
@@ -330,11 +347,13 @@ impl Cdrom {
                 ]);
             }
             0x8B => {
+                // Provenance: observed reference response.
                 self.command_name = "DRIVE_ID".into();
                 // Version 1.1, region 0x47, firmware 0x0C34.
                 self.push_response(&[0x8B, 0x00, 0x01, 0x01, 0x47, 0x0C, 0x34, RESPONSE_END]);
             }
             0x8C => {
+                // Provenance: observed reference response.
                 self.command_name = "DRIVE_CONFIG".into();
                 self.push_response(&[
                     0x8C,
@@ -350,6 +369,7 @@ impl Cdrom {
                 ]);
             }
             0x8D => {
+                // Provenance: observed reference response.
                 self.command_name = "DRIVE_MODE".into();
                 self.push_response(&[0x8D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, RESPONSE_END]);
             }
@@ -359,9 +379,9 @@ impl Cdrom {
                 self.status |= STATUS_ERROR;
             }
         }
-        // Only claim a pending response when there really is one; otherwise a
-        // guest polling for it would wait forever.
-        self.poll = if self.response.is_empty() {
+        // The reference reports a pending response for status commands but
+        // not during a sector read, and never when there is nothing to read.
+        self.poll = if packet[0] == CMD_READ || self.response.is_empty() {
             0
         } else {
             POLL_RESPONSE
@@ -402,11 +422,13 @@ impl Cdrom {
             if let Ok(true) = media.read_sector(lba, &mut sector) {
                 if sector[1..6] == *b"CD001" && sector[0] == 1 {
                     let volume = &sector[40..72];
-                    let volume = volume
-                        .iter()
-                        .copied()
-                        .take_while(|b| *b != 0 && *b != b' ')
-                        .collect::<Vec<u8>>();
+                    // Trim only trailing NUL/space padding; interior spaces
+                    // are part of the volume identifier.
+                    let mut end = volume.len();
+                    while end > 0 && (volume[end - 1] == 0 || volume[end - 1] == b' ') {
+                        end -= 1;
+                    }
+                    let volume = volume[..end].to_vec();
                     if !volume.is_empty() {
                         self.disc_id.volume_id =
                             Some(String::from_utf8_lossy(&volume).into_owned());
@@ -510,6 +532,134 @@ mod tests {
         assert_eq!(cd.stats.unsupported_commands, 1);
         assert_eq!(cd.queued_status(), 0);
         assert!(cd.status & STATUS_ERROR != 0);
+    }
+
+    #[test]
+    fn read_returns_the_full_sector() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 1]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        let mut sector = Vec::new();
+        for _ in 0..2048 {
+            sector.push(cd.read_data_byte(&mut media) as u8);
+        }
+        let expected: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
+        assert_eq!(sector, expected);
+        assert_eq!(cd.pending_sectors, 0);
+    }
+
+    #[test]
+    fn multi_sector_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 2]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        let mut data = Vec::new();
+        for _ in 0..4096 {
+            data.push(cd.read_data_byte(&mut media) as u8);
+        }
+        assert_eq!(
+            &data[..2048],
+            &(0..2048).map(|i| (i & 0xFF) as u8).collect::<Vec<_>>()[..]
+        );
+        assert!(data[2048..].iter().all(|b| *b == 0));
+        assert_eq!(cd.pending_sectors, 0);
+    }
+
+    #[test]
+    fn poll_transitions_around_a_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.read(0x540, &mut media), POLL_RESPONSE);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        assert_eq!(cd.read(0x540, &mut media), 0);
+        send(&mut cd, &mut media, [0x10, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(
+            cd.read(0x540, &mut media),
+            0,
+            "the reference reports 0 for reads"
+        );
+    }
+
+    #[test]
+    fn disc_change_clears_transfer_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 1]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        let _ = cd.read_data_byte(&mut media);
+        assert!(cd.queued_bytes() > 0);
+        cd.notify_disc_change(false);
+        assert_eq!(cd.queued_bytes(), 0);
+        assert_eq!(cd.pending_sectors, 0);
+        assert_eq!(cd.queued_status(), 0);
+    }
+
+    #[test]
+    fn new_read_replaces_the_old_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 1]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        let _ = cd.read_data_byte(&mut media);
+        // A new READ for LBA 0 must start from sector 0.
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x00, 0, 0, 1]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        assert_eq!(cd.read_data_byte(&mut media), 0, "first byte of sector 0");
+        // The whole sector is fetched at once, so the remaining bytes are in
+        // the data FIFO rather than in pending_sectors.
+        assert_eq!(cd.queued_bytes(), 2047);
+    }
+
+    #[test]
+    fn read_past_the_end_reports_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 30, 0, 0, 0, 1]);
+        while cd.has_status() {
+            cd.read_status_byte();
+        }
+        let value = cd.read_data_byte(&mut media);
+        assert_eq!(value, 0);
+        assert!(cd.status & STATUS_ERROR != 0);
+        assert_eq!(cd.pending_sectors, 0);
+        assert_eq!(cd.stats.read_errors, 1);
+    }
+
+    #[test]
+    fn volume_id_keeps_interior_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disc.iso");
+        let mut data = vec![0u8; 2048 * 20];
+        let pvd = &mut data[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[40..47].copy_from_slice(b"MY DISC");
+        std::fs::write(&path, &data).unwrap();
+        let mut media = media(&path);
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.disc_id.volume_id.as_deref(), Some("MY DISC"));
     }
 
     #[test]

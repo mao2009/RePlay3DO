@@ -8,7 +8,7 @@ actually verified from what is expected but unverified.
 | Item | Evidence |
 |---|---|
 | Workspace builds (debug + release) | `cargo build --workspace` |
-| Unit tests (CPU, MADAM, CLIO, DSP, core/CD-ROM, MCP, libretro) | `cargo test --workspace` (80 tests) |
+| Unit tests (CPU, MADAM, CLIO, DSP, core/CD-ROM, MCP, libretro) | `cargo test --workspace` (87 tests) |
 | Integration tests (BIOS overlay boot, media, save states) | `crates/replay3do-test` |
 | CLI starts and runs headless | `replay3do run/verify/benchmark` |
 | MCP initialize + tools/list + run_frames | stdio smoke test |

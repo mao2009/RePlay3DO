@@ -31,10 +31,11 @@ The full license texts and notices of all 154 third-party packages are in
 `docs/dependency-licenses.md`.
 
 Where a crate offers a choice of licenses, RePlay3DO selects **MIT** (or
-Apache-2.0 if MIT is not offered). Five crates ship no license file in their
-package source (`r-efi`, `sdl2-sys`, two `winapi-*-pc-windows-gnu` crates and
-`zmd-core`); their published metadata license expressions are recorded instead
-(`zmd-core` is MIT).
+Apache-2.0 if MIT is not offered). Four crates ship no license file in their
+package source (`r-efi`, two `winapi-*-pc-windows-gnu` crates and `zmd-core`);
+their published license expressions are recorded instead (`zmd-core` is MIT).
+`sdl2-sys` is `MIT AND Zlib`; its bundled SDL `LICENSE.txt` is included in the
+bundle.
 
 ## Emulator sources consulted as specifications
 
@@ -48,7 +49,9 @@ disc-swap evidence). **No code was copied or translated from them.**
   requires full credit for non-commercial use of knowledge obtained by
   studying its sources, and forbids commercial use without owner approval.
   We credit Opera, FreeDO and their authors here:
-  Alexander Troosh, Maxim Grishin, Allen Wright, John Sammons, Felix Lazarev.
+  Alexander Troosh, Maxim Grishin, Allen Wright, John Sammons, Felix Lazarev,
+  and Antonio SJ Musumeci (trapexit), whose Opera contributions are
+  LGPL-2.1-or-later and who is a listed project author.
 * **FreeDO** - the original 3DO emulator by the authors above.
 * **4DO** - https://github.com/4do/4do
 * **5DO** - https://github.com/purelogiccode/5DO (Binary/5DO, used as a

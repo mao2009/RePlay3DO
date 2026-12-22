@@ -105,6 +105,16 @@ emulator.
 * The Boot ROM issues read packets; sector transfer and OS load are still not
   reached (poll handshake).
 
+### Round 7 (CD-ROM state fixes and MIT eligibility audit)
+
+* CD-ROM: poll state after commands, full transfer-state reset on disc change,
+  READ replaces an unconsumed transfer, FIFO reset clears partial packets,
+  bounded response FIFO, ISO volume id keeps interior spaces.
+* Tests: full-sector and multi-sector reads, poll transitions, disc change,
+  READ competition, error path, volume id.
+* License: round-7 deep audit with independent license and provenance reviews;
+  MIT verdict `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; trapexit credit added.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction
