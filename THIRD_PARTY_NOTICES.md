@@ -20,12 +20,7 @@ published package metadata.
 | tempfile | 3.27.0 (tests) | MIT OR Apache-2.0 |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 |
 | zmd-core | 0.1.0 | MIT |
-
-Optional, not enabled in this build:
-
-| Crate | Version | License |
-|---|---|---|
-| chd-rs | 0.1.1 | verify before enabling the `chd` feature |
+| chd-rs | 0.1.1 | BSD-3-Clause |
 
 Transitive dependencies are listed in `Cargo.lock`; each keeps its own license.
 No third-party source code was vendored or modified.

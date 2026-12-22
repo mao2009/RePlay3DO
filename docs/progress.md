@@ -1,59 +1,43 @@
 # Development Progress
 
-Updated: 2026-12-22 (round 3 - boot attempt and mid-scale correction)
+Updated: 2026-12-22 (round 4 - OS boot attempt and license audit)
 
 ## Current phase
 
-Round 3 complete for this session: boot investigation with the real Opera Boot
-ROM, cycle-model and VDL/DMA corrections, CR-R2 fixes, analyzer run, final
-review. The candidate is on `mao2009/bullhead` (Draft PR #1).
+Round 4 complete for this session. Candidate on `mao2009/bullhead`
+(Draft PR #1), awaiting the Owner's next decision.
 
-## Boot investigation
+## Boot investigation (round 4)
 
 | Item | Result |
 |---|---|
-| Opera Boot | `/tmp/opera-boot.bin`, 131072 bytes, md5 `ad43f7905ba53da48c0b8d9643fb8cec`, sha256 `6cbd0664...` (matches the embedded header), GPL-2.0-only, from `trapexit/opera-boot` |
-| Other copies | `/tmp/opera-boot-1m.bin` (zero padded to 1 MiB), symlinks in `/tmp/pdswap*_work/system`; no BIOS in the RetroArch system directories |
-| Nature | a standalone Boot ROM, not HLE. Opera embeds it compressed in `opera_boot.h` and runs it as the BIOS |
-| Reference | the Opera harness (`opera-test-harness` + `opera_libretro.so` in the rorqual worktree) still runs |
-| RePlay3DO | boots the ROM, initializes the stack/CLIO/VDL counters, but does not reach CD-ROM/OS load within a 2400-frame run |
-| Opera reference | by frame 600 its RAM contains the 3DO OS (Portfolio): strings `Sherry`, `Operator`, `CD001` in its save state |
+| Opera Boot | `/tmp/opera-boot.bin`, sha256 `6cbd0664...` (verified again), GPL-2.0-only, external only |
+| Reference | isolated `/tmp/opera-ref` copy instrumented with PC and MMIO traces |
+| Fixed this round | CLIO power-on status (`0x28 = 1`, `0x400 = 0x80`) observed in the reference |
+| MMIO comparison | identical for the first 3,966 MMIO accesses (PC-aligned) |
+| First divergence | after the XBUS helper returns: RePlay3DO enters a VCNT delay at PC `0x1a24`, Opera continues at PC `0x254` |
+| CD-ROM | 5 commands issued (TEST UNIT READY class), 0 sectors, no DMA |
+| OS load | not reached |
 
-First divergence found and fixed: MADAM `MSYSBITS` (memory size) was 0, so the
-boot ROM built its stack pointer at `0xFFFF0000` instead of the top of DRAM.
-Second correction: ROM instruction fetch now costs 17 ARM cycles (Opera models
-ROM at 35/2), bringing the instruction rate to ~12.2k/frame vs Opera's ~11.8k.
-Remaining divergence: RePlay3DO stays in ROM delay/fill loops while Opera
-reaches the DRAM XBUS/CD routines and loads the OS. Root cause not yet
-isolated; the differential method (instrumented Opera copy in `/tmp`,
-PC-set comparison, save-state RAM comparison) is documented in
-`docs/verification.md` for the next round.
+## License audit (round 4)
 
-## Lane status
+* `docs/license-audit.md`: scope, reference licenses, provenance ledger, Opera
+  Boot separation, dependency inventory, Git/artifact audit, findings,
+  MIT recommendation (`MIT_ADOPTION_READY_WITH_NOTICES`), limitations and
+  license-analyzer feedback.
+* `cargo-deny`: third-party licenses pass; only the 11 first-party crates are
+  unlicensed pending the Owner decision. Advisories: `bincode` unmaintained,
+  `zip` advisories via `zmd-core` (KI-027/KI-028).
+* No BIOS, Boot ROM, game data, NVRAM or state in the tree or history.
 
-| Lane | Area | State |
-|---|---|---|
-| A | Opera Boot investigation | Done |
-| B | ARM60 / bus | MLA bug fixed in round 2; 26 tests |
-| C | CD-ROM / XBUS / in-disc OS | CD-ROM CDB model improved; XBUS DMA path added; OS load not reached |
-| D | MADAM / CEL / VDL | MSYSBITS fix; line counters; scaling |
-| E | CLIO / IRQ / DMA | VDL line IRQ, reset path, XBUS DMA |
-| F | DSP | ALU subset (round 2); clock open question |
-| G | Media / ZMD / CHD | CHD backend, ZMD multi-media (round 2) |
-| H | CLI / MCP / libretro | MCP peek path, sandbox confinement |
-| I | Analyzer / knowledge | 4 analyzers run; knowledge base entries added |
-| J | Game boot / diff verification | Not reached; Opera reference proven to load OS |
-| K | Integration / regression | 77 tests pass |
-| L | Independent review | Final round-3 review |
-
-## Agent usage
+## Agent usage (round 4)
 
 | Item | Value |
 |---|---|
-| Launched | 1 (independent reviewer) |
-| Completed | 1 |
+| Launched | 2 (code review, license audit review) |
+| Completed | 2 |
 | Failed | 0 |
-| Max parallel | 1 |
+| Max parallel | 2 |
 
 ## Build results
 
@@ -64,16 +48,18 @@ PC-set comparison, save-state RAM comparison) is documented in
 | `cargo test --workspace` | PASS (77 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
-| Android aarch64 libretro | Link failure (no NDK) - `BLOCKED_ENVIRONMENT` |
+| `cargo-architecture check` | 0 violations (warnings only) |
+| `documentation-analyzer check` | OK |
+| `knowledge-base validate` | PASS (4 entries) |
+| `quality-scope check` | see final report |
 
 ## Remaining blockers
 
-1. Boot: identify the first real divergence between RePlay3DO and Opera after
-   the ROM init (differential trace/state comparison).
-2. Owner: license decision; a BIOS is no longer strictly required for local
-   verification, but the Opera Boot ROM must not be committed.
-3. RetroArch, GUI and Android runtimes are unavailable in this environment.
+1. The first true boot divergence is localized but not yet explained: a return
+   path after the XBUS helper leads RePlay3DO into a VCNT delay.
+2. CD-ROM data transfer (DMA) has not been driven by boot code.
+3. Owner decisions: MIT adoption, merge/tag/release, advisory remediation.
 
 ## Elapsed time
 
-About 75 minutes for round 3, including analyzer builds and review waits.
+About 30 minutes of boot work plus the license audit and review waits.

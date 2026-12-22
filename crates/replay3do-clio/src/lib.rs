@@ -101,8 +101,12 @@ impl Default for Clio {
 
 impl Clio {
     pub fn new() -> Self {
+        let mut regs = vec![0; CLIO_REG_COUNT];
+        // Power-on status and XBUS ready, as observed on the reference.
+        regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
+        regs[(0x400 / 4) as usize] = 0x80;
         Self {
-            regs: vec![0; CLIO_REG_COUNT],
+            regs,
             cycles_per_line: 795,
             lines_per_field: 262,
             line_accum: 0,
@@ -118,6 +122,8 @@ impl Clio {
 
     pub fn reset(&mut self) {
         self.regs.fill(0);
+        self.regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
+        self.regs[(0x400 / 4) as usize] = 0x80;
         self.line_accum = 0;
         self.vcnt = 0;
         self.hcnt = 0;

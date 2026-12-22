@@ -72,6 +72,9 @@ pub struct Cdrom {
     pub pending_sectors: u32,
     pub disc_leadout: u32,
     pub tray_locked: bool,
+    /// XBUS poll flags. Bit 0x80 (device ready) is set at power-on, as
+    /// observed on the reference implementation.
+    pub poll: u32,
     pub tray_open: bool,
     pub disc_changed: bool,
     pub interrupt_pending: bool,
@@ -102,6 +105,7 @@ impl Cdrom {
             pending_sectors: 0,
             disc_leadout: 0,
             tray_locked: false,
+            poll: 0x80,
             tray_open: true,
             disc_changed: true,
             interrupt_pending: false,
@@ -120,6 +124,7 @@ impl Cdrom {
     pub fn reset(&mut self) {
         self.status = 0;
         self.sense = SENSE_NONE;
+        self.poll = 0x80;
         self.current_lba = 0;
         self.pending_sectors = 0;
         self.out.clear();
@@ -181,13 +186,14 @@ impl Cdrom {
         match offset {
             0x500..=0x53F => self.selected,
             0x540..=0x57F => {
-                if let Some(s) = self.status_fifo.pop_front() {
-                    s as u32
-                } else if self.has_data() {
-                    STATUS_DATA_AVAILABLE
-                } else {
-                    self.status
+                let mut poll = self.poll;
+                if self.has_data() {
+                    poll |= STATUS_DATA_AVAILABLE;
                 }
+                if self.has_status() {
+                    poll |= STATUS_MESSAGE;
+                }
+                poll
             }
             0x580..=0x5BF => self.read_data_byte(media),
             _ => 0,
@@ -238,6 +244,7 @@ impl Cdrom {
                     self.status_fifo.clear();
                     self.pending_sectors = 0;
                 }
+                self.poll = (value & !1) | 0x80;
             }
             0x580..=0x5BF => self.write_command(&value.to_be_bytes(), media),
             0x5C0..=0x5FF => self.write_param(&value.to_be_bytes(), media),

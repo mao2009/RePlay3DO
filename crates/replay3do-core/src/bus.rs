@@ -76,6 +76,11 @@ pub struct DeviceBus {
     pub rom_overlay: bool,
     pub reset_request: Option<ResetKind>,
     pub diag_out: Vec<u8>,
+    /// (op, address, value) MMIO trace; op 0 = read, 1 = write.
+    pub mmio_log: Vec<(u8, u32, u32, u32)>,
+    /// PC of the instruction currently being executed (for MMIO tracing).
+    pub current_pc: u32,
+    pub mmio_log_limit: usize,
     pub stats: BusStats,
 }
 
@@ -101,6 +106,9 @@ impl DeviceBus {
             rom_overlay: true,
             reset_request: None,
             diag_out: Vec::new(),
+            mmio_log: Vec::new(),
+            current_pc: 0,
+            mmio_log_limit: 0,
             stats: BusStats::default(),
         }
     }
@@ -198,7 +206,27 @@ impl DeviceBus {
         }
     }
 
+    /// Record up to `limit` MMIO accesses.
+    pub fn enable_mmio_trace(&mut self, limit: usize) {
+        self.mmio_log.clear();
+        self.mmio_log_limit = limit;
+    }
+
+    fn log_mmio(&mut self, op: u8, addr: u32, value: u32) {
+        if self.mmio_log_limit > 0 && self.mmio_log.len() < self.mmio_log_limit {
+            self.mmio_log.push((op, addr, value, self.current_pc));
+        }
+    }
+
     fn read_word(&mut self, addr: u32) -> u32 {
+        let value = self.read_word_inner(addr);
+        if addr >= 0x0300_0000 {
+            self.log_mmio(0, addr, value);
+        }
+        value
+    }
+
+    fn read_word_inner(&mut self, addr: u32) -> u32 {
         let addr = addr & !3;
         if self.rom_overlay && addr < ROM_BASE {
             self.stats.rom_reads += 1;
@@ -294,6 +322,13 @@ impl DeviceBus {
     }
 
     fn write_word(&mut self, addr: u32, value: u32) {
+        if addr >= 0x0300_0000 {
+            self.log_mmio(1, addr, value);
+        }
+        self.write_word_inner(addr, value)
+    }
+
+    fn write_word_inner(&mut self, addr: u32, value: u32) {
         let addr = addr & !3;
         if (addr as usize) < DRAM_SIZE && self.rom_overlay {
             self.rom_overlay = false;
@@ -543,7 +578,8 @@ impl Bus for DeviceBus {
     }
 
     fn fetch32(&mut self, addr: u32) -> u32 {
-        self.read_word(addr & !3)
+        // Instruction fetches are not MMIO accesses and are not logged.
+        self.read_word_inner(addr & !3)
     }
 
     fn fetch_cycles(&mut self, addr: u32) -> u32 {

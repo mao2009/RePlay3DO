@@ -144,6 +144,12 @@ struct RunArgs {
     /// Write the set of distinct PCs executed to this file.
     #[arg(long)]
     trace_unique: Option<PathBuf>,
+    /// Write up to N MMIO accesses (address/value) to this file.
+    #[arg(long, value_name = "FILE")]
+    trace_mmio: Option<PathBuf>,
+    /// MMIO trace limit.
+    #[arg(long, default_value_t = 200000)]
+    trace_mmio_limit: usize,
 }
 
 #[derive(Args, Debug)]
@@ -376,6 +382,9 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
     if args.trace_unique.is_some() {
         machine.enable_pc_set();
     }
+    if args.trace_mmio.is_some() {
+        machine.enable_mmio_trace(args.trace_mmio_limit);
+    }
     let mut disc_iter = disc_events.into_iter().peekable();
     let mut script_iter = script.into_iter().peekable();
     let start = Instant::now();
@@ -417,6 +426,16 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         std::fs::write(path, &machine.bus.ram)?;
     }
     machine.save_nvram_if_dirty()?;
+    if let Some(path) = &args.trace_mmio {
+        let mut text = String::new();
+        for (op, addr, value, pc) in &machine.bus.mmio_log {
+            text.push_str(&format!(
+                "{} {addr:08x} {value:08x} {pc:08x}\n",
+                if *op == 0 { 'R' } else { 'W' }
+            ));
+        }
+        std::fs::write(path, text)?;
+    }
     if let Some(path) = &args.trace_unique {
         let mut text = String::new();
         for pc in &machine.pc_set {

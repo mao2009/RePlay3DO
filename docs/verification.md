@@ -275,3 +275,17 @@ libretro build, Analyzer runs and copyright/license checks - see the final repor
 The reviewer had no shell, so it could not run the tests or read the committed
 diff; its claims were checked against the code by the Supervisor. The fixes were
 covered by the test suite and not re-reviewed (over-review prevention).
+
+## Round 4 (boot differential and license audit)
+
+* Reference MMIO traces: an isolated Opera copy logged every `mreadw`/`mwritew`
+  with PC; RePlay3DO logs the same through `--trace-mmio`. Filtered to the
+  device/ROM window and collapsed over repeated polls, the first 3,966 entries
+  are identical.
+* First divergence: after the XBUS helper, RePlay3DO takes a VCNT delay at
+  `0x1a24` while Opera reads CLIO `0x84` at `0x254`. The CD-ROM poll value
+  `0x410` also differs (`0x8000` vs `0`), which is a CLIO FIFO status register
+  that RePlay3DO does not model.
+* CLIO power-on state fixed from the reference: `0x28 = 1`, `0x400 = 0x80`.
+  With it the Boot ROM issues CD-ROM commands (5) for the first time.
+* License audit: see `docs/license-audit.md`.

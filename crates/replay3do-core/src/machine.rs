@@ -175,6 +175,11 @@ impl Machine {
         self.pc_trace_limit = limit;
     }
 
+    /// Record up to `limit` MMIO accesses.
+    pub fn enable_mmio_trace(&mut self, limit: usize) {
+        self.bus.enable_mmio_trace(limit);
+    }
+
     /// Record the set of distinct program counters from now on.
     pub fn enable_pc_set(&mut self) {
         self.pc_set.clear();
@@ -277,6 +282,7 @@ impl Machine {
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
+            self.bus.current_pc = self.cpu.pc();
             self.cpu.irq_line = self.bus.clio.irq_line();
             self.cpu.fiq_line = self.bus.clio.fiq_line();
             if self.cpu.step(&mut self.bus) == StepResult::Halted {
@@ -343,6 +349,7 @@ impl Machine {
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
             }
+            self.bus.current_pc = self.cpu.pc();
             self.cpu.irq_line = self.bus.clio.irq_line();
             self.cpu.fiq_line = self.bus.clio.fiq_line();
             if self.cpu.step(&mut self.bus) == StepResult::Halted {

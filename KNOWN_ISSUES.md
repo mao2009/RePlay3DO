@@ -46,6 +46,8 @@ class.
 |---|---|---|---|
 | KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
 | KI-023 | Low | Save state | A crafted state can still request a large allocation from a length prefix; serde's cautious size hint and the 64 MiB input cap bound it, but it has not been fuzzed. |
+| KI-027 | High | Supply chain | `zip` advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0548) are reachable through `zmd-core`; do not process untrusted ZMD archives until it is updated. |
+| KI-028 | Medium | Supply chain | `bincode` 1.3 is unmaintained (RUSTSEC-2025-0141); a successor format should be evaluated. |
 | KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
 | KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and initializes hardware, but stays in Boot ROM delay/fill loops where Opera reaches the DRAM CD/XBUS routines. The first true divergence is not isolated yet. |
 | KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; CD-ROM command handling is therefore unexercised by real boot code. |
