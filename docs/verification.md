@@ -48,3 +48,18 @@ real game performance is unknown.
 * RetroArch runtime (`BLOCKED_ENVIRONMENT`: `libjack.so.0` missing).
 * GUI runtime (`BLOCKED_ENVIRONMENT`: no display).
 * Android/Windows/macOS runtime (`BLOCKED_ENVIRONMENT`: no toolchains/devices).
+
+## Analyzer usage
+
+| Analyzer | Version | Interface | Result |
+|---|---|---|---|
+| documentation-analyzer | 0.1.0 | CLI (`init`, `check`) | PASS: `OK: no diagnostics` after classifying `docs/*.md` as `engineering-notes` in `documentation.contract.json` |
+| architecture-analyzer | - | not run | No prebuilt binary in this environment; source is available locally, building it was not in scope |
+| knowledge-base | - | not run | No CLI binary available |
+| quality-scope-analyzer | - | not run | No prebuilt binary in this environment |
+| ui-ux-analyzer | - | not run | No prebuilt binary; GUI runtime is blocked anyway |
+
+Design problems detected: three documents under `docs/` were unclassified by the
+documentation contract (DOC010). They were fixed by adding an `engineering-notes`
+documentType rather than by moving the files. No analyzer-side defects were
+observed. The analyzers that were not run are not reported as having been run.
