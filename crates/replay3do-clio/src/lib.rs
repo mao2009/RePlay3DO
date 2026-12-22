@@ -8,8 +8,12 @@
 //! * the DSP window (data/instruction memory, semaphore, start/stop, reset),
 //! * a system reset request event consumed by the machine.
 //!
+//! The timer scan period follows the reference clock model: 16 slots of four
+//! M25M ticks plus the programmable gap (0x220), i.e. one decrement per timer
+//! per `(64 + gap) / 2` ARM cycles.
+//!
 //! Not implemented (known issue): the CD-ROM/XBUS SCSI engine (handled by the
-//! core), the exact timer prescaler semantics and serial port timing.
+//! core) and serial port timing.
 
 use replay3do_dsp::Dsp;
 use serde::{Deserialize, Serialize};
@@ -18,8 +22,8 @@ use serde::{Deserialize, Serialize};
 pub const CLIO_WINDOW: u32 = 0x10000;
 /// Number of 32-bit registers in the window.
 pub const CLIO_REG_COUNT: usize = 0x4000;
-/// Number of hardware timers.
-pub const TIMER_COUNT: usize = 8;
+/// Number of hardware timers (two banks of eight).
+pub const TIMER_COUNT: usize = 16;
 
 pub const REG_INT0_PENDING: u32 = 0x40;
 pub const REG_INT0_CLEAR: u32 = 0x44;
@@ -38,6 +42,17 @@ pub const REG_VCNT: u32 = 0x34;
 pub const REG_ROM_SELECT: u32 = 0x84;
 pub const REG_TIMER_BASE: u32 = 0x100;
 pub const REG_TIMER_END: u32 = 0x17C;
+/// Timer control nibbles for timers 0-7 (0x200) and 8-15 (0x208).
+pub const REG_TIMER_CONTROL0: u32 = 0x200;
+pub const REG_TIMER_CONTROL1: u32 = 0x208;
+/// Clock-timer slack written by the OS (the timer scan gap).
+pub const REG_TIMER_DELAY: u32 = 0x220;
+/// Power-on value of the clock-timer delay (observed on the reference).
+pub const TIMER_DELAY_INIT: u32 = 64;
+/// Timer control nibble bits (reference `opera_clio.c`).
+pub const TIMER_CONTROL_DECREMENT: u32 = 0x1;
+pub const TIMER_CONTROL_RELOAD: u32 = 0x2;
+pub const TIMER_CONTROL_CASCADE: u32 = 0x4;
 pub const REG_DSP_SEMAPHORE: u32 = 0x17D0;
 pub const REG_DSP_RESET: u32 = 0x17E8;
 pub const REG_DSP_NOISE: u32 = 0x17F0;
@@ -64,8 +79,10 @@ pub const VINT_MASK: u32 = 0x7FF;
 pub const HCNT_MASK: u32 = 0x7FF;
 pub const VCNT_MASK: u32 = 0x7FF;
 pub const VCNT_FIELD: u32 = 0x800;
-/// Approximate interrupt bit used for the vertical display interrupt.
-pub const INT_VDL: u32 = 1 << 8;
+/// Vertical display interrupt for VINT0 (raised at line `VINT0`).
+pub const INT_VINT0: u32 = 1 << 0;
+/// Vertical display interrupt for VINT1 (raised at line `VINT1`).
+pub const INT_VINT1: u32 = 1 << 1;
 /// CD-ROM/XBUS interrupt in the INT0 (FIQ) pending register.
 ///
 /// The reference xbus CD-ROM plugin reports `XBP_FIQ`, and the CLIO maps that
@@ -107,8 +124,8 @@ pub struct Clio {
     pub vcnt: u16,
     pub hcnt: u32,
     pub dsp: Dsp,
-    pub timer_counter: [u32; TIMER_COUNT],
-    pub timer_accum: [u32; TIMER_COUNT],
+    /// CPU cycles accumulated towards the next 16-slot timer scan.
+    pub timer_scan_accum: u32,
     pub cpu_ticks: u64,
     pub stats: ClioStats,
 }
@@ -127,7 +144,7 @@ impl Clio {
         regs[(0x400 / 4) as usize] = 0x80;
         // Clock-timer delay: the reference initialises 0x220 to 64 and the
         // boot driver reads it back into its timing block (0x26CC).
-        regs[(0x220 / 4) as usize] = 64;
+        regs[(REG_TIMER_DELAY / 4) as usize] = TIMER_DELAY_INIT;
         Self {
             regs,
             cycles_per_line: 795,
@@ -136,8 +153,7 @@ impl Clio {
             vcnt: 0,
             hcnt: 0,
             dsp: Dsp::new(),
-            timer_counter: [0; TIMER_COUNT],
-            timer_accum: [0; TIMER_COUNT],
+            timer_scan_accum: 0,
             cpu_ticks: 0,
             stats: ClioStats::default(),
         }
@@ -147,13 +163,12 @@ impl Clio {
         self.regs.fill(0);
         self.regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
         self.regs[(0x400 / 4) as usize] = 0x80;
-        self.regs[(0x220 / 4) as usize] = 64;
+        self.regs[(REG_TIMER_DELAY / 4) as usize] = TIMER_DELAY_INIT;
         self.line_accum = 0;
         self.vcnt = 0;
         self.hcnt = 0;
         self.dsp.reset();
-        self.timer_counter = [0; TIMER_COUNT];
-        self.timer_accum = [0; TIMER_COUNT];
+        self.timer_scan_accum = 0;
         self.cpu_ticks = 0;
     }
 
@@ -196,6 +211,7 @@ impl Clio {
                 let lo = self.dsp.imem_read(addr + 1);
                 ((hi as u32) << 16) | lo as u32
             }
+            REG_TIMER_BASE..=REG_TIMER_END => self.reg(offset) & 0xFFFF,
             REG_DSP_NOISE => 0,
             0x3EB => self.dsp.audio_status as u32,
             0x3EC => 0,
@@ -289,6 +305,7 @@ impl Clio {
                 }
             }
             REG_VINT0 | REG_VINT1 => self.set_reg(offset, value & VINT_MASK),
+            REG_TIMER_BASE..=REG_TIMER_END => self.set_reg(offset, value & 0xFFFF),
             REG_HCNT | REG_VCNT => {
                 // Live counters are read-only; ignore writes but keep the
                 // last written value for state compatibility.
@@ -313,30 +330,88 @@ impl Clio {
             self.vcnt = (self.vcnt + 1) % self.lines_per_field.max(1);
             let vint0 = (self.reg(REG_VINT0) & VINT_MASK) as u16;
             let vint1 = (self.reg(REG_VINT1) & VINT_MASK) as u16;
-            if self.vcnt == vint0 || self.vcnt == vint1 {
-                self.raise_vdl_interrupt();
+            if self.vcnt == vint0 {
+                self.raise_vint(INT_VINT0);
+            }
+            if self.vcnt == vint1 {
+                self.raise_vint(INT_VINT1);
             }
         }
+        // The CLIO scans 16 timer slots of 4 M25M ticks each, then waits a
+        // programmable gap (0x220). At 12.5 MHz ARM that is
+        // (4 * 16 + slack) / 2 ARM cycles per scan, one decrement per timer.
+        let slack = self.reg(REG_TIMER_DELAY) & 0xFFFF;
+        let scan_period = ((4 * 16 + slack) / 2).max(1);
+        self.timer_scan_accum = self.timer_scan_accum.saturating_add(ticks);
+        while self.timer_scan_accum >= scan_period {
+            self.timer_scan_accum -= scan_period;
+            self.timer_scan();
+        }
+    }
+
+    /// Control nibble of timer `i`.
+    fn timer_control(&self, i: usize) -> u32 {
+        let base = if i < 8 {
+            REG_TIMER_CONTROL0
+        } else {
+            REG_TIMER_CONTROL1
+        };
+        (self.reg(base) >> ((i & 7) * 4)) & 0xF
+    }
+
+    fn set_timer_control(&mut self, i: usize, flags: u32) {
+        let base = if i < 8 {
+            REG_TIMER_CONTROL0
+        } else {
+            REG_TIMER_CONTROL1
+        };
+        let shift = (i & 7) * 4;
+        let value = (self.reg(base) & !(0xF << shift)) | ((flags & 0xF) << shift);
+        self.set_reg(base, value);
+    }
+
+    fn timer_reload(&self, i: usize) -> u16 {
+        self.reg(REG_TIMER_BASE + (i as u32) * 8 + 4) as u16
+    }
+
+    fn timer_count(&self, i: usize) -> u16 {
+        self.reg(REG_TIMER_BASE + (i as u32) * 8) as u16
+    }
+
+    fn set_timer_count(&mut self, i: usize, value: u16) {
+        self.set_reg(REG_TIMER_BASE + (i as u32) * 8, value as u32);
+    }
+
+    /// One pass over the 16 timer slots.
+    fn timer_scan(&mut self) {
+        let mut carry = false;
         for i in 0..TIMER_COUNT {
-            let base = REG_TIMER_BASE + (i as u32) * 16;
-            let control = self.reg(base);
-            if control & 1 == 0 {
+            let flags = self.timer_control(i);
+            if flags & TIMER_CONTROL_DECREMENT == 0 {
+                carry = false;
                 continue;
             }
-            let prescale = self.reg(base + 12).max(1);
-            self.timer_accum[i] = self.timer_accum[i].saturating_add(ticks);
-            while self.timer_accum[i] >= prescale {
-                self.timer_accum[i] -= prescale;
-                if self.timer_counter[i] == 0 {
-                    self.timer_counter[i] = self.reg(base + 8);
-                    if control & 2 != 0 {
-                        let pending = self.reg(REG_INT0_PENDING);
-                        self.set_reg(REG_INT0_PENDING, pending | (1 << i));
-                        self.stats.timer_interrupts += 1;
-                    }
-                } else {
-                    self.timer_counter[i] -= 1;
+            if flags & TIMER_CONTROL_CASCADE != 0 && !carry {
+                carry = false;
+                continue;
+            }
+            if self.timer_count(i) == 0 {
+                carry = true;
+                // Only odd timers raise an interrupt, on INT0 bit
+                // 10 - (timer / 2) (reference `opera_clio_timer_execute`).
+                if i & 1 != 0 {
+                    self.raise_interrupt(1 << (10 - (i >> 1)));
+                    self.stats.timer_interrupts += 1;
                 }
+                if flags & TIMER_CONTROL_RELOAD != 0 {
+                    self.set_timer_count(i, self.timer_reload(i));
+                } else {
+                    self.set_timer_count(i, 0xFFFF);
+                    self.set_timer_control(i, flags & !TIMER_CONTROL_DECREMENT);
+                }
+            } else {
+                carry = false;
+                self.set_timer_count(i, self.timer_count(i) - 1);
             }
         }
     }
@@ -351,10 +426,10 @@ impl Clio {
         (self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK)) != 0
     }
 
-    /// Raise the vertical display interrupt (approximate: one per field).
-    pub fn raise_vdl_interrupt(&mut self) {
+    /// Raise a vertical display interrupt (`INT_VINT0` or `INT_VINT1`).
+    pub fn raise_vint(&mut self, bit: u32) {
         let pending = self.reg(REG_INT0_PENDING);
-        self.set_reg(REG_INT0_PENDING, pending | INT_VDL);
+        self.set_reg(REG_INT0_PENDING, pending | bit);
     }
 
     pub fn raise_interrupt(&mut self, bit: u32) {
@@ -410,13 +485,61 @@ mod tests {
     }
 
     #[test]
-    fn timer_sets_interrupt() {
+    fn timer_underflow_raises_int0_bit_10() {
         let mut c = Clio::new();
-        c.poke(REG_TIMER_BASE, 0b11); // enable + irq
-        c.poke(REG_TIMER_BASE + 8, 0); // reload 0
-        c.poke(REG_TIMER_BASE + 12, 1); // prescale 1
-        c.tick(1);
-        assert!(c.reg(REG_INT0_PENDING) & 1 != 0);
+        // Timer 1: count 0, reload 0, enabled with reload.
+        c.poke(REG_TIMER_BASE + 8, 0);
+        c.poke(REG_TIMER_BASE + 12, 0);
+        c.set_timer_control(1, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_RELOAD);
+        c.tick(c.reg(REG_TIMER_DELAY) / 2 + 32);
+        assert_eq!(c.reg(REG_INT0_PENDING), 1 << 10);
+    }
+
+    #[test]
+    fn disabled_timer_does_not_interrupt() {
+        let mut c = Clio::new();
+        // Count/reload alone, no control nibble: the reference only
+        // decrements a timer whose DECREMENT bit is set.
+        c.poke(REG_TIMER_BASE + 8, 0xFFFF);
+        c.poke(REG_TIMER_BASE + 12, 0xFFFF);
+        c.tick(1000);
+        assert_eq!(c.reg(REG_INT0_PENDING), 0);
+    }
+
+    #[test]
+    fn os_timer_init_sequence_does_not_raise_fiq() {
+        // Early in-disc OS init writes 0xFFFF to 0x110 and 0x114. With the
+        // reference register layout those are timer 2 count/reload, which are
+        // inert until timer 2's control nibble enables them. Reading 0x110 as
+        // timer 1 control used to raise a spurious INT0 bit 1 (FIQ), sending
+        // the OS into the early FIQ stub at 0x188ac forever.
+        let mut c = Clio::new();
+        c.poke(0x110, 0xFFFF);
+        c.poke(0x114, 0xFFFF);
+        c.tick(100_000);
+        assert_eq!(c.reg(REG_INT0_PENDING), 0);
+        // Timer 3 is an interrupting (odd) timer: INT0 bit 9.
+        c.poke(0x118, 0);
+        c.set_timer_control(3, TIMER_CONTROL_DECREMENT);
+        c.tick(c.reg(REG_TIMER_DELAY) / 2 + 32);
+        assert_eq!(c.reg(REG_INT0_PENDING), 1 << 9);
+    }
+
+    #[test]
+    fn timer_reloads_and_wraps_without_reload() {
+        // Timer 1: count at 0x108, reload at 0x10C.
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_BASE + 8, 3);
+        c.poke(REG_TIMER_BASE + 12, 3);
+        c.set_timer_control(1, TIMER_CONTROL_DECREMENT | TIMER_CONTROL_RELOAD);
+        let period = c.reg(REG_TIMER_DELAY) / 2 + 32;
+        c.tick(period * 4);
+        assert_eq!(c.timer_count(1), 3);
+        // Without RELOAD the timer stops after underflow.
+        c.set_timer_control(1, TIMER_CONTROL_DECREMENT);
+        c.tick(period * 5);
+        assert_eq!(c.timer_count(1), 0xFFFF);
+        assert_eq!(c.timer_control(1) & TIMER_CONTROL_DECREMENT, 0);
     }
 
     #[test]
@@ -482,12 +605,12 @@ mod tests {
     }
 
     #[test]
-    fn both_vint_registers_raise_the_interrupt() {
-        for reg in [REG_VINT0, REG_VINT1] {
+    fn vint0_and_vint1_raise_distinct_int0_bits() {
+        for (reg, bit) in [(REG_VINT0, INT_VINT0), (REG_VINT1, INT_VINT1)] {
             let mut c = Clio::new();
             c.poke(reg, 2);
             c.tick(c.cycles_per_line * 3);
-            assert!(c.reg(REG_INT0_PENDING) & INT_VDL != 0, "register {reg:#x}");
+            assert_eq!(c.reg(REG_INT0_PENDING), bit, "register {reg:#x}");
         }
     }
 

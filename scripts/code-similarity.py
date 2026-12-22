@@ -404,7 +404,7 @@ KEYWORD_CANON = {
     "ref": "REF", "move": "MOVE", "in": "IN", "as": "AS", "type": "TYPEKW",
     "self": "SELF", "super": "SUPER", "crate": "CRATE",
     # null-ish and boolean operators spelled as words
-    "null": "NULL", "nullptr": "NULL", "none": "NULL", "null": "NULL",
+    "null": "NULL", "nullptr": "NULL", "none": "NULL",
     "and": "&&", "or": "||", "not": "!",
 }
 

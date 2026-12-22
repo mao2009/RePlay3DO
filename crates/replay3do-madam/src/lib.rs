@@ -552,13 +552,15 @@ impl Madam {
                 let argb = Madam::rgb555_to_argb(color);
                 let row_off = dy_abs as usize * MAX_WIDTH + dx_abs as usize;
                 self.framebuffer[row_off] = argb;
+                // The VDL walker's current bitmap base is authoritative: a
+                // VDL entry without the bitmap-override word leaves
+                // `display_base` stale, so write back through `vdl.bitmap`.
+                let base = self.vdl.bitmap;
                 if dst_bpp == 2 {
-                    let addr = self.display_base
-                        + dy_abs as u32 * dst_width as u32 * 2
-                        + dx_abs as u32 * 2;
+                    let addr = base + dy_abs as u32 * dst_width as u32 * 2 + dx_abs as u32 * 2;
                     Self::vram_write16(ram, addr, color);
                 } else if dst_bpp == 1 {
-                    let addr = self.display_base + dy_abs as u32 * dst_width as u32 + dx_abs as u32;
+                    let addr = base + dy_abs as u32 * dst_width as u32 + dx_abs as u32;
                     if let Some(b) = ram.get_mut(addr as usize) {
                         *b = color as u8;
                     }

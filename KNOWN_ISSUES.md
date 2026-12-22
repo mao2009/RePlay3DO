@@ -10,11 +10,11 @@ class.
 | ID | Severity | Area | Description | Status |
 |---|---|---|---|---|
 | KI-001 | High | DSP | ALU operations, shifter subset, flags, operand fetch/writeback and basic control flow are implemented. Conditional branches (`BRCONDTAB`), the exact register-file mapping (`REGCONV`/`RMAP`) and multiplier pipeline exactness are not. Unsupported encodings are counted. | Partial |
-| KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake after a read packet is not complete, so no sector is consumed by the Boot ROM. The XBUS DMA path exists but is not driven by boot code (KI-025). | Partial |
+| KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake is implemented (data-ready/status-ready) and the Boot ROM consumes real sectors (137 by frame 1200). The data FIFO is byte-wide for word/halfword reads. The boot code does not yet drive XBUS DMA (KI-025). | Partial |
 | KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
 | KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
 | KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
-| KI-006 | High | Timing | VCNT/HCNT scanline counters and the VINT compare interrupt are implemented, but video is still rendered at field end and there is no line-accurate VDL/DMA scheduler. | Partial |
+| KI-006 | High | Timing | VCNT/HCNT scanline counters, the VINT compare interrupt and a line-accurate VDL walker are implemented; there is no line-accurate DMA scheduler and the field/PAL model remains partial. | Partial |
 | KI-007 | Medium | CPU | No prefetch/data abort generation, no coprocessor support (raises undefined), cycle counts are approximate (one cycle per instruction plus bus waits). | Partial |
 | KI-008 | Medium | CPU | Conditional 1111 (NV) is treated as never. ARMv3 has no Thumb/BX; those encodings are not specially diagnosed. | Partial |
 | KI-009 | Medium | CHD | CD CHD sector reads are implemented via `chd-rs`, but the embedded track table is not parsed: one data track covers the image and audio-track byte order is unhandled. Not verified with a real CHD in this environment. | Partial |
@@ -27,7 +27,7 @@ class.
 | ID | Severity | Area | Description |
 |---|---|---|---|
 | KI-013 | Medium | GUI | No audio output, no gamepad backend, no fullscreen toggle. The GUI cannot run in this environment (no display server). |
-| KI-014 | Medium | libretro | Runtime loading in RetroArch is unverified (`libjack.so.0` missing). `retro_get_memory_data` pointers become invalid after a save-state load; use them only between calls. |
+| KI-014 | Medium | libretro | Runtime loading in RetroArch is verified (core loads and runs under 1.22.2 with Xvfb/llvmpipe, see `scripts/retroarch-run.sh`). `retro_get_memory_data` pointers become invalid after a save-state load; use them only between calls. |
 | KI-015 | Medium | Android | `aarch64-linux-android` compiles but cannot link without an Android NDK. No Android runtime verification. |
 | KI-016 | Low | Windows/macOS | Build paths exist but no cross toolchain was available; not built or run. |
 
@@ -35,8 +35,8 @@ class.
 
 | ID | Severity | Area | Description |
 |---|---|---|---|
-| KI-017 | High | BIOS | The Opera Boot ROM is available locally (not committed), so boot code runs, but no OS load or video output is verified yet. |
-| KI-018 | High | Games | No commercial game has been verified to boot. Opera loads the 3DO OS from the Psychic Detective disc by frame 600; RePlay3DO does not reach that point. |
+| KI-017 | High | BIOS | The Opera Boot ROM is available locally (not committed). The in-disc 3DO OS now loads and executes; the CLI rejects the 128 KiB Boot ROM and needs a 512 KiB/1 MiB/2 MiB image. |
+| KI-018 | High | Games | No commercial game has been verified to boot. RePlay3DO now loads and starts the in-disc OS from the Psychic Detective disc; game launch is not reached (KI-024, KI-031). |
 | KI-019 | Medium | Disc swap | Auto/no/manual reset policies are implemented and tested at the API level; the Psychic Detective 1->2->3->1 gameplay path has not been reproduced. |
 | KI-020 | Low | DSP clock | The DAC cadence uses a 25 MHz-derived tick constant while the machine feeds 12.5 MHz ARM cycles (~22 kHz effective). The 3DO DSP clock topology is unconfirmed; recorded as an open question, not guessed. |
 
@@ -46,14 +46,17 @@ class.
 |---|---|---|---|
 | KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
 | KI-023 | Low | Save state | A crafted state can still request a large allocation from a length prefix; serde's cautious size hint and the 64 MiB input cap bound it, but it has not been fuzzed. |
-| KI-029 | Medium | CD-ROM | The CD-ROM interrupt (`take_interrupt`) is not wired to the CPU/CLIO interrupt path, so disc-change interrupts are not delivered. |
+| KI-029 | Medium | CD-ROM | The CD-ROM interrupt is delivered from CLIO INT0 bit 2 to the ARM FIQ input and tested end-to-end. The device only raises it on disc change; command completion/read-error interrupts are not generated (semantics unproven). |
 | KI-030 | Low | CD-ROM | A read packet with sector count 0 is treated as one sector, and MSF below the 2-second lead-in saturates to LBA 0; both semantics are unconfirmed. FIFO consumption by access width (status vs data) is also unconfirmed and untested. |
 | KI-027 | High | Supply chain | `zip` advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0548) are reachable through `zmd-core`; do not process untrusted ZMD archives until it is updated. |
 | KI-028 | Medium | Supply chain | `bincode` 1.3 is unmaintained (RUSTSEC-2025-0141); a successor format should be evaluated. |
 | KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
-| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM, speaks the CD packet protocol and issues read packets, but does not load the in-disc OS: the Boot ROM waits in a poll loop before reading sector data. |
-| KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; the Boot ROM does issue CD-ROM commands (5), but no sector was transferred by DMA. |
+| KI-024 | High | Boot | RePlay3DO loads the in-disc 3DO OS into RAM and transfers control to it (Sherry/Operator/FileSystem present, CPU executing DRAM OS code). It does not yet reach a game: the OS issues `0x83` READ_ID, which is deliberately unsupported (KI-031), and further OS initialization is incomplete. |
+| KI-025 | Medium | XBUS | The XBUS DMA path is exercised by synthetic unit tests (transfer, bounds, done bit, FIQ 29) but was not triggered by the boot ROM in the observed runs (`xbus_dmas = 0`). |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
+
+| KI-031 | High | CD-ROM | `0x83` READ_ID is unimplemented and deliberately unsupported (no fabricated payload). The OS issues it after startup; the reference's payload is drive-persona data of unproven provenance, so implementing it needs a provenance decision first. | Open |
+| KI-032 | Low | Save state | The save-state format version was bumped to 2 in round 10 (MADAM VDL state); older states are rejected with `BadVersion`. | By design |
 
 ## Reporting
 

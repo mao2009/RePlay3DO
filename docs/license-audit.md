@@ -148,7 +148,7 @@ No `LICENSE_CONFLICT` was found in the distributed code or its dependencies.
 
 Basis:
 
-* all Rust code was written in this project and no copied or translated reference code was found; technical independence is supported but not formally proven (manual comparison, no similarity scanner until §14),
+* no verbatim copy of reference code was found; technical independence is supported but not proven. Structural similarity in the DSP shifter/ALU and CLIO CSTAT remains under provenance review (§13.3), and the §14 similarity scan is a screening measurement, not proof,
 * MIT is technically supportable for the original expression only if the FreeDO/Opera knowledge clause is not binding (see LA-02 and §13.4),
 * all linked dependencies are permissive or permissively selectable and keep
   their own licenses and notices; MIT does not replace them,
@@ -215,8 +215,8 @@ listed in §1 so they can be re-run at any SHA.
 ### CR-R4-L01: per-subsystem provenance comparison
 
 Manual comparison against Opera's C sources was performed for the subsystems
-below. No automated similarity scanner is installed; this is a documented
-limitation, not a clean bill of health.
+below. This manual comparison is a documented limitation, not a clean bill
+of health; §14 records the automated screening scan run in round 10.
 
 | Subsystem | Reference | RePlay3DO | Independence evidence | Classification |
 |---|---|---|---|---|
@@ -379,7 +379,10 @@ boot handling:
 
 The five suspicious items (not proven copying, not cleared):
 
-1. `0xBADACCE5` unmapped-read sentinel (a FreeDO-invented value, not hardware).
+1. ~~`0xBADACCE5` unmapped-read sentinel~~ (a FreeDO-invented value, not
+   hardware): round 10 replaced it with a documented RePlay3DO convention
+   (`0xFFFF_FFFF` open-bus value plus unmapped-read counters in `bus.rs`).
+   Closed as a provenance item; the replacement is not hardware-confirmed.
 2. DSP barrel-shifter case pairing, clip constants and the `8/24` expression.
 3. DSP ALU case grouping and order.
 4. CLIO CSTAT write sequence (hardware-forced semantics, line-for-line
@@ -388,7 +391,11 @@ The five suspicious items (not proven copying, not cleared):
    comment).
 
 These are documented as `PROVENANCE_REVIEW_REQUIRED`. No `LIKELY_COPY` was
-found. A similarity scanner has still not been run.
+found. The round-10 screening scan (§14) found no whole-file containment
+above the 0.30 threshold and one local-match flag (`cpu/src/lib.rs`, 0.649,
+manual confirmation: a 12-line re-export list matched against identifiers in
+structure mode, not a translation). A token-window scan cannot prove
+independence, so the five items stay open.
 
 ### 13.4 MIT verdict
 
@@ -474,3 +481,38 @@ Unchanged: **`MIT_ADOPTION_PENDING_LEGAL_REVIEW`**. The measured similarity
 results support technical independence (no high raw similarity, one structural
 false positive), but they do not resolve the FreeDO/Opera knowledge-clause
 question, which is legal.
+
+## 15. Round 10 audit (measured, comparator v2)
+
+§14 is the historical round-8 record with the v1 comparator; the committed
+`docs/code-similarity.json` is regenerated with the v2 tool and supersedes its
+table. The v2 comparator (`matcher: token-window-v2`) adds local sliding-window
+matching with match positions, function/block attribution, a number-preserving
+mode, cross-language canonicalization (C/C++/C#/Rust), configurable reference
+and target paths, reproducibility metadata (audit HEAD, reference SHA, per-file
+SHA-256, settings, matcher id) and a self-authored fixture suite.
+
+| Metric | Value |
+|---|---|
+| Reference | `opera-libretro/libopera` @ `ad9d717a`, 61 files (C and headers) |
+| Candidate Rust files compared | 27 of 27 |
+| Matcher / window | `token-window-v2`, window 12, structure mode |
+| Whole-file containment >= 0.30 | 0 files |
+| Highest local coverage | 0.649 (`replay3do-cpu/src/lib.rs`, 12 lines, 57 tokens) |
+| Next highest local coverage | 0.016 (`replay3do-libretro/src/lib.rs`) |
+| `arm.rs` local coverage | 0.002 |
+| Distinctive constants shared with reference | 103 (mostly hardware register offsets) |
+| Numeric table matches | 1 |
+| Fixture suite | 8 cases: 6 detected as expected, 0 false positives, 0 false negatives |
+
+Manual confirmation of the 0.649 flag: `crates/replay3do-cpu/src/lib.rs` is a
+module declaration plus a `pub use` list; in structure mode a long identifier
+list normalizes to `ID, ID, ...` and matches a similar token run in
+`opera_arm.c`. It is a normalization false positive, not translated logic.
+
+Unavailable references: `/home/loach/opt/5do` (binary distribution, no source),
+4DO source mirror (not present). Not compared, not assumed independent.
+
+The v2 scan still cannot detect reordered or heavily rewritten logic; low
+scores remain supporting evidence, not proof. The DSP shifter/ALU and CLIO
+CSTAT items in §13.3 stay `PROVENANCE_REVIEW_REQUIRED`.

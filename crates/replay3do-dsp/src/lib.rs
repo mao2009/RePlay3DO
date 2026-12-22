@@ -493,10 +493,13 @@ enum Shift {
 /// low half shifts arithmetically, the high half logically. Left shifts, CLIP
 /// and the feedback shift behave identically in both halves.
 ///
-/// Proven by the shift definition: identity positions 0/16, the left shifts
-/// (x * 2^n mod 2^32) and the arithmetic/logical right shifts. Provisional:
-/// the CLIP saturation constants and the bit layout of the feedback shift,
-/// which are undocumented hardware behaviour modelled from observed output.
+/// The *meaning* of each position (which position is identity, which shifts
+/// left, which shift right) is not derivable from arithmetic alone: it is an
+/// empirical assignment observed from reference drive behaviour, not from an
+/// in-repo hardware document. What is independently derived is the effect of
+/// each operation once assigned (x * 2^n mod 2^32, arithmetic vs logical right
+/// shift). Provisional: the CLIP saturation constants and the bit layout of
+/// the feedback shift.
 const SHIFT_TABLE: [Shift; 32] = [
     Shift::Identity,            // 0
     Shift::Left(1),             // 1
@@ -727,7 +730,8 @@ mod tests {
     #[test]
     fn barrel_shifter_matches_derived_table() {
         // Expected values are derived from the mathematical definition of each
-        // position, not from another implementation:
+        // operation (the position-to-operation assignment itself is
+        // reference-observed):
         //   Left(n)            = x * 2^n  (mod 2^32)
         //   ArithmeticRight(n) = floor(x / 2^n)  (i.e. x >> n on i32)
         //   LogicalRight(n)    = (x as u32) >> n  (zero fill)

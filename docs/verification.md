@@ -346,3 +346,37 @@ from the allow list, `cargo deny` added to CI.
   PC `0x530` based on a driver state variable. The driver state is fed by the
   drive responses, so the remaining gap is in the response stream.
 * Not reached: sector consumption, OS load, game boot.
+
+## Round 10 (in-disc OS load and byte-wide XBUS FIFO)
+
+Date: 2026-12-22. Base HEAD: `9a450e9`.
+
+* **First divergence (round-9 question) resolved.** The instruction at PC
+  `0x530` is `BLNE 0x4C4` (condition NE, Z flag only - not a signed `BLT`).
+  Both CPUs execute it correctly; the operands differed because the CD-ROM
+  poll register returned 0 during a READ transfer. The reference reports
+  `POLDT` (data ready) during the transfer. `0x83` READ_ID is not sent before
+  this divergence - the 0x83 hypothesis is refuted for it.
+* **XBUS CD-ROM FIFO width.** The guest drain loop is `LDR r12,[CLIO,#0x5C0]`
+  then `STRB r12,[r0],#1`. A 32-bit read must therefore pop one byte, not four.
+  Word and halfword reads of the data window now pop exactly one byte. Before
+  the fix the driver got 512 real bytes plus zeros per sector and retained
+  nothing.
+* **Boot result.** The in-disc OS (`Sherry`, `Operator`, `FileSystem`) is
+  loaded into RAM and the CPU executes it in DRAM by frame 1200. 137 sectors
+  consumed, 0 XBUS DMA, 0 unsupported commands at that point. The OS later
+  issues `0x83` (unsupported) and initialization does not reach a game.
+* **CLIO timer/VDL interrupt fix.** The timer register stride/control layout
+  and the VINT0/VINT1 INT0 bit mapping were corrected; the early-OS FIQ loop
+  at `0x188AC` no longer repeats forever.
+* **RetroArch runtime.** The libretro core loads and runs 600 frames under
+  RetroArch 1.22.2 with Xvfb/llvmpipe (`scripts/retroarch-run.sh`).
+* **Similarity comparator v2.** Local windows, number mode, cross-language
+  canonicalization, reproducibility JSON and a self-authored fixture suite
+  (8 cases: 6 expected detections, 0 false positives). Repository scan: 0
+  whole-file containment flags; highest local coverage 0.649 in
+  `cpu/src/lib.rs`, manually confirmed as a normalization false positive.
+* **Quality gates.** `cargo build` and `--release` PASS; `cargo test
+  --workspace` 144 passed at `86f5fe3`; fmt PASS; clippy warnings only;
+  `cargo deny` bans/sources OK, licenses/advisories fail only on the known
+  unlicensed own crates and zip/bincode advisories.

@@ -34,8 +34,8 @@ pub const NVRAM_SIZE: usize = 32 * 1024;
 /// This is RePlay3DO's own representation, not a hardware-defined value: an
 /// unterminated bus reads as all ones, which is also what the byte and halfword
 /// paths already return (`0xFF` / `0xFFFF`). Its top nibble is the ARM "never"
-/// condition, so if it is fetched as an instruction it is always undefined
-/// rather than accidentally executable. Diagnostics use
+/// condition, so if it is fetched as an instruction it never executes rather
+/// than being decoded as a real operation. Diagnostics use
 /// [`BusStats::unmapped_reads`], not this value.
 pub const UNMAPPED_READ: u32 = 0xFFFF_FFFF;
 

@@ -2,6 +2,41 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 10
+
+### Fixed
+
+* XBUS CD-ROM FIFO is byte-wide: 32/16-bit reads of the data register pop one
+  byte, matching the guest drain loop (`LDR` + `STRB`). The in-disc 3DO OS now
+  loads into RAM and receives control.
+* CD-ROM poll reports data-ready (`POLDT`) and status-ready (`POLST`) during a
+  READ transfer instead of returning 0; the Boot ROM consumes real sectors.
+* CD-ROM disc-change and successful-read error state clearing; atomic
+  whole-or-nothing response FIFO; poll control bits preserved on read.
+* CLIO timer register layout (count/reload stride 8, control nibbles at
+  0x200/0x208, odd-timer INT0 mapping) and VINT0/VINT1 interrupt bits; the
+  early-OS FIQ handler no longer loops forever.
+* XBUS DMA: channel-scoped acknowledge, completion on zero-word transfers,
+  RAM-window bounds, done bit and FIQ 29.
+* ARMv3 exception entry/exit, abort hooks, undefined/coprocessor handling,
+  register-shifted load/store offset decode.
+
+### Added
+
+* CD-ROM interrupt delivered from CLIO INT0 bit 2 to the ARM FIQ input.
+* Line-accurate VDL walker, VINT gating and CEL transparency/overlay modes in
+  MADAM.
+* Similarity comparator v2 (local windows, number mode, cross-language,
+  reproducibility JSON) with a self-authored fixture suite.
+* Headless RetroArch runner script; the libretro core was verified loading and
+  running under RetroArch 1.22.2.
+
+### Changed
+
+* The FreeDO-derived `0xBADACCE5` unmapped-read sentinel is replaced by a
+  documented RePlay3DO open-bus convention plus unmapped-read counters.
+* Save-state format version bumped to 2 (MADAM VDL state).
+
 ## [0.1.0-alpha.1] - 2026-12-22
 
 First alpha release candidate. This is a platform milestone, not a playable
