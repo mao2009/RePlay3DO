@@ -36,7 +36,7 @@ this interface; `0x06`/`0x83` are 3DO packet commands, not SCSI opcodes.
 |---|---|
 | `cargo build --workspace` | PASS |
 | `cargo build --release --workspace` | PASS |
-| `cargo test --workspace` | PASS (79 tests) |
+| `cargo test --workspace` | PASS (80 tests) |
 | `cargo fmt --all --check` | PASS |
 | `cargo clippy --workspace --all-targets` | PASS with warnings |
 | Analysers | see final report |

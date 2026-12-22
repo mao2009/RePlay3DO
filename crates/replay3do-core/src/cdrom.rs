@@ -24,6 +24,10 @@
 //! layout is inferred from the sector data actually returned (each read was
 //! matched against the disc image). Commands that are not understood get no
 //! fabricated success response; they are counted.
+//!
+//! Unconfirmed semantics (see KI-030): a read with `sector_count == 0` is
+//! treated as one sector, MSF addresses before the 2-second lead-in saturate
+//! to LBA 0, and FIFO consumption differs between status and data accesses.
 
 use std::collections::VecDeque;
 
@@ -260,8 +264,9 @@ impl Cdrom {
                 }
                 self.poll = value & !1;
             }
-            0x580..=0x5BF => self.write_command(&value.to_be_bytes(), media),
-            0x5C0..=0x5FF => self.write_param(&value.to_be_bytes(), media),
+            // Byte-wide FIFOs: a 32-bit store contributes its low byte.
+            0x580..=0x5BF => self.write_command(&[(value & 0xFF) as u8], media),
+            0x5C0..=0x5FF => self.write_param(&[(value & 0xFF) as u8], media),
             _ => {}
         }
     }
@@ -295,8 +300,6 @@ impl Cdrom {
         self.stats.last_command = packet[0];
         self.last_command = packet[0];
         self.refresh_disc_info(media);
-        // The reference reports a pending response in the poll register for
-        // status commands, but not for sector reads.
         self.poll = if packet[0] == CMD_READ {
             0
         } else {

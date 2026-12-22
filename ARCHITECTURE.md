@@ -119,10 +119,11 @@ register-file mapping are not implemented and are counted.
 
 ### CD-ROM (`replay3do-core::cdrom`)
 
-XBUS FIFO interface with a SCSI-style command subset: TEST UNIT READY,
-REQUEST SENSE, INQUIRY, READ(6), READ(10), READ CAPACITY, READ TOC, START STOP
-UNIT and PREVENT/ALLOW. Unsupported commands set an illegal-request sense key
-and are counted.
+XBUS FIFO interface speaking the 3DO drive protocol: 7-byte command packets
+written to `0x580`, response bytes read from `0x580`, sector data from `0x5C0`.
+Drive identification commands (`0x82`, `0x8B`, `0x8C`, `0x8D`) and the
+MSF-addressed read command (`0x10`) are implemented. Unsupported commands are
+counted and never answered as success.
 
 ### Media (`replay3do-media`)
 

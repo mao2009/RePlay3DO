@@ -223,7 +223,7 @@ limitation, not a clean bill of health.
 | MADAM/CEL | `opera_madam.c`, full CEL pipeline | `replay3do-madam/src/lib.rs`, simplified VDL/CCoB blitter | different structure and a documented subset | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | CLIO | `opera_clio.c`, FIFO/DMA/timer state machine | `replay3do-clio/src/lib.rs`, register window, simple timers | different model | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | DSP | `opera_dsp.c`, 1520-line interpreter with precomputed tables | `replay3do-dsp/src/lib.rs`, tag-based ALU subset | no tables or code copied; field layout from hardware behaviour | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
-| CD-ROM/XBUS | `opera_cdrom.c`, `opera_xbus*.c` | `replay3do-core/src/cdrom.rs`, simplified CDB model | different structure and scope | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
+| CD-ROM/XBUS | `opera_cdrom.c`, `opera_xbus*.c` | `replay3do-core/src/cdrom.rs`, simplified 3DO packet model | different structure and scope | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | DMA | `clio_handle_dma` | `DeviceBus::xbus_dma` | behaviour observed, code different | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | Constants / tables | register offsets, memory map | same numeric values where hardware defines them | facts from public hardware docs, not expression | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | Boot handling | `opera_bios.c` table, `opera_boot.h` | no Boot code; external ROM path | no Boot code in the tree | `NOT_APPLICABLE` |
@@ -325,7 +325,7 @@ These notes record what was compared by hand. They are not a similarity scan.
 | MADAM/CEL | `libopera/opera_madam.c` | Reference: full C CEL pipeline with many bitfield structs. RePlay3DO: a small register file plus a simplified VDL walker and CCoB blitter; the supported subset is documented. |
 | CLIO | `libopera/opera_clio.c` | Reference: FIFO/DMA/timer state machine with C structs. RePlay3DO: register window, two interrupt pairs, simple down-counters. |
 | DSP | `libopera/opera_dsp.c` | Reference: 1520-line interpreter with precomputed `INSTTRAS` tables. RePlay3DO: tag-based fetch with a small ALU/shifter subset; no table was copied. |
-| CD-ROM/XBUS | `libopera/opera_cdrom.c`, `opera_xbus*.c` | Reference: full drive state machine. RePlay3DO: CDB subset over a simplified FIFO model. |
+| CD-ROM/XBUS | `libopera/opera_cdrom.c`, `opera_xbus*.c` | Reference: full drive state machine. RePlay3DO: 3DO packet protocol over a simplified FIFO model. |
 | DMA | `clio_handle_dma` | RePlay3DO: `DeviceBus::xbus_dma` bounded by the writable region. |
 | Boot | `opera_bios.c`, `opera_boot.h` | RePlay3DO has no Boot code; the external ROM is run through the normal BIOS path. |
 

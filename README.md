@@ -23,7 +23,7 @@ and a minimal desktop GUI, all built around one shared Rust core.
 | DSP instruction execution | ALU subset + DAC (branches/register map partial) |
 | CUE/BIN, ISO, M3U, ZMD | Implemented |
 | CHD | Implemented via `chd-rs` (TOC parsing missing) |
-| CD-ROM SCSI CDB subset, media-derived TOC | Partial |
+| CD-ROM 3DO packet protocol, media-derived TOC | Partial |
 | BIOS loading/identification | Implemented (BIOS not bundled) |
 | NVRAM, save states | Implemented |
 | CLI / MCP / libretro / GUI | Implemented (see limitations) |

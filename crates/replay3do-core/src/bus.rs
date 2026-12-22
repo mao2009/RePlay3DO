@@ -684,6 +684,18 @@ mod tests {
     }
 
     #[test]
+    fn xbus_word_store_pushes_one_command_byte() {
+        let mut b = bus();
+        b.write32(CLIO_BASE + 0x580, 0x0000_008B);
+        // One byte assembled: six more complete the packet.
+        for _ in 0..6 {
+            b.write32(CLIO_BASE + 0x580, 0);
+        }
+        assert_eq!(b.cdrom.stats.commands, 1);
+        assert_eq!(b.cdrom.stats.last_command, 0x8B);
+    }
+
+    #[test]
     fn xbus_status_and_data_registers_have_distinct_directions() {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("disc.iso");

@@ -140,7 +140,7 @@ exceptions, IRQ entry and return, MLA and signed long multiply. A real MLA bug
 | CR | Area | Result |
 |---|---|---|
 | CR-01 | DSP semantics | PARTIAL (ALU subset implemented; branches/register map open) |
-| CR-02 | CD-ROM/XBUS | PARTIAL (CDB model, TOC, disc ID; DMA/status encoding open) |
+| CR-02 | CD-ROM/XBUS | PARTIAL at round 2 (CDB model); superseded in round 6 by the 3DO packet protocol |
 | CR-03 | INQUIRY panic | FIXED + regression test |
 | CR-04 | MADAM/CEL | IMPROVED (scaling, full-RAM addressing; rotation open) |
 | CR-05 | CLIO/IRQ/timer | FIXED reset path, VDL IRQ; timing approximate |

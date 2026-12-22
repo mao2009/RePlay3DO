@@ -10,7 +10,7 @@ class.
 | ID | Severity | Area | Description | Status |
 |---|---|---|---|---|
 | KI-001 | High | DSP | ALU operations, shifter subset, flags, operand fetch/writeback and basic control flow are implemented. Conditional branches (`BRCONDTAB`), the exact register-file mapping (`REGCONV`/`RMAP`) and multiplier pipeline exactness are not. Unsupported encodings are counted. | Partial |
-| KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake after a read packet is not complete, so no sector is consumed by the Boot ROM, and DMA is not implemented. | Partial |
+| KI-002 | High | CD-ROM | The 3DO packet protocol (7-byte commands at 0x580, responses at 0x580, data at 0x5C0) is implemented with init commands and the MSF read command; sector data is fed from the disc. The poll handshake after a read packet is not complete, so no sector is consumed by the Boot ROM. The XBUS DMA path exists but is not driven by boot code (KI-025). | Partial |
 | KI-003 | High | MADAM | CEL engine supports unscaled and axis-aligned scaled cels, 1/2/4/6/8/16 bpp, PLUT, packed PRE0, full-RAM addressing. Rotation/shear, surface mapping, transparency/overlay modes and CLUT DMA are missing. | Partial |
 | KI-004 | Medium | MADAM | VDL display supports 16 bpp direct and 8 bpp CLUT lines; other formats and the full CLUT DMA path are missing. | Partial |
 | KI-005 | Medium | CLIO | Timer prescaler semantics are approximate; SPORT is a simple register model, not the serial protocol. | Partial |
@@ -46,6 +46,8 @@ class.
 |---|---|---|---|
 | KI-021 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). It blocks public redistribution, not development. |
 | KI-023 | Low | Save state | A crafted state can still request a large allocation from a length prefix; serde's cautious size hint and the 64 MiB input cap bound it, but it has not been fuzzed. |
+| KI-029 | Medium | CD-ROM | The CD-ROM interrupt (`take_interrupt`) is not wired to the CPU/CLIO interrupt path, so disc-change interrupts are not delivered. |
+| KI-030 | Low | CD-ROM | A read packet with sector count 0 is treated as one sector, and MSF below the 2-second lead-in saturates to LBA 0; both semantics are unconfirmed. FIFO consumption by access width (status vs data) is also unconfirmed and untested. |
 | KI-027 | High | Supply chain | `zip` advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0548) are reachable through `zmd-core`; do not process untrusted ZMD archives until it is updated. |
 | KI-028 | Medium | Supply chain | `bincode` 1.3 is unmaintained (RUSTSEC-2025-0141); a successor format should be evaluated. |
 | KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
