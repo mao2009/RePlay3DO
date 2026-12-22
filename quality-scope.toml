@@ -22,6 +22,7 @@ allowed_paths = [
   "knowledge-contract.toml",
   "qa/**",
   "quality-scope.toml",
+  "deny.toml",
 ]
 forbidden_paths = ["target/**", "artifacts/**", "LICENSE"]
 allow_dependency_manifest_changes = true
