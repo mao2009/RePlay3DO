@@ -361,6 +361,7 @@ impl Machine {
     }
 
     pub fn step_instruction(&mut self) -> u64 {
+        self.bus.current_pc = self.cpu.pc();
         self.cpu.irq_line = self.bus.clio.irq_line();
         self.cpu.fiq_line = self.bus.clio.fiq_line();
         self.cpu.step(&mut self.bus);

@@ -170,6 +170,12 @@ impl Cdrom {
         self.out.len()
     }
 
+    /// Side-effect free data read: returns the next queued byte (0 if the
+    /// FIFO is empty) without fetching or popping.
+    pub fn peek_data_byte(&self) -> u32 {
+        self.out.front().copied().unwrap_or(0) as u32
+    }
+
     /// Side-effect free status read: no FIFO is consumed.
     pub fn peek_status(&self) -> u32 {
         if let Some(s) = self.status_fifo.front() {

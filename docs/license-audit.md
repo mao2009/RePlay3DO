@@ -1,6 +1,8 @@
 # License and Code Provenance Audit
 
-RePlay3DO `v0.1.0-alpha.1`, audited at HEAD `27e0b39` (round 4, 2026-12-22).
+RePlay3DO `v0.1.0-alpha.1`, audited at HEAD `3887490` (round 4, 2026-12-22).
+The first inventory was taken at `27e0b39`; it was re-run at `3887490`
+(67 tracked files, 11 commits, largest Git blob 44 KB, no binary/ROM objects).
 
 This audit supports the Owner's MIT-adoption decision. It is an engineering
 audit, not legal advice, and it does not finalize the license.
@@ -9,9 +11,9 @@ audit, not legal advice, and it does not finalize the license.
 
 In scope:
 
-* every tracked Rust source, test, script and document (65 tracked files),
+* every tracked Rust source, test, script and document (67 tracked files),
 * `Cargo.toml` / `Cargo.lock` and all direct and transitive dependencies,
-* the full Git history (9 commits),
+* the full Git history (11 commits),
 * the build artifacts (`replay3do`, `replay3do-gui`,
   `libreplay3do_libretro.so`),
 * the reference projects consulted while implementing.
@@ -126,9 +128,20 @@ Direct dependencies: `serde`, `serde_json`, `thiserror`, `clap`, `bincode`,
 
 No `LICENSE_CONFLICT` was found in the distributed code or its dependencies.
 
+## 7b. Post-review remediation
+
+| Review item | Action |
+|---|---|
+| LR-01 (HEAD pin) | Inventory re-run at `3887490`; figures above updated. |
+| LR-02 (no license texts) | `THIRD_PARTY_LICENSES.md` generated from the cargo registry sources (154 packages, 1.4 MB); `THIRD_PARTY_NOTICES.md` references it. Five packages ship no license file in their crate source (`r-efi`, `sdl2-sys`, `winapi-i686-pc-windows-gnu`, `winapi-x86_64-pc-windows-gnu`, `zmd-core`); their metadata expressions are recorded instead. |
+| LR-03 (verdict too strong) | Headline changed to `PROVENANCE_REVIEW_REQUIRED`; MIT remains the direction. |
+| LR-04 (aggregated inventory) | `docs/dependency-licenses.md` now lists every package; the MIT election for dual-licensed crates is recorded in the notices. |
+| LR-05 (MPL in allow list) | MPL-2.0 removed from `deny.toml`; an MPL dependency now needs an explicit Owner exception. |
+| LR-06 (cargo-deny not in CI) | A `cargo deny check licenses bans sources advisories` job was added to CI and named in the verification report. |
+
 ## 8. MIT adoption assessment
 
-**Recommendation: `MIT_ADOPTION_READY_WITH_NOTICES`.**
+**Recommendation: `PROVENANCE_REVIEW_REQUIRED` - MIT is the recommended direction, pending the LA-02 legal review.**
 
 Basis:
 
@@ -137,7 +150,8 @@ Basis:
   their own licenses and notices; MIT does not replace them,
 * no copyleft or proprietary code is linked,
 * Opera Boot is external and not distributed,
-* third-party notices are recorded.
+* third-party notices are recorded (`THIRD_PARTY_NOTICES.md`,
+  `THIRD_PARTY_LICENSES.md`).
 
 Caveats the Owner must weigh before the final decision:
 

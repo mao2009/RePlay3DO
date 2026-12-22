@@ -75,6 +75,16 @@ emulator.
 * Established with the reference emulator that the OS on the Psychic Detective
   disc loads by frame 600 in Opera; RePlay3DO does not reach it yet.
 
+### Round 4 (boot differential and license audit)
+
+* CLIO power-on state (`0x28 = 1`, `0x400 = 0x80`) from reference observation;
+  the Boot ROM now issues CD-ROM commands.
+* PC-tagged MMIO trace for differential verification.
+* License audit (`docs/license-audit.md`), generated third-party license
+  bundle and dependency inventory, `deny.toml`, CI license job.
+* Known advisory follow-ups: `bincode` unmaintained; `zip` advisories through
+  `zmd-core`.
+
 ### Known issues
 
 See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction

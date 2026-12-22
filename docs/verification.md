@@ -15,7 +15,7 @@ Host: Frey, Linux x86_64, Rust 1.100.1 stable
 | CLI start | `replay3do --help`, `run`, `inspect`, `verify`, `benchmark` | PASS |
 | MCP init | initialize / tools/list / run_frames over stdio | PASS |
 | libretro artifact | `libreplay3do_libretro.so`, 25 `retro_*` exports | PASS (build) |
-| License check | dependencies' licenses recorded | PASS; project license pending (`BLOCKED_LICENSE`) |
+| License check | `cargo metadata` + `cargo deny check licenses bans sources` | PASS for third-party deps; project license pending (`BLOCKED_LICENSE`) |
 | Copyrighted data | no BIOS/ROM/game/NVRAM/save state in repo | PASS |
 | Known issues documented | `KNOWN_ISSUES.md` | PASS |
 | Independent review | separate reviewer session | see final report |
@@ -289,3 +289,19 @@ covered by the test suite and not re-reviewed (over-review prevention).
 * CLIO power-on state fixed from the reference: `0x28 = 1`, `0x400 = 0x80`.
   With it the Boot ROM issues CD-ROM commands (5) for the first time.
 * License audit: see `docs/license-audit.md`.
+
+### Round 4 independent reviews
+
+| Field | Code review | License audit review |
+|---|---|---|
+| Reviewer | `reviewer` subagent, SubQ Savant 1.4 Free | `reviewer` subagent, SubQ Savant 1.4 Free |
+| Review SHA | `3887490` | `3887490` |
+| Base SHA | `27e0b39` | - |
+| Verdict | OK with notes, MERGE_BLOCKER 0 | `PROVENANCE_REVIEW_REQUIRED`, MERGE_BLOCKER 0 |
+
+Code notes R4-01..R4-07: added CLIO power-on reset test, MMIO trace test,
+PC tagging in single-step, side-effect free CD data peek; documented the
+word-only MMIO trace; refreshed stale docs.
+License notes LR-01..LR-06: inventory re-pinned, license-text bundle
+generated, MIT verdict qualified, per-package inventory added, MPL removed
+from the allow list, `cargo deny` added to CI.

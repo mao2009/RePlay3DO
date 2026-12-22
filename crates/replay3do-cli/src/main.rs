@@ -144,7 +144,7 @@ struct RunArgs {
     /// Write the set of distinct PCs executed to this file.
     #[arg(long)]
     trace_unique: Option<PathBuf>,
-    /// Write up to N MMIO accesses (address/value) to this file.
+    /// Write up to N MMIO data accesses (op address value pc) to this file.
     #[arg(long, value_name = "FILE")]
     trace_mmio: Option<PathBuf>,
     /// MMIO trace limit.

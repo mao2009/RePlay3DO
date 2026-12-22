@@ -377,6 +377,17 @@ mod tests {
     }
 
     #[test]
+    fn power_on_state_survives_reset() {
+        let mut c = Clio::new();
+        assert_eq!(c.peek_raw(REG_CSTAT), CSTAT_PON);
+        assert_eq!(c.peek_raw(0x400), 0x80);
+        c.poke(REG_CSTAT, 0);
+        c.reset();
+        assert_eq!(c.peek_raw(REG_CSTAT), CSTAT_PON);
+        assert_eq!(c.peek_raw(0x400), 0x80);
+    }
+
+    #[test]
     fn scanline_counters_are_live() {
         let mut c = Clio::new();
         c.tick(c.cycles_per_line);

@@ -1,6 +1,6 @@
 # Known Issues
 
-Round 2 (`v0.1.0-alpha.1` correction pass) state. An item is a `MERGE_BLOCKER`
+Round 4 state (`v0.1.0-alpha.1`). An item is a `MERGE_BLOCKER`
 only for license violations, copyrighted data, host damage, security issues, an
 unbuildable deliverable or faked results - none are currently open in that
 class.
@@ -49,8 +49,8 @@ class.
 | KI-027 | High | Supply chain | `zip` advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0548) are reachable through `zmd-core`; do not process untrusted ZMD archives until it is updated. |
 | KI-028 | Medium | Supply chain | `bincode` 1.3 is unmaintained (RUSTSEC-2025-0141); a successor format should be evaluated. |
 | KI-026 | Low | Save state | A ZMD media selection is not restored when the saved tray was open; the selection is reset instead. |
-| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and initializes hardware, but stays in Boot ROM delay/fill loops where Opera reaches the DRAM CD/XBUS routines. The first true divergence is not isolated yet. |
-| KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; CD-ROM command handling is therefore unexercised by real boot code. |
+| KI-024 | High | Boot | RePlay3DO executes the Opera Boot ROM and reaches CD-ROM command issuance, but does not load the in-disc OS. The first MMIO divergence is localized (after 3,966 identical accesses, following the XBUS helper) but not explained yet. |
+| KI-025 | Medium | XBUS | The XBUS DMA path exists but was not triggered by the boot ROM in the observed runs; the Boot ROM does issue CD-ROM commands (5), but no sector was transferred by DMA. |
 | KI-022 | Low | Analyzers | `documentation-analyzer`, `cargo-architecture`, `knowledge-base` and `quality-scope` were built/run. `architecture-analyzer --strict` reports warnings only (unsafe FFI boundary and macro/cfg analysis gaps), no architecture violations. |
 
 ## Reporting

@@ -162,7 +162,11 @@ impl DeviceBus {
             0x034 => {
                 let off = addr - CLIO_BASE;
                 if (0x500..0x600).contains(&off) {
-                    self.cdrom.peek_status() as u8
+                    if (0x580..0x5C0).contains(&off) {
+                        self.cdrom.peek_data_byte() as u8
+                    } else {
+                        self.cdrom.peek_status() as u8
+                    }
                 } else {
                     let w = self.clio.peek_raw(off & !3);
                     (w >> ((3 - (addr & 3)) * 8)) as u8
@@ -653,6 +657,21 @@ mod tests {
         assert_eq!(b.cdrom.queued_bytes(), before, "peek must not pop");
         let _ = b.read8(CLIO_BASE + 0x580);
         assert_eq!(b.cdrom.queued_bytes(), before - 1);
+    }
+
+    #[test]
+    fn mmio_trace_logs_data_accesses_but_not_fetches() {
+        let mut b = bus();
+        b.enable_mmio_trace(10);
+        let _ = b.fetch32(0x0300_0000);
+        assert!(b.mmio_log.is_empty(), "fetches must not be logged");
+        let _ = b.read32(MADAM_BASE + 0x008);
+        assert_eq!(b.mmio_log.len(), 1);
+        assert_eq!(b.mmio_log[0].0, 0);
+        assert_eq!(b.mmio_log[0].1, MADAM_BASE + 0x008);
+        b.write32(MADAM_BASE + 0x008, 0x1234);
+        assert_eq!(b.mmio_log.len(), 2);
+        assert_eq!(b.mmio_log[1].0, 1);
     }
 
     #[test]
