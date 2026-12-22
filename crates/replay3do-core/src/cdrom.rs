@@ -275,15 +275,6 @@ impl Cdrom {
         0
     }
 
-    /// Read four data bytes as a big-endian word.
-    pub fn read_data_word(&mut self, media: &mut MediaManager) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..4 {
-            value = (value << 8) | self.read_data_byte(media);
-        }
-        value
-    }
-
     fn fetch_sector(&mut self, media: &mut MediaManager) -> bool {
         let mut buf = [0u8; SECTOR_SIZE as usize];
         match media.read_sector(self.current_lba, &mut buf) {

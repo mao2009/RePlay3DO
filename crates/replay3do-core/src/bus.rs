@@ -308,7 +308,9 @@ impl DeviceBus {
                 if (0x500..0x600).contains(&off) {
                     match off {
                         0x580..=0x5BF => self.cdrom.read_status_byte(),
-                        0x5C0..=0x5FF => self.cdrom.read_data_word(&mut self.media),
+                        // The XBUS FIFOs are byte wide: a 32-bit load returns
+                        // one byte, zero-extended, and pops one byte.
+                        0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
                         _ => self.cdrom.read(off, &mut self.media),
                     }
                 } else {
@@ -521,11 +523,8 @@ impl Bus for DeviceBus {
                 let off = addr - CLIO_BASE;
                 match off {
                     0x580..=0x5BF => self.cdrom.read_status_byte(),
-                    0x5C0..=0x5FF => {
-                        let hi = self.cdrom.read_data_byte(&mut self.media);
-                        let lo = self.cdrom.read_data_byte(&mut self.media);
-                        (hi << 8) | lo
-                    }
+                    // Byte-wide FIFO: a halfword load still yields one byte.
+                    0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
                         self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
                     }
@@ -778,6 +777,28 @@ mod tests {
         // Data FIFO at 0x5C0: the sector bytes.
         assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
         assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
+    }
+
+    #[test]
+    fn xbus_data_fifo_returns_one_byte_per_access_regardless_of_width() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        // A 32-bit and a 16-bit load each return exactly one byte of the
+        // byte-wide FIFO, zero-extended, just like the 8-bit load.
+        assert_eq!(b.read32(CLIO_BASE + 0x5C0), image[0] as u32);
+        assert_eq!(b.read16(CLIO_BASE + 0x5C0), image[1] as u32);
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[2] as u32);
+        assert_eq!(b.cdrom.queued_bytes(), 2048 - 3);
+        // The remaining 2045 word loads drain the sector exactly once: every
+        // byte is delivered in order and the FIFO never runs dry early.
+        for i in 3..2048 {
+            assert_eq!(b.read32(CLIO_BASE + 0x5C0), image[i] as u32, "byte {i}");
+        }
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        assert_eq!(b.cdrom.stats.sectors_read, 1);
+        // Further loads return 0 without fetching another sector.
+        assert_eq!(b.read32(CLIO_BASE + 0x5C0), 0);
+        assert_eq!(b.cdrom.stats.sectors_read, 1);
     }
 
     #[test]
