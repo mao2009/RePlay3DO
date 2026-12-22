@@ -265,7 +265,7 @@ impl Bus for DeviceBus {
     fn read8(&mut self, addr: u32) -> u32 {
         if self.rom_overlay && addr < ROM_BASE {
             let w = self.rom_word(addr & !3);
-            return (w >> ((addr & 3) * 8)) & 0xFF;
+            return (w >> ((3 - (addr & 3)) * 8)) & 0xFF;
         }
         if (addr as usize) < RAM_SIZE {
             return self.ram[addr as usize] as u32;
@@ -275,20 +275,20 @@ impl Bus for DeviceBus {
             return self.nvram.read(i) as u32;
         }
         let w = self.read_word(addr & !3);
-        (w >> ((addr & 3) * 8)) & 0xFF
+        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
     }
 
     fn read16(&mut self, addr: u32) -> u32 {
         if self.rom_overlay && addr < ROM_BASE {
             let w = self.rom_word(addr & !3);
-            return (w >> ((addr & 1) * 16)) & 0xFFFF;
+            return (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF;
         }
         if (addr as usize) + 1 < RAM_SIZE {
             let a = addr as usize;
             return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]) as u32;
         }
         let w = self.read_word(addr & !3);
-        (w >> ((addr & 1) * 16)) & 0xFFFF
+        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
     }
 
     fn read32(&mut self, addr: u32) -> u32 {
@@ -310,7 +310,7 @@ impl Bus for DeviceBus {
             return;
         }
         let aligned = addr & !3;
-        let shift = (addr & 3) * 8;
+        let shift = (3 - (addr & 3)) * 8;
         let old = self.read_word(aligned);
         let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
         self.write_word(aligned, new);
@@ -327,7 +327,7 @@ impl Bus for DeviceBus {
             return;
         }
         let aligned = addr & !3;
-        let shift = (addr & 1) * 16;
+        let shift = if addr & 2 == 0 { 16 } else { 0 };
         let old = self.read_word(aligned);
         let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
         self.write_word(aligned, new);
@@ -343,5 +343,47 @@ impl Bus for DeviceBus {
 
     fn tick(&mut self, cycles: u32) {
         self.clio.tick(cycles);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bios::BiosImage;
+    use crate::nvram::Nvram;
+
+    fn bus() -> DeviceBus {
+        DeviceBus::new(
+            BiosImage::absent(),
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        )
+    }
+
+    #[test]
+    fn sub_word_mmio_access_is_big_endian() {
+        let mut b = bus();
+        // MADAM MCTL register.
+        b.write32(MADAM_BASE + 0x008, 0x1122_3344);
+        assert_eq!(b.read8(MADAM_BASE + 0x008), 0x11);
+        assert_eq!(b.read8(MADAM_BASE + 0x009), 0x22);
+        assert_eq!(b.read8(MADAM_BASE + 0x00A), 0x33);
+        assert_eq!(b.read8(MADAM_BASE + 0x00B), 0x44);
+        assert_eq!(b.read16(MADAM_BASE + 0x008), 0x1122);
+        assert_eq!(b.read16(MADAM_BASE + 0x00A), 0x3344);
+        b.write8(MADAM_BASE + 0x009, 0xAA);
+        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3344);
+        b.write16(MADAM_BASE + 0x00A, 0xBBCC);
+        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_BBCC);
+    }
+
+    #[test]
+    fn rom_overlay_reads_big_endian_sub_words() {
+        let mut b = bus();
+        b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        assert!(b.rom_overlay);
+        assert_eq!(b.read8(0), 0x11);
+        assert_eq!(b.read8(1), 0x22);
+        assert_eq!(b.read16(2), 0x3344);
     }
 }

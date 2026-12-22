@@ -166,11 +166,12 @@ pub fn user_data_from_raw(raw: &[u8], form: SectorForm) -> Option<&[u8]> {
         SectorForm::Mode1_2048 => raw.get(..2048),
         SectorForm::Mode1_2352 => raw.get(16..16 + 2048),
         SectorForm::Mode2_2352 => {
-            // Mode 2 form 1: 8 byte subheader after the 16 byte header.
+            // 8 byte subheader after the 16 byte header. Mode 2 form 2
+            // sectors carry 2324 bytes of user data instead of 2048.
             let subheader = raw.get(16..20)?;
             let form2 = subheader[2] & 0x20 != 0;
             if form2 {
-                raw.get(24..24 + 2048)
+                raw.get(24..24 + 2324)
             } else {
                 raw.get(24..24 + 2048)
             }

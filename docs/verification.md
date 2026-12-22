@@ -9,7 +9,7 @@ Host: Frey, Linux x86_64, Rust 1.100.1 stable
 |---|---|---|
 | Build | `cargo build --workspace` | PASS |
 | Release build | `cargo build --release --workspace` | PASS |
-| Tests | `cargo test --workspace` | PASS (32 tests) |
+| Tests | `cargo test --workspace` | PASS (39 tests) |
 | Format | `cargo fmt --all --check` | PASS |
 | Clippy | `cargo clippy --workspace --all-targets` | PASS with non-blocking warnings |
 | CLI start | `replay3do --help`, `run`, `inspect`, `verify`, `benchmark` | PASS |
@@ -63,3 +63,29 @@ Design problems detected: three documents under `docs/` were unclassified by the
 documentation contract (DOC010). They were fixed by adding an `engineering-notes`
 documentType rather than by moving the files. No analyzer-side defects were
 observed. The analyzers that were not run are not reported as having been run.
+
+## Independent review
+
+| Field | Value |
+|---|---|
+| Reviewer | `reviewer` subagent (separate session/context), model SubQ Savant 1.4 Free (`subq-savant-1.4-free`, opencode-go) |
+| Review SHA | `2779c9d` |
+| Base SHA | `e78b78f` |
+| Result | OK with notes; 0 MERGE_BLOCKER |
+
+Findings and Supervisor disposition:
+
+| ID | Severity | Finding | Disposition |
+|---|---|---|---|
+| R3DO-01 | MAJOR | SBC/RSC passed the inverted carry | FIXED (carry-in corrected, regression test added) |
+| R3DO-02 | MAJOR | C/V updated by arithmetic without the S bit | FIXED (flag updates gated, regression test added) |
+| R3DO-03 | MAJOR | Sub-word MMIO lane order was little-endian | FIXED (big-endian lane extraction, unit tests added) |
+| R3DO-04 | MEDIUM | Save state decode trusted unbounded lengths | FIXED (bincode byte limit + buffer-size validation, test added) |
+| R3DO-05 | MAJOR | libretro SET_VARIABLES / SET_CONTROLLER_INFO payloads malformed | FIXED (proper null-terminated structures) |
+| R3DO-06 | MINOR | DSP sample cadence may assume the wrong clock domain | FOLLOW_UP (unproven; recorded as KI-019) |
+| R3DO-07 | MINOR | CUE offset subtraction could underflow | FIXED (checked subtraction, test added); a related track-to-file association bug found while verifying was also fixed |
+| R3DO-08 | MINOR | Mode 2 Form 2 payload silently treated as Form 1 | FIXED (2324-byte payload, test added) |
+
+No reviewer finding was accepted blindly: each was checked against the code
+before fixing. The reviewer could not run builds or git in its session, so its
+build-related claims remain covered by this report's own gate results.

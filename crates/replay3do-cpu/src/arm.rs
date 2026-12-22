@@ -551,7 +551,7 @@ impl Arm60 {
         let test_only = matches!(opcode, 0x8..=0xB);
         let write = !test_only;
         let mut result = 0u32;
-        let mut set_flags = s || test_only;
+        let set_flags = s || test_only;
         let mut logical = false;
 
         match opcode {
@@ -566,38 +566,52 @@ impl Arm60 {
             0x2 => {
                 let (r, c, v) = sub_with_carry(a, op2, true);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x3 => {
                 let (r, c, v) = sub_with_carry(op2, a, true);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x4 => {
                 let (r, c, v) = add_with_carry(a, op2, false);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x5 => {
                 let (r, c, v) = add_with_carry(a, op2, carry != 0);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x6 => {
-                let (r, c, v) = sub_with_carry(a, op2, carry == 0);
+                // SBC: a - b - !C, and sub_with_carry takes the carry as C.
+                let (r, c, v) = sub_with_carry(a, op2, carry != 0);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x7 => {
-                let (r, c, v) = sub_with_carry(op2, a, carry == 0);
+                // RSC: b - a - !C
+                let (r, c, v) = sub_with_carry(op2, a, carry != 0);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0x8 => {
                 result = a & op2;
@@ -610,14 +624,18 @@ impl Arm60 {
             0xA => {
                 let (r, c, v) = sub_with_carry(a, op2, true);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0xB => {
                 let (r, c, v) = add_with_carry(a, op2, false);
                 result = r;
-                self.set_c(c);
-                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                if set_flags {
+                    self.set_c(c);
+                    self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+                }
             }
             0xC => {
                 result = a | op2;
@@ -657,7 +675,6 @@ impl Arm60 {
                 self.set_reg(rd, result);
             }
         }
-        let _ = &mut set_flags;
     }
 
     fn mul(&mut self, insn: u32) {
@@ -1110,6 +1127,39 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(cpu.mode, Mode::Supervisor);
         assert_eq!(cpu.cpsr & 0xFF, before & 0xFF);
+    }
+
+    #[test]
+    fn sbc_uses_carry_in() {
+        // r0=0; r1=1; SUBS r2,r1,r0 (C=1); SBC r3,r1,r0 -> 1
+        let mut bus = bus_with(&[
+            0xE3A0_0000,
+            0xE3A0_1001,
+            0xE251_2000, // subs r2, r1, #0
+            0xE0C1_3000, // sbc r3, r1, r0
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 4);
+        assert_eq!(cpu.r[3], 1);
+    }
+
+    #[test]
+    fn non_s_arithmetic_preserves_flags() {
+        // CMP r0,r1 sets flags; ADD without S must not change CPSR.
+        let mut bus = bus_with(&[
+            0xE3A0_0000, // mov r0,#0
+            0xE3A0_1001, // mov r1,#1
+            0xE150_0001, // cmp r0,r1
+            0xE3A0_3005, // mov r3,#5
+            0xE3A0_4006, // mov r4,#6
+            0xE083_2004, // add r2,r3,r4
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 3);
+        let flags = cpu.cpsr & 0xF000_0000;
+        cpu.run(&mut bus, 3);
+        assert_eq!(cpu.cpsr & 0xF000_0000, flags);
+        assert_eq!(cpu.r[2], 11);
     }
 
     #[test]

@@ -156,6 +156,50 @@ fn corrupt_save_state_is_rejected() {
 }
 
 #[test]
+fn save_state_with_wrong_buffer_sizes_is_rejected_without_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = machine_with_bios(dir.path());
+    machine.run_frames(1).unwrap();
+    let mut state = SaveState::decode(&machine.state_bytes()).unwrap();
+    state.ram.truncate(16);
+    let bad = state.encode();
+    let err = machine.load_state_bytes(&bad).unwrap_err();
+    assert!(err.to_string().contains("ram"), "unexpected error: {err}");
+    // The machine must still be usable.
+    machine.run_frames(1).unwrap();
+}
+
+#[test]
+fn malformed_multi_file_cue_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(dir.path().join(name), vec![0u8; 2352 * 4]).unwrap();
+    }
+    let cue = dir.path().join("bad.cue");
+    std::fs::write(
+        &cue,
+        "FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n\
+         FILE \"b.bin\" BINARY\n  TRACK 02 MODE1/2352\n    INDEX 01 00:10:00\n\
+         TRACK 03 MODE1/2352\n    INDEX 01 00:05:00\n",
+    )
+    .unwrap();
+    let err = match open_disc(&cue) {
+        Ok(_) => panic!("non-monotonic CUE must be rejected"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("starts before"), "{err}");
+}
+
+#[test]
+fn mode2_form2_payload_is_2324_bytes() {
+    let mut raw = vec![0u8; 2352];
+    raw[18] = 0x20; // form 2 bit in the subheader
+    let payload =
+        replay3do_media::user_data_from_raw(&raw, replay3do_media::SectorForm::Mode2_2352).unwrap();
+    assert_eq!(payload.len(), 2324);
+}
+
+#[test]
 fn zmd_garbage_is_an_error_not_a_panic() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.zmd");

@@ -54,6 +54,10 @@ impl CueDisc {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
         let mut pending_file: Option<(PathBuf, usize)> = None;
+        // The file that owns the track currently being parsed. A FILE line can
+        // appear before the track that belongs to it, but a later FILE line
+        // must not reassign an earlier track.
+        let mut cur_file: Option<(PathBuf, usize)> = None;
         let mut tracks: Vec<CueTrack> = Vec::new();
         let mut file_paths: Vec<PathBuf> = Vec::new();
 
@@ -140,12 +144,13 @@ impl CueDisc {
                     flush(
                         &mut tracks,
                         &file_paths,
-                        pending_file.clone(),
+                        cur_file.clone(),
                         cur_number,
                         cur_form,
                         cur_index01,
                         cur_pregap,
                     )?;
+                    cur_file = pending_file.clone();
                     cur_number = words.next().unwrap_or("0").parse().unwrap_or(0);
                     cur_form = words
                         .next()
@@ -171,7 +176,7 @@ impl CueDisc {
         flush(
             &mut tracks,
             &file_paths,
-            pending_file,
+            cur_file,
             cur_number,
             cur_form,
             cur_index01,
@@ -202,7 +207,17 @@ impl CueDisc {
                 .unwrap_or(0);
             let base_lba = if file_index == 0 { 0 } else { base_lba };
             let raw = tracks[i].info.form.raw_size() as u64;
-            tracks[i].info.file_offset = (tracks[i].info.start_lba - base_lba) as u64 * raw;
+            let delta = tracks[i]
+                .info
+                .start_lba
+                .checked_sub(base_lba)
+                .ok_or_else(|| {
+                    MediaError::Malformed(format!(
+                        "track {} starts before the first track of its file",
+                        tracks[i].info.number
+                    ))
+                })?;
+            tracks[i].info.file_offset = delta as u64 * raw;
             let _ = base_lba;
         }
 

@@ -484,35 +484,48 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
                 RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE,
                 &mut dce as *mut _ as *mut c_void,
             );
-            let options: [&[u8]; 2] = [
-                b"replay3do_swap_policy; auto-reset|no-reset|manual-reset\0",
-                b"replay3do_dsp_audio; enabled|disabled\0",
-            ];
-            for option in options {
-                let mut var = retro_variable {
-                    key: option.as_ptr() as *const c_char,
+            let variables = [
+                retro_variable {
+                    key: b"replay3do_swap_policy\0".as_ptr() as *const c_char,
+                    value: b"Disc Swap Policy; auto-reset|no-reset|manual-reset\0".as_ptr()
+                        as *const c_char,
+                },
+                retro_variable {
+                    key: b"replay3do_dsp_audio\0".as_ptr() as *const c_char,
+                    value: b"DSP Audio; enabled|disabled\0".as_ptr() as *const c_char,
+                },
+                retro_variable {
+                    key: ptr::null(),
                     value: ptr::null(),
-                };
-                let _ = env(
-                    RETRO_ENVIRONMENT_SET_VARIABLES,
-                    &mut var as *mut _ as *mut c_void,
-                );
-            }
-            let mut controllers = [b"3DO Gamepad\0".as_slice(), b"joypad\0".as_slice()];
-            let mut ci = [
-                replay3do_libretro_controller_info {
-                    desc: controllers[0].as_ptr() as *const c_char,
-                    id: 1,
-                },
-                replay3do_libretro_controller_info {
-                    desc: controllers[1].as_ptr() as *const c_char,
-                    id: 1,
                 },
             ];
-            let _ = &mut controllers;
+            env(
+                RETRO_ENVIRONMENT_SET_VARIABLES,
+                variables.as_ptr() as *mut c_void,
+            );
+            let controller_types = [
+                retro_controller_description {
+                    desc: b"3DO Gamepad\0".as_ptr() as *const c_char,
+                    id: 1,
+                },
+                retro_controller_description {
+                    desc: ptr::null(),
+                    id: 0,
+                },
+            ];
+            let controller_info = [
+                retro_controller_info {
+                    types: controller_types.as_ptr(),
+                    num_types: 1,
+                },
+                retro_controller_info {
+                    types: ptr::null(),
+                    num_types: 0,
+                },
+            ];
             env(
                 RETRO_ENVIRONMENT_SET_CONTROLLER_INFO,
-                ci.as_mut_ptr() as *mut c_void,
+                controller_info.as_ptr() as *mut c_void,
             );
         }
     }
@@ -538,12 +551,16 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
     true
 }
 
-// Minimal controller info entry understood by the VM: the libretro struct is
-// `{ const char *desc; unsigned id; }` and the array is NULL terminated.
 #[repr(C)]
-struct replay3do_libretro_controller_info {
+struct retro_controller_description {
     desc: *const c_char,
     id: c_uint,
+}
+
+#[repr(C)]
+struct retro_controller_info {
+    types: *const retro_controller_description,
+    num_types: c_uint,
 }
 
 #[no_mangle]

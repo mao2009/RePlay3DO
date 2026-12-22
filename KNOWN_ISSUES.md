@@ -40,6 +40,7 @@ deliverable or faked results - none are currently open in that class.
 | ID | Severity | Area | Description |
 |---|---|---|---|
 | KI-017 | Medium | License | No project license has been chosen; this requires an Owner decision (`LICENSE-NOTES.md`). Not a code defect, but it blocks public redistribution. |
+| KI-019 | Low | DSP | Sample timing assumes a 25 MHz system tick while the machine feeds ARM cycles (12.5 MHz), so the DAC cadence is ~22 kHz. Suspected, not proven: the 3DO DSP clock topology is not established here. |
 | KI-018 | Low | Analyzers | Only `documentation-analyzer` is installed. The other analyzer-rs tools have no prebuilt binary in this environment and were not run. |
 
 ## Reporting

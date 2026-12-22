@@ -17,7 +17,7 @@ libretro core and a minimal GUI.
   policies (auto-reset default).
 * BIOS loading, NVRAM persistence and versioned save states.
 * Headless CLI, 20-tool MCP server, libretro core and minifb GUI.
-* 32 automated tests.
+* 39 automated tests.
 
 ## Artifacts
 

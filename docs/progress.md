@@ -22,7 +22,7 @@ independent review in progress.
 | I | CLI / headless / MCP | Done (initial) | 7 CLI commands, 20 MCP tools |
 | J | libretro / Android / cross | Partial | Linux .so builds; Android link blocked (no NDK) |
 | K | GUI / packaging | Partial | GUI builds; runtime blocked (no display) |
-| L | Tests / comparison / review | In progress | 32 tests pass; game comparison blocked (no BIOS) |
+| L | Tests / comparison / review | Done (initial) | 39 tests pass; one independent read-only review completed; game comparison blocked (no BIOS) |
 
 ## Running processes
 
@@ -43,8 +43,7 @@ See `KNOWN_ISSUES.md` (KI-001..KI-018). No MERGE_BLOCKER class defect known.
 
 ## Latest commit
 
-The repository was empty except for `.gitignore` at session start
-(`e78b78f`). The work is uncommitted in the `mao2009/bullhead` worktree.
+Base `e78b78f` (empty repo). Candidate `2779c9d` was independently reviewed; the review fixes are in the follow-up commit on `mao2009/bullhead` (Draft PR #1).
 
 ## Build results
 

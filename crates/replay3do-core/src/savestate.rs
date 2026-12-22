@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use bincode::Options;
 use replay3do_clio::Clio;
 use replay3do_cpu::Arm60;
 use replay3do_madam::Madam;
@@ -16,6 +17,8 @@ use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
 pub const STATE_VERSION: u32 = 1;
+/// Upper bound for a save state payload (defends against crafted lengths).
+pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -88,7 +91,61 @@ impl SaveState {
         if version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
-        bincode::deserialize(&bytes[9..]).map_err(|e| StateError::Corrupt(e.to_string()))
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_STATE_BYTES);
+        let state: SaveState = options
+            .deserialize(&bytes[9..])
+            .map_err(|e| StateError::Corrupt(e.to_string()))?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Reject states whose fixed-size device buffers do not match the
+    /// emulator layout (a short vector would otherwise panic later).
+    pub fn validate(&self) -> Result<(), StateError> {
+        let check = |name: &str, got: usize, want: usize| -> Result<(), StateError> {
+            if got == want {
+                Ok(())
+            } else {
+                Err(StateError::Corrupt(format!(
+                    "{name} has {got} entries, expected {want}"
+                )))
+            }
+        };
+        check("ram", self.ram.len(), crate::bus::RAM_SIZE)?;
+        check("nvram", self.nvram.data.len(), crate::nvram::NVRAM_SIZE)?;
+        check(
+            "madam.regs",
+            self.madam.regs.len(),
+            replay3do_madam::MADAM_REGISTER_COUNT,
+        )?;
+        check(
+            "madam.plut",
+            self.madam.plut.len(),
+            replay3do_madam::PLUT_ENTRIES,
+        )?;
+        check(
+            "madam.framebuffer",
+            self.madam.framebuffer.len(),
+            replay3do_madam::MAX_WIDTH * replay3do_madam::MAX_HEIGHT,
+        )?;
+        check(
+            "clio.regs",
+            self.clio.regs.len(),
+            replay3do_clio::CLIO_REG_COUNT,
+        )?;
+        check(
+            "dsp.imem",
+            self.clio.dsp.imem.len(),
+            replay3do_dsp::IMEM_WORDS,
+        )?;
+        check(
+            "dsp.dmem",
+            self.clio.dsp.dmem.len(),
+            replay3do_dsp::DMEM_WORDS,
+        )?;
+        Ok(())
     }
 }
 
