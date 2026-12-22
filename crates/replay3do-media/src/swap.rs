@@ -1,0 +1,305 @@
+//! Multi-disc management and disc-swap policy.
+//!
+//! The swap policy is a first-class, selectable part of the public API:
+//!
+//! * [`SwapPolicy::AutoReset`] - reset the machine after a disc change. This is
+//!   the default because Opera's Psychic Detective verification succeeded with
+//!   an automatic reset after each disc change (Disc 1->2, 2->3, 3->1) and
+//!   progress continued from NVRAM.
+//! * [`SwapPolicy::NoReset`] - keep running after the change (5DO-style).
+//! * [`SwapPolicy::ManualReset`] - do not reset; report that a manual reset is
+//!   required.
+//!
+//! The default is a policy choice, not a claim that AutoReset is correct for
+//! every 3DO title. Re-inserting the same disc never resets.
+
+use std::path::{Path, PathBuf};
+
+use crate::{
+    m3u::Playlist, open_disc, DiscBackend, DiscToc, MediaError, Result, MODE1_SECTOR_SIZE,
+    RAW_SECTOR_SIZE,
+};
+
+/// What to do with the machine after a disc change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwapPolicy {
+    /// Reset after a real disc change (Opera-verified default).
+    #[default]
+    AutoReset,
+    /// Keep running after a disc change (5DO style).
+    NoReset,
+    /// Keep running, but report that the caller should reset manually.
+    ManualReset,
+}
+
+impl SwapPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwapPolicy::AutoReset => "auto-reset",
+            SwapPolicy::NoReset => "no-reset",
+            SwapPolicy::ManualReset => "manual-reset",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" | "auto-reset" | "reset" => Some(SwapPolicy::AutoReset),
+            "none" | "no-reset" | "hot" | "hot-swap" => Some(SwapPolicy::NoReset),
+            "manual" | "manual-reset" => Some(SwapPolicy::ManualReset),
+            _ => None,
+        }
+    }
+}
+
+/// Action the machine should take after a swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetAction {
+    None,
+    Reset,
+}
+
+/// Outcome of an insert/eject operation.
+#[derive(Debug, Clone, Default)]
+pub struct SwapReport {
+    pub changed: bool,
+    pub same_disc: bool,
+    pub reset: Option<ResetAction>,
+    pub manual_reset_required: bool,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+impl SwapReport {
+    pub fn reset_action(&self) -> ResetAction {
+        self.reset.unwrap_or(ResetAction::None)
+    }
+}
+
+struct Slot {
+    path: PathBuf,
+    disc: Option<Box<dyn DiscBackend>>,
+}
+
+/// Owns the inserted discs and decides what a disc change means.
+pub struct MediaManager {
+    slots: Vec<Slot>,
+    current: Option<usize>,
+    policy: SwapPolicy,
+    ejected: bool,
+    history: Vec<String>,
+}
+
+impl MediaManager {
+    pub fn new(policy: SwapPolicy) -> Self {
+        Self {
+            slots: Vec::new(),
+            current: None,
+            policy,
+            ejected: true,
+            history: Vec::new(),
+        }
+    }
+
+    /// Rebuild a manager from saved paths (used by save states). The disc at
+    /// `index` is reopened unless the tray was ejected.
+    pub fn from_paths(
+        paths: Vec<PathBuf>,
+        index: Option<usize>,
+        ejected: bool,
+        policy: SwapPolicy,
+    ) -> Result<Self> {
+        let mut slots = Vec::with_capacity(paths.len());
+        for path in paths {
+            slots.push(Slot { path, disc: None });
+        }
+        let mut manager = Self {
+            slots,
+            current: None,
+            policy,
+            ejected: true,
+            history: Vec::new(),
+        };
+        if !ejected {
+            if let Some(i) = index {
+                let path = manager
+                    .slots
+                    .get(i)
+                    .ok_or_else(|| MediaError::Malformed(format!("disc index {i} out of range")))?
+                    .path
+                    .clone();
+                manager.slots[i].disc = Some(open_disc(&path)?);
+                manager.current = Some(i);
+                manager.ejected = false;
+            }
+        }
+        Ok(manager)
+    }
+
+    pub fn policy(&self) -> SwapPolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: SwapPolicy) {
+        self.policy = policy;
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    /// Load a disc or an M3U playlist and insert its first disc.
+    pub fn open(&mut self, path: impl AsRef<Path>) -> Result<SwapReport> {
+        let path = path.as_ref();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("m3u"))
+            .unwrap_or(false)
+        {
+            let playlist = Playlist::parse(path)?;
+            if playlist.entries.is_empty() {
+                return Err(MediaError::Malformed("M3U playlist is empty".into()));
+            }
+            for entry in playlist.entries {
+                self.add_slot(entry);
+            }
+            self.insert_index(0)
+        } else {
+            let index = self.add_slot(path.to_path_buf());
+            self.insert_index(index)
+        }
+    }
+
+    fn add_slot(&mut self, path: PathBuf) -> usize {
+        if let Some(i) = self.slots.iter().position(|s| s.path == path) {
+            return i;
+        }
+        self.slots.push(Slot { path, disc: None });
+        self.slots.len() - 1
+    }
+
+    /// Insert the disc at `index` of the known disc list.
+    pub fn insert_index(&mut self, index: usize) -> Result<SwapReport> {
+        let target = self
+            .slots
+            .get(index)
+            .ok_or_else(|| MediaError::Malformed(format!("disc index {index} out of range")))?;
+        let target_path = target.path.clone();
+
+        if !self.ejected {
+            if let Some(cur) = self.current {
+                if cur == index {
+                    return Ok(SwapReport {
+                        changed: false,
+                        same_disc: true,
+                        reset: Some(ResetAction::None),
+                        manual_reset_required: false,
+                        from: Some(target_path.display().to_string()),
+                        to: Some(target_path.display().to_string()),
+                    });
+                }
+            }
+        }
+
+        let from = self
+            .current
+            .and_then(|i| self.slots.get(i))
+            .map(|s| s.path.display().to_string());
+
+        if self.slots[index].disc.is_none() {
+            self.slots[index].disc = Some(open_disc(&target_path)?);
+        }
+        self.current = Some(index);
+        self.ejected = false;
+
+        let reset = match self.policy {
+            SwapPolicy::AutoReset => ResetAction::Reset,
+            SwapPolicy::NoReset | SwapPolicy::ManualReset => ResetAction::None,
+        };
+        let report = SwapReport {
+            changed: true,
+            same_disc: false,
+            reset: Some(reset),
+            manual_reset_required: self.policy == SwapPolicy::ManualReset,
+            from,
+            to: Some(target_path.display().to_string()),
+        };
+        self.history.push(format!(
+            "insert {} ({})",
+            report.to.as_deref().unwrap_or("?"),
+            self.policy.as_str()
+        ));
+        Ok(report)
+    }
+
+    /// Insert a disc by path, adding it to the disc list if it is new. No M3U is
+    /// required.
+    pub fn insert_path(&mut self, path: impl AsRef<Path>) -> Result<SwapReport> {
+        let index = self.add_slot(path.as_ref().to_path_buf());
+        self.insert_index(index)
+    }
+
+    /// Eject the current disc. The slot keeps its path so it can be reinserted.
+    pub fn eject(&mut self) -> SwapReport {
+        let from = self
+            .current
+            .and_then(|i| self.slots.get(i))
+            .map(|s| s.path.display().to_string());
+        if let Some(i) = self.current {
+            self.slots[i].disc = None;
+        }
+        self.current = None;
+        self.ejected = true;
+        self.history.push("eject".into());
+        SwapReport {
+            changed: true,
+            same_disc: false,
+            reset: Some(ResetAction::None),
+            manual_reset_required: false,
+            from,
+            to: None,
+        }
+    }
+
+    pub fn has_disc(&self) -> bool {
+        self.current.is_some() && !self.ejected
+    }
+
+    pub fn disc_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.slots
+            .iter()
+            .map(|s| s.path.display().to_string())
+            .collect()
+    }
+
+    pub fn current_label(&self) -> Option<String> {
+        self.current
+            .and_then(|i| self.slots.get(i))
+            .map(|s| s.path.display().to_string())
+    }
+
+    pub fn toc(&self) -> Option<DiscToc> {
+        let i = self.current?;
+        self.slots[i].disc.as_ref().map(|d| d.toc().clone())
+    }
+
+    pub fn read_sector(&mut self, lba: u32, out: &mut [u8; MODE1_SECTOR_SIZE]) -> Result<bool> {
+        let i = self.current.ok_or(MediaError::NoDisc)?;
+        let disc = self.slots[i].disc.as_mut().ok_or(MediaError::NoDisc)?;
+        disc.read_sector(lba, out)
+    }
+
+    pub fn read_raw_sector(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR_SIZE]) -> Result<bool> {
+        let i = self.current.ok_or(MediaError::NoDisc)?;
+        let disc = self.slots[i].disc.as_mut().ok_or(MediaError::NoDisc)?;
+        disc.read_raw_sector(lba, out)
+    }
+}

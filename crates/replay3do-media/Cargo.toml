@@ -1,0 +1,17 @@
+[package]
+name = "replay3do-media"
+description = "3DO optical media abstraction for RePlay3DO (CUE/BIN, ISO, M3U, ZMD, CHD)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zmd-core.workspace = true
+chd = { package = "chd-rs", version = "0.1", optional = true }
+
+[features]
+default = []
+chd = ["dep:chd"]

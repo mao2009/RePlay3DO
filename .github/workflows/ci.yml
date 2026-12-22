@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "mao2009/**"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build
+        run: cargo build --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+
+  libretro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build libretro core
+        run: cargo build --release -p replay3do-libretro
+      - name: Check exported ABI
+        run: |
+          nm -D target/release/libreplay3do_libretro.so | grep -c ' T retro_'
+
+  android-libretro:
+    runs-on: ubuntu-latest
+    # Cross-compiles the libretro core for Android arm64 when an NDK is available.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android arm64 libretro core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          if [ -z "$ANDROID_NDK_HOME" ]; then
+            echo "No Android NDK configured; skipping (BLOCKED_ENVIRONMENT)"
+            exit 0
+          fi
+          TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/bin/aarch64-linux-android21-clang
+          cargo build --release -p replay3do-libretro --target aarch64-linux-android

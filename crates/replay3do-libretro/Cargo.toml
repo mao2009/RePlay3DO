@@ -1,0 +1,18 @@
+[package]
+name = "replay3do-libretro"
+description = "libretro core for RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "replay3do_libretro"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+replay3do-core.workspace = true
+replay3do-media.workspace = true
+replay3do-madam.workspace = true
+replay3do-dsp.workspace = true

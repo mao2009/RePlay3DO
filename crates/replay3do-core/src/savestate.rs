@@ -1,0 +1,111 @@
+//! Versioned save-state format.
+//!
+//! The payload is a bincode-encoded [`SaveState`] preceded by a magic header
+//! and a format version. Media is stored as paths plus the selected index and
+//! is reopened on load; copyrighted disc data is never embedded in a state.
+
+use std::path::PathBuf;
+
+use replay3do_clio::Clio;
+use replay3do_cpu::Arm60;
+use replay3do_madam::Madam;
+use serde::{Deserialize, Serialize};
+
+use crate::bus::DeviceBus;
+use crate::nvram::Nvram;
+
+pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
+pub const STATE_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("not a RePlay3DO save state")]
+    BadMagic,
+    #[error("unsupported save state version {0} (this build supports {STATE_VERSION})")]
+    BadVersion(u32),
+    #[error("corrupt save state: {0}")]
+    Corrupt(String),
+    #[error("save state i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("media referenced by the save state is unavailable: {0}")]
+    Media(String),
+}
+
+/// Serializable snapshot of the machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveState {
+    pub version: u32,
+    pub cpu: Arm60,
+    pub ram: Vec<u8>,
+    pub rom_crc32: u32,
+    pub nvram: Nvram,
+    pub madam: Madam,
+    pub clio: Clio,
+    pub rom_overlay: bool,
+    pub media_paths: Vec<PathBuf>,
+    pub media_index: Option<usize>,
+    pub media_ejected: bool,
+    pub swap_policy: String,
+    pub frames: u64,
+    pub input_buttons: [u16; 2],
+}
+
+impl SaveState {
+    pub fn from_bus(bus: &DeviceBus, cpu: &Arm60, frames: u64, rom_crc32: u32) -> Self {
+        Self {
+            version: STATE_VERSION,
+            cpu: cpu.clone(),
+            ram: bus.ram.clone(),
+            rom_crc32,
+            nvram: bus.nvram.clone(),
+            madam: bus.madam.clone(),
+            clio: bus.clio.clone(),
+            rom_overlay: bus.rom_overlay,
+            media_paths: bus.media.labels().into_iter().map(PathBuf::from).collect(),
+            media_index: bus.media.current_index(),
+            media_ejected: !bus.media.has_disc(),
+            swap_policy: bus.media.policy().as_str().to_string(),
+            frames,
+            input_buttons: [bus.input.ports[0].buttons, bus.input.ports[1].buttons],
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(
+            &bincode::serialize(self).expect("save state serialization cannot fail"),
+        );
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, StateError> {
+        if bytes.len() < 9 || &bytes[..5] != STATE_MAGIC {
+            return Err(StateError::BadMagic);
+        }
+        let version = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+        if version != STATE_VERSION {
+            return Err(StateError::BadVersion(version));
+        }
+        bincode::deserialize(&bytes[9..]).map_err(|e| StateError::Corrupt(e.to_string()))
+    }
+}
+
+/// Write a state file atomically (temp file then rename).
+pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), StateError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, state.encode())?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn read_state(path: &std::path::Path) -> Result<SaveState, StateError> {
+    let bytes = std::fs::read(path)?;
+    SaveState::decode(&bytes)
+}

@@ -1,0 +1,519 @@
+//! The 3DO machine: CPU, bus, peripherals, media and execution control.
+
+use std::path::{Path, PathBuf};
+
+use replay3do_cpu::{Arm60, StepResult};
+use replay3do_media::{DiscToc, MediaManager, ResetAction, SwapPolicy, SwapReport};
+use serde::Serialize;
+
+use crate::bios::BiosImage;
+use crate::bus::{DeviceBus, ResetKind, DRAM_SIZE, RAM_SIZE};
+use crate::nvram::Nvram;
+use crate::savestate::{read_state, write_state, SaveState, StateError};
+
+/// ARM60 clock in the NTSC 3DO (25 MHz master / 2).
+pub const ARM_CLOCK_HZ: u64 = 12_500_000;
+/// NTSC field rate.
+pub const FRAME_RATE_HZ: u64 = 60;
+/// Approximate ARM cycles per field.
+pub const CYCLES_PER_FRAME: u64 = ARM_CLOCK_HZ / FRAME_RATE_HZ;
+/// Safety limit for a single frame.
+pub const MAX_INSTRUCTIONS_PER_FRAME: u64 = 4_000_000;
+/// Maximum number of retained log lines.
+pub const MAX_LOG_LINES: usize = 2000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MachineError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("media error: {0}")]
+    Media(#[from] replay3do_media::MediaError),
+    #[error("save state error: {0}")]
+    State(#[from] StateError),
+    #[error("no disc inserted")]
+    NoDisc,
+    #[error("debug mode is required for: {0}")]
+    DebugRequired(&'static str),
+    #[error("invalid argument: {0}")]
+    Invalid(String),
+}
+
+/// Machine configuration.
+#[derive(Debug, Clone, Default)]
+pub struct MachineConfig {
+    pub bios_path: Option<PathBuf>,
+    pub disc_path: Option<PathBuf>,
+    pub nvram_path: Option<PathBuf>,
+    pub swap_policy: SwapPolicy,
+    pub audio_enabled: bool,
+    pub debug: bool,
+}
+
+/// Result of running one frame.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct FrameResult {
+    pub frame: u64,
+    pub cycles: u64,
+    pub instructions: u64,
+    pub paused: bool,
+}
+
+/// Register snapshot for debuggers and MCP clients.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegisterSnapshot {
+    pub r: [u32; 16],
+    pub pc: u32,
+    pub cpsr: u32,
+    pub spsr: u32,
+    pub mode: String,
+    pub irq_line: bool,
+    pub fiq_line: bool,
+    pub cycles: u64,
+}
+
+/// NVRAM information.
+#[derive(Debug, Clone, Serialize)]
+pub struct NvramInfo {
+    pub path: Option<PathBuf>,
+    pub size: usize,
+    pub dirty: bool,
+    pub crc32: u32,
+}
+
+/// Performance counters.
+#[derive(Debug, Clone, Serialize)]
+pub struct Performance {
+    pub frames: u64,
+    pub cpu_cycles: u64,
+    pub cpu_instructions: u64,
+    pub arm_clock_hz: u64,
+    pub cycles_per_frame: u64,
+    pub dsp_instructions: u64,
+    pub dsp_unsupported: u64,
+    pub audio_samples: u64,
+    pub cel_pixels: u64,
+    pub unmapped_reads: u64,
+    pub unmapped_writes: u64,
+}
+
+/// The emulated 3DO.
+pub struct Machine {
+    pub cpu: Arm60,
+    pub bus: DeviceBus,
+    pub config: MachineConfig,
+    pub frames: u64,
+    pub paused: bool,
+    pub running: bool,
+    pub audio: Vec<i16>,
+    pub logs: Vec<String>,
+    pub bios: BiosImage,
+    last_frame_cycles: u64,
+}
+
+impl Machine {
+    pub fn new(config: MachineConfig) -> Result<Self, MachineError> {
+        let bios = match config.bios_path.as_ref() {
+            Some(p) => BiosImage::load(p)?,
+            None => BiosImage::absent(),
+        };
+        let nvram = match config.nvram_path.as_ref() {
+            Some(p) => Nvram::load(p)?,
+            None => Nvram::new(),
+        };
+        let mut media = MediaManager::new(config.swap_policy);
+        if let Some(disc) = config.disc_path.as_ref() {
+            media.open(disc)?;
+        }
+        let bus = DeviceBus::new(bios.clone(), media, nvram);
+        let mut machine = Self {
+            cpu: Arm60::new(),
+            bus,
+            config,
+            frames: 0,
+            paused: false,
+            running: true,
+            audio: Vec::new(),
+            logs: Vec::new(),
+            bios,
+            last_frame_cycles: 0,
+        };
+        machine.log(format!("RePlay3DO {}", env!("CARGO_PKG_VERSION")));
+        machine.log(machine.bios.describe());
+        if machine.bus.media.has_disc() {
+            machine.log(format!(
+                "disc inserted: {}",
+                machine.bus.media.current_label().unwrap_or_default()
+            ));
+        } else {
+            machine.log("no disc inserted".to_string());
+        }
+        Ok(machine)
+    }
+
+    pub fn log(&mut self, message: String) {
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.remove(0);
+        }
+        self.logs.push(message);
+    }
+
+    pub fn bios_present(&self) -> bool {
+        self.bios.present()
+    }
+
+    pub fn reset(&mut self) {
+        self.cpu.reset();
+        self.bus.reset();
+        self.log("machine reset".to_string());
+    }
+
+    pub fn insert_disc(&mut self, path: impl AsRef<Path>) -> Result<SwapReport, MachineError> {
+        let report = self.bus.media.insert_path(path)?;
+        if report.reset_action() == ResetAction::Reset && !report.same_disc {
+            self.reset();
+        }
+        self.bus.cdrom.notify_disc_change();
+        self.log(format!(
+            "disc insert: {} -> {} (policy {}, reset {:?})",
+            report.from.clone().unwrap_or_else(|| "none".into()),
+            report.to.clone().unwrap_or_else(|| "none".into()),
+            self.bus.media.policy().as_str(),
+            report.reset_action()
+        ));
+        Ok(report)
+    }
+
+    pub fn insert_disc_index(&mut self, index: usize) -> Result<SwapReport, MachineError> {
+        let report = self.bus.media.insert_index(index)?;
+        if report.reset_action() == ResetAction::Reset && !report.same_disc {
+            self.reset();
+        }
+        self.bus.cdrom.notify_disc_change();
+        Ok(report)
+    }
+
+    pub fn eject_disc(&mut self) -> SwapReport {
+        let report = self.bus.media.eject();
+        self.bus.cdrom.notify_disc_change();
+        report
+    }
+
+    pub fn set_swap_policy(&mut self, policy: SwapPolicy) {
+        self.bus.media.set_policy(policy);
+        self.config.swap_policy = policy;
+    }
+
+    pub fn swap_policy(&self) -> SwapPolicy {
+        self.bus.media.policy()
+    }
+
+    pub fn disc_count(&self) -> usize {
+        self.bus.media.disc_count()
+    }
+
+    pub fn current_disc(&self) -> Option<String> {
+        self.bus.media.current_label()
+    }
+
+    pub fn toc(&self) -> Option<DiscToc> {
+        self.bus.media.toc()
+    }
+
+    pub fn run_frame(&mut self) -> Result<FrameResult, MachineError> {
+        if self.paused || !self.running {
+            return Ok(FrameResult {
+                frame: self.frames,
+                paused: true,
+                ..Default::default()
+            });
+        }
+        let start = self.cpu.cycles;
+        let mut target = start + CYCLES_PER_FRAME;
+        let mut executed = 0u64;
+        while self.cpu.cycles < target {
+            if let Some(kind) = self.bus.reset_request.take() {
+                self.log(format!("reset requested by CLIO ({kind:?})"));
+                self.reset();
+                target = self.cpu.cycles + CYCLES_PER_FRAME;
+            }
+            self.cpu.irq_line = self.bus.clio.irq_line();
+            self.cpu.fiq_line = self.bus.clio.fiq_line();
+            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+                break;
+            }
+            executed += 1;
+            if executed >= MAX_INSTRUCTIONS_PER_FRAME {
+                self.log("frame instruction limit reached".to_string());
+                break;
+            }
+        }
+        self.end_frame();
+        let cycles = self.cpu.cycles.saturating_sub(start);
+        self.last_frame_cycles = cycles;
+        Ok(FrameResult {
+            frame: self.frames,
+            cycles,
+            instructions: executed,
+            paused: false,
+        })
+    }
+
+    fn end_frame(&mut self) {
+        {
+            let DeviceBus { madam, ram, .. } = &mut self.bus;
+            madam.render_frame(&ram[DRAM_SIZE..RAM_SIZE]);
+        }
+        self.frames += 1;
+        if self.config.audio_enabled {
+            let mut samples = Vec::new();
+            self.bus.clio.dsp.drain_samples(&mut samples, 8192);
+            self.audio.extend(samples);
+            let max = replay3do_dsp::SAMPLE_RATE as usize * 2;
+            if self.audio.len() > max {
+                let excess = self.audio.len() - max;
+                self.audio.drain(..excess);
+            }
+        }
+    }
+
+    pub fn run_frames(&mut self, count: u64) -> Result<FrameResult, MachineError> {
+        let mut last = FrameResult::default();
+        for _ in 0..count {
+            last = self.run_frame()?;
+        }
+        Ok(last)
+    }
+
+    pub fn run_cycles(&mut self, cycles: u64) -> u64 {
+        let target = self.cpu.cycles + cycles;
+        let mut executed = 0;
+        while self.cpu.cycles < target {
+            if let Some(_kind) = self.bus.reset_request.take() {
+                self.reset();
+                break;
+            }
+            self.cpu.irq_line = self.bus.clio.irq_line();
+            self.cpu.fiq_line = self.bus.clio.fiq_line();
+            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+                break;
+            }
+            executed += 1;
+        }
+        executed
+    }
+
+    pub fn step_instruction(&mut self) -> u64 {
+        self.cpu.irq_line = self.bus.clio.irq_line();
+        self.cpu.fiq_line = self.bus.clio.fiq_line();
+        self.cpu.step(&mut self.bus);
+        1
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.running = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+    }
+
+    pub fn start(&mut self) {
+        self.running = true;
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn registers(&self) -> RegisterSnapshot {
+        RegisterSnapshot {
+            r: self.cpu.r,
+            pc: self.cpu.pc(),
+            cpsr: self.cpu.cpsr,
+            spsr: self.cpu.spsr,
+            mode: self.cpu.mode.name().to_string(),
+            irq_line: self.cpu.irq_line,
+            fiq_line: self.cpu.fiq_line,
+            cycles: self.cpu.cycles,
+        }
+    }
+
+    /// Read memory bytes. Reads are non-destructive and allowed outside debug
+    /// mode, but MCP servers restrict the address range separately.
+    pub fn read_memory(&mut self, address: u32, length: usize) -> Vec<u8> {
+        use replay3do_cpu::Bus;
+        (0..length)
+            .map(|i| self.bus.read8(address.wrapping_add(i as u32)) as u8)
+            .collect()
+    }
+
+    /// Write memory bytes. Only allowed in debug mode.
+    pub fn write_memory(&mut self, address: u32, data: &[u8]) -> Result<(), MachineError> {
+        if !self.config.debug {
+            return Err(MachineError::DebugRequired("memory write"));
+        }
+        use replay3do_cpu::Bus;
+        for (i, b) in data.iter().enumerate() {
+            self.bus.write8(address.wrapping_add(i as u32), *b as u32);
+        }
+        Ok(())
+    }
+
+    pub fn nvram_info(&self) -> NvramInfo {
+        NvramInfo {
+            path: self.bus.nvram.path.clone(),
+            size: self.bus.nvram.data.len(),
+            dirty: self.bus.nvram.dirty,
+            crc32: crc32fast::hash(&self.bus.nvram.data),
+        }
+    }
+
+    pub fn save_nvram(&mut self, path: impl AsRef<Path>) -> Result<(), MachineError> {
+        self.bus.nvram.save(path)?;
+        Ok(())
+    }
+
+    pub fn save_nvram_if_dirty(&mut self) -> Result<(), MachineError> {
+        self.bus.nvram.save_if_dirty()?;
+        Ok(())
+    }
+
+    pub fn performance(&self) -> Performance {
+        Performance {
+            frames: self.frames,
+            cpu_cycles: self.cpu.cycles,
+            cpu_instructions: self.cpu.stats.instructions,
+            arm_clock_hz: ARM_CLOCK_HZ,
+            cycles_per_frame: CYCLES_PER_FRAME,
+            dsp_instructions: self.bus.clio.dsp.stats.instructions,
+            dsp_unsupported: self.bus.clio.dsp.stats.unsupported,
+            audio_samples: self.bus.clio.dsp.stats.samples,
+            cel_pixels: self.bus.madam.stats.cel_pixels,
+            unmapped_reads: self.bus.stats.unmapped_reads,
+            unmapped_writes: self.bus.stats.unmapped_writes,
+        }
+    }
+
+    pub fn screenshot(&self) -> (&[u32], u32, u32) {
+        (
+            &self.bus.madam.framebuffer,
+            replay3do_madam::MAX_WIDTH as u32,
+            replay3do_madam::MAX_HEIGHT as u32,
+        )
+    }
+
+    /// RGB24 PPM (P6) screenshot.
+    pub fn write_ppm(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let (fb, w, h) = self.screenshot();
+        let mut out = Vec::with_capacity(15 + (w * h * 3) as usize);
+        out.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+        for px in fb.iter() {
+            out.push((px >> 16) as u8);
+            out.push((px >> 8) as u8);
+            out.push(*px as u8);
+        }
+        std::fs::write(path, out)
+    }
+
+    /// 24-bit BMP screenshot (used by MCP image content).
+    pub fn bmp_bytes(&self) -> Vec<u8> {
+        let (fb, w, h) = self.screenshot();
+        let row_bytes = (w * 3).div_ceil(4) * 4;
+        let image_size = row_bytes * h;
+        let file_size = 54 + image_size;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&image_size.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for y in (0..h).rev() {
+            let mut row = Vec::with_capacity(row_bytes as usize);
+            for x in 0..w {
+                let px = fb[(y * w + x) as usize];
+                row.push(px as u8);
+                row.push((px >> 8) as u8);
+                row.push((px >> 16) as u8);
+            }
+            row.resize(row_bytes as usize, 0);
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+
+    pub fn state_bytes(&self) -> Vec<u8> {
+        SaveState::from_bus(&self.bus, &self.cpu, self.frames, self.bios.crc32).encode()
+    }
+
+    pub fn save_state(&self, path: impl AsRef<Path>) -> Result<(), MachineError> {
+        let state = SaveState::from_bus(&self.bus, &self.cpu, self.frames, self.bios.crc32);
+        write_state(path.as_ref(), &state)?;
+        Ok(())
+    }
+
+    pub fn load_state(&mut self, path: impl AsRef<Path>) -> Result<(), MachineError> {
+        let state = read_state(path.as_ref())?;
+        self.apply_state(state)
+    }
+
+    pub fn load_state_bytes(&mut self, bytes: &[u8]) -> Result<(), MachineError> {
+        let state = SaveState::decode(bytes)?;
+        self.apply_state(state)
+    }
+
+    fn apply_state(&mut self, state: SaveState) -> Result<(), MachineError> {
+        if state.rom_crc32 != self.bios.crc32 {
+            self.log("warning: save state was created with a different BIOS".to_string());
+        }
+        self.cpu = state.cpu;
+        self.bus.ram = state.ram;
+        let nvram_path = self.bus.nvram.path.clone();
+        self.bus.nvram = state.nvram;
+        self.bus.nvram.path = nvram_path;
+        self.bus.madam = state.madam;
+        self.bus.clio = state.clio;
+        self.bus.rom_overlay = state.rom_overlay;
+        self.frames = state.frames;
+        self.bus.input.ports[0].buttons = state.input_buttons[0];
+        self.bus.input.ports[1].buttons = state.input_buttons[1];
+        let policy = SwapPolicy::parse(&state.swap_policy).unwrap_or(SwapPolicy::AutoReset);
+        self.bus.media = MediaManager::from_paths(
+            state.media_paths,
+            state.media_index,
+            state.media_ejected,
+            policy,
+        )?;
+        self.bus.cdrom.reset();
+        self.log("save state loaded".to_string());
+        Ok(())
+    }
+
+    pub fn last_frame_cycles(&self) -> u64 {
+        self.last_frame_cycles
+    }
+
+    /// Whether a reset was requested by the emulated hardware.
+    pub fn pending_reset(&self) -> Option<ResetKind> {
+        self.bus.reset_request
+    }
+}

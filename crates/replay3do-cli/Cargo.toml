@@ -1,0 +1,19 @@
+[package]
+name = "replay3do-cli"
+description = "Command line and headless interface for RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "replay3do"
+path = "src/main.rs"
+
+[dependencies]
+replay3do-core.workspace = true
+replay3do-media.workspace = true
+replay3do-mcp.workspace = true
+clap.workspace = true
+serde_json.workspace = true

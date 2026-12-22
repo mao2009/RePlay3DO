@@ -1,0 +1,11 @@
+[package]
+name = "replay3do-cpu"
+description = "ARM60 (ARMv3) interpreter used by RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true

@@ -1,0 +1,759 @@
+//! libretro core for RePlay3DO.
+//!
+//! Implements the libretro C ABI on top of the Rust emulation core:
+//! initialization, content loading, `retro_run`, video/audio/input callbacks,
+//! save states, NVRAM (system RAM memory interface), the disk control
+//! interface (basic and extended), core options and BIOS search in the system
+//! directory.
+//!
+//! BIOS files are never bundled: the core looks for a user-provided
+//! `panafz*.bin` (or similar) file in the frontend's system directory.
+
+#![allow(non_camel_case_types)]
+#![allow(clippy::missing_safety_doc)]
+
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_uint, c_void};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+
+use replay3do_core::{
+    Machine, MachineConfig, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_START, PAD_UP,
+};
+use replay3do_media::SwapPolicy;
+
+pub const RETRO_API_VERSION: c_uint = 1;
+
+pub const RETRO_DEVICE_JOYPAD: c_uint = 1;
+
+pub const RETRO_MEMORY_SAVE_RAM: c_uint = 0;
+pub const RETRO_MEMORY_RTC: c_uint = 1;
+pub const RETRO_MEMORY_SYSTEM_RAM: c_uint = 2;
+pub const RETRO_MEMORY_VIDEO_RAM: c_uint = 3;
+
+pub const RETRO_ENVIRONMENT_SET_ROTATION: c_uint = 1;
+pub const RETRO_ENVIRONMENT_GET_CAN_DUPE: c_uint = 3;
+pub const RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL: c_uint = 8;
+pub const RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: c_uint = 9;
+pub const RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: c_uint = 10;
+pub const RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: c_uint = 11;
+pub const RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: c_uint = 13;
+pub const RETRO_ENVIRONMENT_GET_VARIABLE: c_uint = 15;
+pub const RETRO_ENVIRONMENT_SET_VARIABLES: c_uint = 16;
+pub const RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: c_uint = 17;
+pub const RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME: c_uint = 18;
+pub const RETRO_ENVIRONMENT_GET_LOG_INTERFACE: c_uint = 27;
+pub const RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: c_uint = 31;
+pub const RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: c_uint = 35;
+pub const RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
+
+pub const RETRO_PIXEL_FORMAT_0RGB1555: c_uint = 0;
+pub const RETRO_PIXEL_FORMAT_XRGB8888: c_uint = 1;
+pub const RETRO_PIXEL_FORMAT_RGB565: c_uint = 2;
+
+pub const RETRO_REGION_NTSC: c_uint = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct retro_system_info {
+    pub library_name: *const c_char,
+    pub library_version: *const c_char,
+    pub valid_extensions: *const c_char,
+    pub need_fullpath: bool,
+    pub block_extract: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct retro_game_geometry {
+    pub base_width: c_uint,
+    pub base_height: c_uint,
+    pub max_width: c_uint,
+    pub max_height: c_uint,
+    pub aspect_ratio: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct retro_system_timing {
+    pub fps: f64,
+    pub sample_rate: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct retro_system_av_info {
+    pub geometry: retro_game_geometry,
+    pub timing: retro_system_timing,
+}
+
+#[repr(C)]
+pub struct retro_game_info {
+    pub path: *const c_char,
+    pub data: *const c_void,
+    pub size: usize,
+    pub meta: *const c_char,
+}
+
+#[repr(C)]
+pub struct retro_variable {
+    pub key: *const c_char,
+    pub value: *const c_char,
+}
+
+pub type retro_environment_t = unsafe extern "C" fn(c_uint, *mut c_void) -> bool;
+pub type retro_video_refresh_t = unsafe extern "C" fn(*const c_void, c_uint, c_uint, usize);
+pub type retro_audio_sample_t = unsafe extern "C" fn(i16, i16);
+pub type retro_audio_sample_batch_t = unsafe extern "C" fn(*const i16, usize) -> usize;
+pub type retro_input_poll_t = unsafe extern "C" fn();
+pub type retro_input_state_t = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16;
+
+#[repr(C)]
+pub struct retro_disk_control_callback {
+    pub set_eject_state: Option<unsafe extern "C" fn(bool) -> bool>,
+    pub get_eject_state: Option<unsafe extern "C" fn() -> bool>,
+    pub get_image_index: Option<unsafe extern "C" fn() -> c_uint>,
+    pub set_image_index: Option<unsafe extern "C" fn(c_uint) -> bool>,
+    pub get_num_images: Option<unsafe extern "C" fn() -> c_uint>,
+    pub replace_image_index: Option<unsafe extern "C" fn(c_uint, *const retro_game_info) -> bool>,
+    pub add_image_index: Option<unsafe extern "C" fn() -> bool>,
+}
+
+#[repr(C)]
+pub struct retro_disk_control_ext_callback {
+    pub base: retro_disk_control_callback,
+    pub set_initial_image: Option<unsafe extern "C" fn(c_uint, *const c_char) -> bool>,
+    pub get_image_path: Option<unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool>,
+}
+
+struct Callbacks {
+    environment: Option<retro_environment_t>,
+    video_refresh: Option<retro_video_refresh_t>,
+    audio_sample: Option<retro_audio_sample_t>,
+    audio_sample_batch: Option<retro_audio_sample_batch_t>,
+    input_poll: Option<retro_input_poll_t>,
+    input_state: Option<retro_input_state_t>,
+    system_directory: Option<PathBuf>,
+    save_directory: Option<PathBuf>,
+}
+
+impl Callbacks {
+    fn new() -> Self {
+        Self {
+            environment: None,
+            video_refresh: None,
+            audio_sample: None,
+            audio_sample_batch: None,
+            input_poll: None,
+            input_state: None,
+            system_directory: None,
+            save_directory: None,
+        }
+    }
+}
+
+struct Core {
+    callbacks: Callbacks,
+    machine: Option<Machine>,
+    nvram_path: Option<PathBuf>,
+    initialized: bool,
+}
+
+impl Core {
+    fn new() -> Self {
+        Self {
+            callbacks: Callbacks::new(),
+            machine: None,
+            nvram_path: None,
+            initialized: false,
+        }
+    }
+}
+
+static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
+
+fn core() -> &'static Mutex<Core> {
+    CORE.get_or_init(|| Mutex::new(Core::new()))
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Core> {
+    core().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Callback registration
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_environment(cb: Option<retro_environment_t>) {
+    lock().callbacks.environment = cb;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_video_refresh(cb: Option<retro_video_refresh_t>) {
+    lock().callbacks.video_refresh = cb;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_audio_sample(cb: Option<retro_audio_sample_t>) {
+    lock().callbacks.audio_sample = cb;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_audio_sample_batch(cb: Option<retro_audio_sample_batch_t>) {
+    lock().callbacks.audio_sample_batch = cb;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_input_poll(cb: Option<retro_input_poll_t>) {
+    lock().callbacks.input_poll = cb;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_set_input_state(cb: Option<retro_input_state_t>) {
+    lock().callbacks.input_state = cb;
+}
+
+#[no_mangle]
+pub extern "C" fn retro_api_version() -> c_uint {
+    RETRO_API_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn retro_init() {
+    lock().initialized = true;
+}
+
+#[no_mangle]
+pub extern "C" fn retro_deinit() {
+    let mut c = lock();
+    if let Some(m) = c.machine.as_mut() {
+        let _ = m.save_nvram_if_dirty();
+    }
+    c.machine = None;
+    c.initialized = false;
+}
+
+// ---------------------------------------------------------------------------
+// System information
+// ---------------------------------------------------------------------------
+
+static LIBRARY_NAME: &[u8] = b"RePlay3DO\0";
+static LIBRARY_VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+static VALID_EXTENSIONS: &[u8] = b"cue|iso|chd|zmd|m3u\0";
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_get_system_info(info: *mut retro_system_info) {
+    if info.is_null() {
+        return;
+    }
+    *info = retro_system_info {
+        library_name: LIBRARY_NAME.as_ptr() as *const c_char,
+        library_version: LIBRARY_VERSION.as_ptr() as *const c_char,
+        valid_extensions: VALID_EXTENSIONS.as_ptr() as *const c_char,
+        need_fullpath: true,
+        block_extract: false,
+    };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_get_system_av_info(info: *mut retro_system_av_info) {
+    if info.is_null() {
+        return;
+    }
+    *info = retro_system_av_info {
+        geometry: retro_game_geometry {
+            base_width: 320,
+            base_height: 240,
+            max_width: replay3do_madam::MAX_WIDTH as c_uint,
+            max_height: replay3do_madam::MAX_HEIGHT as c_uint,
+            aspect_ratio: 4.0 / 3.0,
+        },
+        timing: retro_system_timing {
+            fps: 60.0,
+            sample_rate: replay3do_dsp::SAMPLE_RATE as f64,
+        },
+    };
+}
+
+#[no_mangle]
+pub extern "C" fn retro_get_region() -> c_uint {
+    RETRO_REGION_NTSC
+}
+
+#[no_mangle]
+pub extern "C" fn retro_set_controller_port_device(_port: c_uint, _device: c_uint) {}
+
+// ---------------------------------------------------------------------------
+// Helper: read a C string
+// ---------------------------------------------------------------------------
+
+unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
+    if p.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+}
+
+fn find_bios(system_dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(system_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            p.is_file()
+                && (name.starts_with("panafz")
+                    || name.contains("3do")
+                    || name.contains("opera")
+                    || name.contains("bios"))
+                && (name.ends_with(".bin") || name.ends_with(".rom") || name.ends_with(".3do"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+// ---------------------------------------------------------------------------
+// Disk control (callbacks provided to the frontend)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn disk_set_eject_state(ejected: bool) -> bool {
+    let mut c = lock();
+    let Some(m) = c.machine.as_mut() else {
+        return false;
+    };
+    if ejected {
+        m.eject_disc();
+    } else if let Some(i) = m.bus.media.current_index() {
+        return m.insert_disc_index(i).is_ok();
+    }
+    true
+}
+
+unsafe extern "C" fn disk_get_eject_state() -> bool {
+    let c = lock();
+    c.machine
+        .as_ref()
+        .map(|m| !m.bus.media.has_disc())
+        .unwrap_or(true)
+}
+
+unsafe extern "C" fn disk_get_image_index() -> c_uint {
+    let c = lock();
+    c.machine
+        .as_ref()
+        .and_then(|m| m.bus.media.current_index())
+        .unwrap_or(0) as c_uint
+}
+
+unsafe extern "C" fn disk_set_image_index(index: c_uint) -> bool {
+    let mut c = lock();
+    match c.machine.as_mut() {
+        Some(m) => m.insert_disc_index(index as usize).is_ok(),
+        None => false,
+    }
+}
+
+unsafe extern "C" fn disk_get_num_images() -> c_uint {
+    let c = lock();
+    c.machine
+        .as_ref()
+        .map(|m| m.bus.media.disc_count())
+        .unwrap_or(0) as c_uint
+}
+
+unsafe extern "C" fn disk_replace_image_index(
+    _index: c_uint,
+    info: *const retro_game_info,
+) -> bool {
+    let Some(info) = info.as_ref() else {
+        return false;
+    };
+    let Some(path) = cstr_opt(info.path) else {
+        return false;
+    };
+    let mut c = lock();
+    match c.machine.as_mut() {
+        Some(m) => m.insert_disc(path).is_ok(),
+        None => false,
+    }
+}
+
+unsafe extern "C" fn disk_add_image_index() -> bool {
+    false
+}
+
+unsafe extern "C" fn disk_set_initial_image(_index: c_uint, _path: *const c_char) -> bool {
+    false
+}
+
+unsafe extern "C" fn disk_get_image_path(index: c_uint, path: *mut c_char, len: usize) -> bool {
+    let c = lock();
+    let Some(m) = c.machine.as_ref() else {
+        return false;
+    };
+    let labels = m.bus.media.labels();
+    let Some(label) = labels.get(index as usize) else {
+        return false;
+    };
+    if path.is_null() || len == 0 {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    let n = bytes.len().min(len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, path, n);
+    *path.add(n) = 0;
+    true
+}
+
+fn disk_control_callback() -> retro_disk_control_callback {
+    retro_disk_control_callback {
+        set_eject_state: Some(disk_set_eject_state),
+        get_eject_state: Some(disk_get_eject_state),
+        get_image_index: Some(disk_get_image_index),
+        set_image_index: Some(disk_set_image_index),
+        get_num_images: Some(disk_get_num_images),
+        replace_image_index: Some(disk_replace_image_index),
+        add_image_index: Some(disk_add_image_index),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
+    let Some(info) = info.as_ref() else {
+        return false;
+    };
+    let disc_path = cstr_opt(info.path).map(PathBuf::from);
+
+    // Collect the environment callback without holding the lock while
+    // calling into the frontend.
+    let env = lock().callbacks.environment;
+    let mut system_dir: Option<PathBuf> = None;
+    let mut save_dir: Option<PathBuf> = None;
+    if let Some(env) = env {
+        unsafe {
+            let mut fmt = RETRO_PIXEL_FORMAT_XRGB8888;
+            env(
+                RETRO_ENVIRONMENT_SET_PIXEL_FORMAT,
+                &mut fmt as *mut c_uint as *mut c_void,
+            );
+            let mut no_game = true;
+            env(
+                RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME,
+                &mut no_game as *mut bool as *mut c_void,
+            );
+            let mut p: *const c_char = ptr::null();
+            if env(
+                RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY,
+                &mut p as *mut *const c_char as *mut c_void,
+            ) {
+                if let Some(s) = cstr_opt(p) {
+                    system_dir = Some(PathBuf::from(s));
+                }
+            }
+            let mut p: *const c_char = ptr::null();
+            if env(
+                RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY,
+                &mut p as *mut *const c_char as *mut c_void,
+            ) {
+                if let Some(s) = cstr_opt(p) {
+                    save_dir = Some(PathBuf::from(s));
+                }
+            }
+            let mut dc = disk_control_callback();
+            env(
+                RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE,
+                &mut dc as *mut _ as *mut c_void,
+            );
+            let mut dce = retro_disk_control_ext_callback {
+                base: disk_control_callback(),
+                set_initial_image: Some(disk_set_initial_image),
+                get_image_path: Some(disk_get_image_path),
+            };
+            env(
+                RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE,
+                &mut dce as *mut _ as *mut c_void,
+            );
+            let options: [&[u8]; 2] = [
+                b"replay3do_swap_policy; auto-reset|no-reset|manual-reset\0",
+                b"replay3do_dsp_audio; enabled|disabled\0",
+            ];
+            for option in options {
+                let mut var = retro_variable {
+                    key: option.as_ptr() as *const c_char,
+                    value: ptr::null(),
+                };
+                let _ = env(
+                    RETRO_ENVIRONMENT_SET_VARIABLES,
+                    &mut var as *mut _ as *mut c_void,
+                );
+            }
+            let mut controllers = [b"3DO Gamepad\0".as_slice(), b"joypad\0".as_slice()];
+            let mut ci = [
+                replay3do_libretro_controller_info {
+                    desc: controllers[0].as_ptr() as *const c_char,
+                    id: 1,
+                },
+                replay3do_libretro_controller_info {
+                    desc: controllers[1].as_ptr() as *const c_char,
+                    id: 1,
+                },
+            ];
+            let _ = &mut controllers;
+            env(
+                RETRO_ENVIRONMENT_SET_CONTROLLER_INFO,
+                ci.as_mut_ptr() as *mut c_void,
+            );
+        }
+    }
+
+    let nvram_path = save_dir.as_ref().map(|d| d.join("replay3do.nvram"));
+    let config = MachineConfig {
+        bios_path: system_dir.as_deref().and_then(find_bios),
+        disc_path,
+        nvram_path: nvram_path.clone(),
+        swap_policy: SwapPolicy::AutoReset,
+        audio_enabled: true,
+        debug: false,
+    };
+    let machine = match Machine::new(config) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let mut c = lock();
+    c.machine = Some(machine);
+    c.nvram_path = nvram_path;
+    c.callbacks.system_directory = system_dir;
+    c.callbacks.save_directory = save_dir;
+    true
+}
+
+// Minimal controller info entry understood by the VM: the libretro struct is
+// `{ const char *desc; unsigned id; }` and the array is NULL terminated.
+#[repr(C)]
+struct replay3do_libretro_controller_info {
+    desc: *const c_char,
+    id: c_uint,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_load_game_special(
+    _game_type: c_uint,
+    _info: *const retro_game_info,
+    _num_info: usize,
+) -> bool {
+    false
+}
+
+#[no_mangle]
+pub extern "C" fn retro_unload_game() {
+    let mut c = lock();
+    if let Some(m) = c.machine.as_mut() {
+        let _ = m.save_nvram_if_dirty();
+    }
+    c.machine = None;
+}
+
+#[no_mangle]
+pub extern "C" fn retro_reset() {
+    if let Some(m) = lock().machine.as_mut() {
+        m.reset();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+fn joypad_mask(state: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16) -> u16 {
+    let read = |id: c_uint| unsafe { state(0, RETRO_DEVICE_JOYPAD, 0, id) != 0 };
+    let mut mask = 0u16;
+    if read(4) {
+        mask |= PAD_UP;
+    }
+    if read(5) {
+        mask |= PAD_DOWN;
+    }
+    if read(6) {
+        mask |= PAD_LEFT;
+    }
+    if read(7) {
+        mask |= PAD_RIGHT;
+    }
+    if read(8) {
+        mask |= PAD_A;
+    }
+    if read(0) {
+        mask |= PAD_B;
+    }
+    if read(1) {
+        mask |= PAD_C;
+    }
+    if read(3) {
+        mask |= PAD_START;
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn retro_run() {
+    let mut c = lock();
+    let input_poll = c.callbacks.input_poll;
+    let input_state = c.callbacks.input_state;
+    if let Some(poll) = input_poll {
+        unsafe { poll() };
+    }
+    if let (Some(m), Some(state)) = (c.machine.as_mut(), input_state) {
+        m.bus.input.ports[0].buttons = joypad_mask(state);
+    }
+    let video = c.callbacks.video_refresh;
+    let audio_batch = c.callbacks.audio_sample_batch;
+    let audio_sample = c.callbacks.audio_sample;
+    if let Some(m) = c.machine.as_mut() {
+        let _ = m.run_frame();
+        let samples = std::mem::take(&mut m.audio);
+        let (fb, w, h) = m.screenshot();
+        if let Some(video) = video {
+            unsafe {
+                video(fb.as_ptr() as *const c_void, w, h, (w as usize) * 4);
+            }
+        }
+        if let Some(batch) = audio_batch {
+            unsafe {
+                batch(samples.as_ptr(), samples.len() / 2);
+            }
+        } else if let Some(sample) = audio_sample {
+            for s in samples.chunks_exact(2) {
+                unsafe { sample(s[0], s[1]) };
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save states
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn retro_serialize_size() -> usize {
+    match lock().machine.as_ref() {
+        Some(m) => m.state_bytes().len(),
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
+    let binding = lock();
+    let Some(m) = binding.machine.as_ref() else {
+        return false;
+    };
+    let bytes = m.state_bytes();
+    if bytes.len() > size || data.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
+    let mut binding = lock();
+    let Some(m) = binding.machine.as_mut() else {
+        return false;
+    };
+    if data.is_null() {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts(data as *const u8, size);
+    m.load_state_bytes(bytes).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn retro_cheat_reset() {}
+
+#[no_mangle]
+pub extern "C" fn retro_cheat_set(_index: c_uint, _enabled: bool, _code: *const c_char) {}
+
+// ---------------------------------------------------------------------------
+// Memory interface
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
+    let mut c = lock();
+    let Some(m) = c.machine.as_mut() else {
+        return ptr::null_mut();
+    };
+    match id {
+        RETRO_MEMORY_SYSTEM_RAM => m.bus.ram.as_mut_ptr() as *mut c_void,
+        RETRO_MEMORY_SAVE_RAM => m.bus.nvram.data.as_mut_ptr() as *mut c_void,
+        RETRO_MEMORY_VIDEO_RAM => {
+            m.bus.ram[replay3do_core::DRAM_SIZE..].as_mut_ptr() as *mut c_void
+        }
+        _ => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
+    let c = lock();
+    let Some(m) = c.machine.as_ref() else {
+        return 0;
+    };
+    match id {
+        RETRO_MEMORY_SYSTEM_RAM => m.bus.ram.len(),
+        RETRO_MEMORY_SAVE_RAM => m.bus.nvram.data.len(),
+        RETRO_MEMORY_VIDEO_RAM => replay3do_core::VRAM_SIZE,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_version_is_one() {
+        assert_eq!(retro_api_version(), 1);
+    }
+
+    #[test]
+    fn system_info_is_populated() {
+        let mut info = retro_system_info {
+            library_name: ptr::null(),
+            library_version: ptr::null(),
+            valid_extensions: ptr::null(),
+            need_fullpath: false,
+            block_extract: false,
+        };
+        unsafe { retro_get_system_info(&mut info) };
+        assert!(info.need_fullpath);
+        let name = unsafe { CStr::from_ptr(info.library_name) };
+        assert_eq!(name.to_str().unwrap(), "RePlay3DO");
+    }
+
+    #[test]
+    fn av_info_and_region() {
+        let mut av = retro_system_av_info::default();
+        unsafe { retro_get_system_av_info(&mut av) };
+        assert_eq!(av.geometry.base_width, 320);
+        assert_eq!(av.timing.fps, 60.0);
+        assert_eq!(av.timing.sample_rate, 44100.0);
+        assert_eq!(retro_get_region(), RETRO_REGION_NTSC);
+    }
+}

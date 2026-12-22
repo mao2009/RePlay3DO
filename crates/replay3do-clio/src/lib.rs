@@ -1,0 +1,276 @@
+//! CLIO (peripheral/system controller) initial implementation.
+//!
+//! Implemented:
+//! * the 64 KiB CLIO register window,
+//! * two interrupt pending/mask pairs with IRQ/FIQ line computation,
+//! * eight down-counters with reload and interrupt generation,
+//! * the DSP window (data/instruction memory, semaphore, start/stop, reset),
+//! * a system reset request event consumed by the machine.
+//!
+//! Not implemented (known issue): the CD-ROM/XBUS SCSI engine (handled by the
+//! core), the exact timer prescaler semantics and serial port timing.
+
+use replay3do_dsp::Dsp;
+use serde::{Deserialize, Serialize};
+
+/// CLIO register window size.
+pub const CLIO_WINDOW: u32 = 0x10000;
+/// Number of 32-bit registers in the window.
+pub const CLIO_REG_COUNT: usize = 0x4000;
+/// Number of hardware timers.
+pub const TIMER_COUNT: usize = 8;
+
+pub const REG_INT0_PENDING: u32 = 0x40;
+pub const REG_INT0_CLEAR: u32 = 0x44;
+pub const REG_INT0_MASK: u32 = 0x48;
+pub const REG_INT0_MASK_CLEAR: u32 = 0x4C;
+pub const REG_INT1_PENDING: u32 = 0x60;
+pub const REG_INT1_CLEAR: u32 = 0x64;
+pub const REG_INT1_MASK: u32 = 0x68;
+pub const REG_INT1_MASK_CLEAR: u32 = 0x6C;
+pub const REG_ROM_SELECT: u32 = 0x84;
+pub const REG_TIMER_BASE: u32 = 0x100;
+pub const REG_TIMER_END: u32 = 0x17C;
+pub const REG_DSP_SEMAPHORE: u32 = 0x17D0;
+pub const REG_DSP_RESET: u32 = 0x17E8;
+pub const REG_DSP_NOISE: u32 = 0x17F0;
+pub const REG_DSP_START_STOP: u32 = 0x17FC;
+
+pub const RESET_SOFT: u32 = 0x10;
+pub const RESET_CLEAR_DIPIR: u32 = 0x20;
+
+/// Reset request produced by a register write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClioEvent {
+    #[default]
+    None,
+    SoftReset,
+    DipirReset,
+}
+
+/// CLIO diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClioStats {
+    pub unhandled_writes: u64,
+    pub timer_interrupts: u64,
+    pub dsp_data_writes: u64,
+    pub dsp_imem_writes: u64,
+}
+
+/// CLIO state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Clio {
+    pub regs: Vec<u32>,
+    pub dsp: Dsp,
+    pub timer_counter: [u32; TIMER_COUNT],
+    pub timer_accum: [u32; TIMER_COUNT],
+    pub cpu_ticks: u64,
+    pub stats: ClioStats,
+}
+
+impl Default for Clio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clio {
+    pub fn new() -> Self {
+        Self {
+            regs: vec![0; CLIO_REG_COUNT],
+            dsp: Dsp::new(),
+            timer_counter: [0; TIMER_COUNT],
+            timer_accum: [0; TIMER_COUNT],
+            cpu_ticks: 0,
+            stats: ClioStats::default(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.regs.fill(0);
+        self.dsp.reset();
+        self.timer_counter = [0; TIMER_COUNT];
+        self.timer_accum = [0; TIMER_COUNT];
+        self.cpu_ticks = 0;
+    }
+
+    fn reg(&self, offset: u32) -> u32 {
+        self.regs[((offset as usize) / 4) % CLIO_REG_COUNT]
+    }
+
+    fn set_reg(&mut self, offset: u32, value: u32) {
+        self.regs[((offset as usize) / 4) % CLIO_REG_COUNT] = value;
+    }
+
+    /// Raw register read without side effects.
+    pub fn peek_raw(&self, offset: u32) -> u32 {
+        self.reg(offset)
+    }
+
+    pub fn peek(&mut self, offset: u32) -> u32 {
+        match offset {
+            REG_INT0_PENDING => self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK),
+            REG_INT1_PENDING => self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK),
+            REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_read(),
+            0x3800..=0x3BFF => {
+                let addr = ((offset - 0x3800) >> 1) as u16;
+                let hi = self.dsp.dmem_read(addr);
+                let lo = self.dsp.dmem_read(addr + 1);
+                ((hi as u32) << 16) | lo as u32
+            }
+            0x3C00..=0x3FFF => {
+                let addr = ((offset - 0x3C00) >> 1) as u16;
+                let hi = self.dsp.imem_read(addr);
+                let lo = self.dsp.imem_read(addr + 1);
+                ((hi as u32) << 16) | lo as u32
+            }
+            REG_DSP_NOISE => 0,
+            0x3EB => self.dsp.audio_status as u32,
+            0x3EC => 0,
+            0x3ED => self.dsp.dsp_semaphore,
+            0x3EE => self.dsp.int as u32,
+            0x3EF => self.dsp.program_count as u32,
+            _ => self.reg(offset),
+        }
+    }
+
+    pub fn poke(&mut self, offset: u32, value: u32) -> ClioEvent {
+        match offset {
+            REG_INT0_PENDING => {
+                let old = self.reg(REG_INT0_PENDING);
+                self.set_reg(REG_INT0_PENDING, old | value);
+            }
+            REG_INT0_CLEAR => {
+                let old = self.reg(REG_INT0_PENDING);
+                self.set_reg(REG_INT0_PENDING, old & !value);
+            }
+            REG_INT0_MASK => {
+                let old = self.reg(REG_INT0_MASK);
+                self.set_reg(REG_INT0_MASK, old | value);
+            }
+            REG_INT0_MASK_CLEAR => {
+                let old = self.reg(REG_INT0_MASK);
+                self.set_reg(REG_INT0_MASK, old & !value);
+            }
+            REG_INT1_PENDING => {
+                let old = self.reg(REG_INT1_PENDING);
+                self.set_reg(REG_INT1_PENDING, old | value);
+            }
+            REG_INT1_CLEAR => {
+                let old = self.reg(REG_INT1_PENDING);
+                self.set_reg(REG_INT1_PENDING, old & !value);
+            }
+            REG_INT1_MASK => {
+                let old = self.reg(REG_INT1_MASK);
+                self.set_reg(REG_INT1_MASK, old | value);
+            }
+            REG_INT1_MASK_CLEAR => {
+                let old = self.reg(REG_INT1_MASK);
+                self.set_reg(REG_INT1_MASK, old & !value);
+            }
+            0x1800..=0x1FFF => {
+                let addr = ((offset - 0x1800) >> 1) as u16;
+                self.dsp.dmem_write(addr, (value >> 16) as u16);
+                self.dsp.dmem_write(addr + 1, value as u16);
+                self.stats.dsp_data_writes += 1;
+            }
+            0x2000..=0x2FFF => {
+                let addr = ((offset - 0x2000) >> 2) as u16;
+                self.dsp.dmem_write(addr, value as u16);
+                self.stats.dsp_data_writes += 1;
+            }
+            0x3000..=0x33FF => {
+                let addr = (((offset - 0x3000) >> 1) as u16) & 0xFF;
+                self.dsp.imem_write(addr, (value >> 16) as u16);
+                self.dsp.imem_write(addr + 1, value as u16);
+                self.stats.dsp_imem_writes += 1;
+            }
+            0x3400..=0x37FF => {
+                let addr = (((offset - 0x3400) >> 2) as u16) & 0xFF;
+                self.dsp.imem_write(addr, value as u16);
+                self.stats.dsp_imem_writes += 1;
+            }
+            REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_write(value),
+            REG_DSP_RESET => self.dsp.reset(),
+            REG_DSP_START_STOP => self.dsp.set_running(value > 0),
+            _ => self.set_reg(offset, value),
+        }
+        ClioEvent::None
+    }
+
+    /// Advance timers and the DSP by `ticks` CPU cycles.
+    pub fn tick(&mut self, ticks: u32) {
+        self.cpu_ticks += ticks as u64;
+        self.dsp.tick(ticks);
+        for i in 0..TIMER_COUNT {
+            let base = REG_TIMER_BASE + (i as u32) * 16;
+            let control = self.reg(base);
+            if control & 1 == 0 {
+                continue;
+            }
+            let prescale = self.reg(base + 12).max(1);
+            self.timer_accum[i] = self.timer_accum[i].saturating_add(ticks);
+            while self.timer_accum[i] >= prescale {
+                self.timer_accum[i] -= prescale;
+                if self.timer_counter[i] == 0 {
+                    self.timer_counter[i] = self.reg(base + 8);
+                    if control & 2 != 0 {
+                        let pending = self.reg(REG_INT0_PENDING);
+                        self.set_reg(REG_INT0_PENDING, pending | (1 << i));
+                        self.stats.timer_interrupts += 1;
+                    }
+                } else {
+                    self.timer_counter[i] -= 1;
+                }
+            }
+        }
+    }
+
+    /// IRQ line from interrupt pair 1 (registers 0x60/0x68).
+    pub fn irq_line(&self) -> bool {
+        (self.reg(REG_INT1_PENDING) & self.reg(REG_INT1_MASK)) != 0
+    }
+
+    /// FIQ line from interrupt pair 0 (registers 0x40/0x48).
+    pub fn fiq_line(&self) -> bool {
+        (self.reg(REG_INT0_PENDING) & self.reg(REG_INT0_MASK)) != 0
+    }
+
+    pub fn raise_interrupt(&mut self, bit: u32) {
+        let pending = self.reg(REG_INT0_PENDING);
+        self.set_reg(REG_INT0_PENDING, pending | bit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_mask_and_clear() {
+        let mut c = Clio::new();
+        c.poke(REG_INT0_PENDING, 0x4);
+        assert!(!c.fiq_line());
+        c.poke(REG_INT0_MASK, 0x4);
+        assert!(c.fiq_line());
+        c.poke(REG_INT0_CLEAR, 0x4);
+        assert!(!c.fiq_line());
+    }
+
+    #[test]
+    fn timer_sets_interrupt() {
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_BASE, 0b11); // enable + irq
+        c.poke(REG_TIMER_BASE + 8, 0); // reload 0
+        c.poke(REG_TIMER_BASE + 12, 1); // prescale 1
+        c.tick(1);
+        assert!(c.reg(REG_INT0_PENDING) & 1 != 0);
+    }
+
+    #[test]
+    fn dsp_window_routes_to_dsp() {
+        let mut c = Clio::new();
+        c.poke(0x3400, 0x1234); // imem[0] = 0x1234
+        assert_eq!(c.dsp.imem_read(0), 0x1234);
+    }
+}

@@ -1,0 +1,146 @@
+# RePlay3DO Architecture
+
+## Goals
+
+* Pure Rust, no C/C++ emulation core.
+* One shared core for every front end (CLI, MCP, libretro, GUI).
+* Linux first, cross platform where the toolchain exists.
+* AI/MCP first interfaces.
+* Honest partial emulation: unsupported behaviour is counted or reported,
+  never silently reported as success.
+
+## Workspace layout
+
+```
+crates/
+  replay3do-cpu/      ARM60 (ARMv3) interpreter + Bus trait
+  replay3do-media/    CUE/BIN, ISO, M3U, ZMD, disc swap policy
+  replay3do-dsp/      DSP memories, DAC, sample timing
+  replay3do-madam/    MADAM registers, VDL display, CEL blitter
+  replay3do-clio/     CLIO registers, interrupts, timers, DSP window
+  replay3do-core/     machine, system bus, CD-ROM, input, NVRAM, save states
+  replay3do-cli/      `replay3do` command line interface
+  replay3do-mcp/      MCP stdio server
+  replay3do-libretro/ libretro C ABI core
+  replay3do-gui/      minimal minifb desktop GUI
+  replay3do-test/     integration tests
+docs/                 progress and verification notes
+scripts/              helper scripts
+.github/workflows/    CI
+```
+
+Dependency direction is acyclic:
+
+```
+cpu
+media
+dsp
+madam
+clio -> dsp
+core -> cpu, media, dsp, madam, clio
+cli, mcp, libretro, gui -> core
+test -> core, media
+```
+
+## Machine model
+
+`replay3do_core::Machine` owns:
+
+* `Arm60` CPU state,
+* `DeviceBus` (RAM, ROM, NVRAM, MADAM, CLIO, CD-ROM, controller input,
+  `MediaManager`),
+* frame/audio counters and logs.
+
+The CPU talks to the bus through the `replay3do_cpu::Bus` trait, so the CPU
+crate has no dependency on the machine.
+
+### Execution
+
+* One ARM instruction is one CPU cycle plus bus wait states.
+* A field is `12_500_000 / 60 = 208_333` cycles (`CYCLES_PER_FRAME`).
+* Every instruction calls `Bus::tick(1)`, which advances CLIO timers and the
+  DSP sample clock.
+* `run_frame` also honours CLIO reset requests and IRQ/FIQ lines.
+* After each field the MADAM VDL walker renders the framebuffer and the DSP DAC
+  samples are drained into the audio queue.
+
+### Memory map
+
+| Range | Device |
+|---|---|
+| `0x00000000..0x00300000` | 2 MiB DRAM + 1 MiB VRAM |
+| `0x03000000..0x030FFFFF` | BIOS ROM (overlayed at 0 until a DRAM write) |
+| `0x03100000..0x031FFFFF` | NVRAM window (`+0x40000`), diagnostic port |
+| `0x03200000..0x032FFFFF` | SPORT controller ports |
+| `0x03300000..0x033007FF` | MADAM registers |
+| `0x03400000..0x034FFFFF` | CLIO; XBUS CD-ROM at `+0x500..0x600` |
+| `0x06000000..0x060FFFFF` | ANVIL ROM alias |
+
+The ARM60 is big-endian (BE-32); all multi-byte memory accesses use big-endian
+byte order. While the ROM overlay is active, reads below `0x03000000` return
+ROM; the first write to DRAM disables the overlay, matching the 3DO boot
+sequence.
+
+## Devices
+
+### CPU (`replay3do-cpu`)
+
+ARMv3 integer instruction set: data processing with shifts, multiplies (32 and
+64 bit), swaps, halfword/signed transfers, single and block transfers,
+branches, MRS/MSR, SWI and the seven ARM exceptions with banked registers
+(including FIQ `r8-r12` banking). Coprocessor instructions raise the undefined
+exception. PC reads apply the ARM pipeline offset (+8). Diagnostics counters
+track undefined and coprocessor encodings.
+
+### MADAM (`replay3do-madam`)
+
+* 2048-register window, PLUT, framebuffer (ARGB8888, max 1024x480).
+* VDL walking with 16 bpp direct and 8 bpp CLUT line rendering.
+* CEL engine: walks the CCoB list, blits unscaled 1/2/4/6/8/16 bpp cels with
+  PLUT lookup, clipping and skip/last flags. Scaled/rotated/surface cels are
+  counted as unsupported.
+
+### CLIO (`replay3do-clio`)
+
+* 64 KiB register window.
+* Two interrupt pending/mask pairs; IRQ from pair 1, FIQ from pair 0.
+* Eight down-counters with reload and interrupt.
+* DSP window routing (data/instruction memory, semaphore, start/stop, reset).
+
+### DSP (`replay3do-dsp`)
+
+Instruction/data memory, DAC registers, a 44.1 kHz stereo sample FIFO and
+sample timing. The instruction interpreter currently executes NOPs and counts
+all other instructions; it never pretends an unsupported instruction ran.
+
+### CD-ROM (`replay3do-core::cdrom`)
+
+XBUS FIFO interface with a SCSI-style command subset: TEST UNIT READY,
+REQUEST SENSE, INQUIRY, READ(6), READ(10), READ CAPACITY, READ TOC, START STOP
+UNIT and PREVENT/ALLOW. Unsupported commands set an illegal-request sense key
+and are counted.
+
+### Media (`replay3do-media`)
+
+`DiscBackend` trait with CUE/BIN, ISO and ZMD implementations. `MediaManager`
+owns all known discs, the inserted disc and the swap policy. ZMD support uses
+the `zmd-core` crate. CHD has a feature stub only.
+
+### Save states (`replay3do-core::savestate`)
+
+`R3DOS` magic + format version + bincode payload containing CPU, RAM, NVRAM,
+MADAM, CLIO/DSP, overlay flag, media paths/index, swap policy and frame count.
+Media is stored by path and reopened on load; disc data is never embedded.
+
+## Front ends
+
+* **CLI** - `run`, `inspect`, `screenshot`, `benchmark`, `debug`, `verify`,
+  `mcp`; JSON output, exit codes (0/1/2/3) and wall-clock timeouts.
+* **MCP** - newline-delimited JSON-RPC over stdio, 20 tools, path sandboxing,
+  bounded frame runs and memory reads, debug-only memory writes.
+* **libretro** - full core lifecycle, video/audio/input callbacks, save states,
+  memory interface, disk control (basic and extended), core options and BIOS
+  search in the system directory.
+* **GUI** - minifb window, in-window disc browser, keyboard input, pause,
+  reset, disc swap, save/load state and volume setting. No audio output or
+  gamepad backend yet.

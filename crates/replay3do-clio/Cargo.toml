@@ -1,0 +1,12 @@
+[package]
+name = "replay3do-clio"
+description = "CLIO peripheral controller, interrupts, timers and DSP interface for RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+replay3do-dsp.workspace = true
+serde.workspace = true

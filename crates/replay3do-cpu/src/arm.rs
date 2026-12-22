@@ -1,0 +1,1128 @@
+//! ARM60 (ARMv3) interpreter for the 3DO.
+//!
+//! The 3DO uses an ARM60 in big-endian (BE-32) configuration without Thumb.
+//! This interpreter implements the ARMv3 integer instruction set (data
+//! processing, multiplies, swaps, halfword/signed transfers, single and block
+//! transfers, branches, MRS/MSR, SWI and exceptions). Coprocessor instructions
+//! are not implemented and raise the undefined exception, which is the
+//! architecturally correct behaviour for an ARM60 without coprocessors.
+//!
+//! Unimplemented or unexpected encodings are counted in [`CpuStats`] so they
+//! are never silently treated as success.
+
+use serde::{Deserialize, Serialize};
+
+use crate::bus::Bus;
+
+pub const FLAG_N: u32 = 1 << 31;
+pub const FLAG_Z: u32 = 1 << 30;
+pub const FLAG_C: u32 = 1 << 29;
+pub const FLAG_V: u32 = 1 << 28;
+pub const FLAG_I: u32 = 1 << 7;
+pub const FLAG_F: u32 = 1 << 6;
+pub const FLAG_T: u32 = 1 << 5;
+
+pub const MODE_USER_BITS: u32 = 0x10;
+pub const MODE_FIQ_BITS: u32 = 0x11;
+pub const MODE_IRQ_BITS: u32 = 0x12;
+pub const MODE_SUPERVISOR_BITS: u32 = 0x13;
+pub const MODE_ABORT_BITS: u32 = 0x17;
+pub const MODE_UNDEFINED_BITS: u32 = 0x1B;
+pub const MODE_SYSTEM_BITS: u32 = 0x1F;
+
+pub const VECTOR_RESET: u32 = 0x00;
+pub const VECTOR_UNDEFINED: u32 = 0x04;
+pub const VECTOR_SWI: u32 = 0x08;
+pub const VECTOR_PREFETCH_ABORT: u32 = 0x0C;
+pub const VECTOR_DATA_ABORT: u32 = 0x10;
+pub const VECTOR_IRQ: u32 = 0x18;
+pub const VECTOR_FIQ: u32 = 0x1C;
+
+/// ARM operating modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    User,
+    Fiq,
+    Irq,
+    Supervisor,
+    Abort,
+    Undefined,
+    System,
+}
+
+impl Mode {
+    pub fn bits(self) -> u32 {
+        match self {
+            Mode::User => MODE_USER_BITS,
+            Mode::Fiq => MODE_FIQ_BITS,
+            Mode::Irq => MODE_IRQ_BITS,
+            Mode::Supervisor => MODE_SUPERVISOR_BITS,
+            Mode::Abort => MODE_ABORT_BITS,
+            Mode::Undefined => MODE_UNDEFINED_BITS,
+            Mode::System => MODE_SYSTEM_BITS,
+        }
+    }
+
+    pub fn from_bits(bits: u32) -> Mode {
+        match bits & 0x1F {
+            MODE_FIQ_BITS => Mode::Fiq,
+            MODE_IRQ_BITS => Mode::Irq,
+            MODE_SUPERVISOR_BITS => Mode::Supervisor,
+            MODE_ABORT_BITS => Mode::Abort,
+            MODE_UNDEFINED_BITS => Mode::Undefined,
+            MODE_SYSTEM_BITS => Mode::System,
+            _ => Mode::User,
+        }
+    }
+
+    /// Register bank index. User and System share one bank.
+    pub fn bank(self) -> usize {
+        match self {
+            Mode::User | Mode::System => 0,
+            Mode::Fiq => 1,
+            Mode::Irq => 2,
+            Mode::Supervisor => 3,
+            Mode::Abort => 4,
+            Mode::Undefined => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::User => "usr",
+            Mode::Fiq => "fiq",
+            Mode::Irq => "irq",
+            Mode::Supervisor => "svc",
+            Mode::Abort => "abt",
+            Mode::Undefined => "und",
+            Mode::System => "sys",
+        }
+    }
+}
+
+/// Diagnostics counters. Nothing is silently ignored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CpuStats {
+    pub instructions: u64,
+    pub undefined: u64,
+    pub coprocessor: u64,
+    pub unaligned: u64,
+    pub last_undefined: u32,
+    pub branch_exchanges: u64,
+}
+
+/// Result of a single [`Arm60::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepResult {
+    Executed,
+    Halted,
+}
+
+/// ARM60 register file and interpreter state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Arm60 {
+    pub r: [u32; 16],
+    pub cpsr: u32,
+    pub spsr: u32,
+    pub mode: Mode,
+    bank_r13: [u32; 6],
+    bank_r14: [u32; 6],
+    bank_spsr: [u32; 6],
+    fiq_r8_12: [u32; 5],
+    user_r8_12: [u32; 5],
+    pub cycles: u64,
+    pub halted: bool,
+    pub irq_line: bool,
+    pub fiq_line: bool,
+    pub stats: CpuStats,
+    #[serde(skip)]
+    branched: bool,
+    #[serde(skip)]
+    pub last_pc: u32,
+}
+
+impl Default for Arm60 {
+    fn default() -> Self {
+        let mut cpu = Self {
+            r: [0; 16],
+            cpsr: 0,
+            spsr: 0,
+            mode: Mode::Supervisor,
+            bank_r13: [0; 6],
+            bank_r14: [0; 6],
+            bank_spsr: [0; 6],
+            fiq_r8_12: [0; 5],
+            user_r8_12: [0; 5],
+            cycles: 0,
+            halted: false,
+            irq_line: false,
+            fiq_line: false,
+            stats: CpuStats::default(),
+            branched: false,
+            last_pc: 0,
+        };
+        cpu.reset();
+        cpu
+    }
+}
+
+impl Arm60 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Power-on reset: supervisor mode, interrupts masked, PC at the reset
+    /// vector (which the 3DO maps to the BIOS ROM overlay).
+    pub fn reset(&mut self) {
+        self.r = [0; 16];
+        self.bank_r13 = [0; 6];
+        self.bank_r14 = [0; 6];
+        self.bank_spsr = [0; 6];
+        self.fiq_r8_12 = [0; 5];
+        self.user_r8_12 = [0; 5];
+        self.mode = Mode::Supervisor;
+        self.cpsr = MODE_SUPERVISOR_BITS | FLAG_I | FLAG_F;
+        self.spsr = 0;
+        self.cycles = 0;
+        self.halted = false;
+        self.irq_line = false;
+        self.fiq_line = false;
+        self.stats = CpuStats::default();
+        self.branched = false;
+        self.last_pc = 0;
+    }
+
+    #[inline]
+    pub fn pc(&self) -> u32 {
+        self.r[15]
+    }
+
+    #[inline]
+    fn flag(&self, mask: u32) -> bool {
+        self.cpsr & mask != 0
+    }
+
+    #[inline]
+    fn carry(&self) -> bool {
+        self.flag(FLAG_C)
+    }
+
+    #[inline]
+    fn set_nz(&mut self, value: u32) {
+        self.cpsr &= !(FLAG_N | FLAG_Z);
+        if value & 0x8000_0000 != 0 {
+            self.cpsr |= FLAG_N;
+        }
+        if value == 0 {
+            self.cpsr |= FLAG_Z;
+        }
+    }
+
+    #[inline]
+    fn set_c(&mut self, c: bool) {
+        if c {
+            self.cpsr |= FLAG_C;
+        } else {
+            self.cpsr &= !FLAG_C;
+        }
+    }
+
+    /// Read a register with ARM PC pipelining (PC reads as instruction + 8).
+    #[inline]
+    pub fn reg(&self, i: usize) -> u32 {
+        if i == 15 {
+            self.r[15].wrapping_add(8)
+        } else {
+            self.r[i]
+        }
+    }
+
+    #[inline]
+    fn set_reg(&mut self, i: usize, value: u32) {
+        if i == 15 {
+            self.r[15] = value;
+            self.branched = true;
+        } else {
+            self.r[i] = value;
+        }
+    }
+
+    fn switch_mode(&mut self, new_mode: Mode) {
+        if new_mode == self.mode {
+            return;
+        }
+        let old = self.mode.bank();
+        let new = new_mode.bank();
+        self.bank_r13[old] = self.r[13];
+        self.bank_r14[old] = self.r[14];
+        self.bank_spsr[old] = self.spsr;
+        if self.mode == Mode::Fiq {
+            self.fiq_r8_12.copy_from_slice(&self.r[8..13]);
+            self.r[8..13].copy_from_slice(&self.user_r8_12);
+        }
+        self.mode = new_mode;
+        if new_mode == Mode::Fiq {
+            self.user_r8_12.copy_from_slice(&self.r[8..13]);
+            self.r[8..13].copy_from_slice(&self.fiq_r8_12);
+        }
+        self.r[13] = self.bank_r13[new];
+        self.r[14] = self.bank_r14[new];
+        self.spsr = self.bank_spsr[new];
+        self.cpsr = (self.cpsr & !0x1F) | new_mode.bits();
+    }
+
+    fn write_cpsr(&mut self, value: u32, mask: u32) {
+        let new_mode = Mode::from_bits(value);
+        if mask & 0x1F != 0 && self.mode != Mode::User && new_mode != self.mode {
+            self.switch_mode(new_mode);
+        }
+        let mut new_cpsr = (self.cpsr & !mask) | (value & mask);
+        new_cpsr = (new_cpsr & !0x1F) | self.mode.bits();
+        self.cpsr = new_cpsr;
+    }
+
+    fn restore_cpsr(&mut self, value: u32) {
+        self.write_cpsr(value, 0xFFFF_FFFF);
+    }
+
+    fn user_reg(&self, i: usize) -> u32 {
+        match i {
+            8..=12 => {
+                if self.mode == Mode::Fiq {
+                    self.user_r8_12[i - 8]
+                } else {
+                    self.r[i]
+                }
+            }
+            13 => self.bank_r13[0],
+            14 => self.bank_r14[0],
+            _ => self.r[i],
+        }
+    }
+
+    fn set_user_reg(&mut self, i: usize, value: u32) {
+        match i {
+            8..=12 => {
+                if self.mode == Mode::Fiq {
+                    self.user_r8_12[i - 8] = value;
+                } else {
+                    self.r[i] = value;
+                }
+            }
+            13 => self.bank_r13[0] = value,
+            14 => self.bank_r14[0] = value,
+            _ => self.r[i] = value,
+        }
+    }
+
+    fn enter_exception(&mut self, vector: u32, mode: Mode, return_offset: u32) {
+        let spsr = self.cpsr;
+        self.switch_mode(mode);
+        self.spsr = spsr;
+        self.bank_spsr[mode.bank()] = spsr;
+        self.cpsr = (self.cpsr & !0x1F) | mode.bits();
+        self.cpsr |= FLAG_I | FLAG_F;
+        self.cpsr &= !FLAG_T;
+        self.r[14] = self.r[15].wrapping_add(return_offset);
+        self.r[15] = vector;
+        self.branched = true;
+    }
+
+    /// Execute one instruction.
+    pub fn step<B: Bus>(&mut self, bus: &mut B) -> StepResult {
+        if self.halted {
+            return StepResult::Halted;
+        }
+        if self.fiq_line && !self.flag(FLAG_F) {
+            self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4);
+            self.cycles += 1;
+            bus.tick(1);
+            return StepResult::Executed;
+        }
+        if self.irq_line && !self.flag(FLAG_I) {
+            self.enter_exception(VECTOR_IRQ, Mode::Irq, 4);
+            self.cycles += 1;
+            bus.tick(1);
+            return StepResult::Executed;
+        }
+        let pc = self.r[15];
+        let insn = bus.fetch32(pc & !3);
+        self.last_pc = pc;
+        self.branched = false;
+        self.execute(bus, insn);
+        if !self.branched {
+            self.r[15] = pc.wrapping_add(4);
+        }
+        self.cycles += 1;
+        self.stats.instructions += 1;
+        bus.tick(1);
+        StepResult::Executed
+    }
+
+    /// Execute `count` instructions (or until halted).
+    pub fn run<B: Bus>(&mut self, bus: &mut B, count: u64) -> u64 {
+        let mut done = 0;
+        while done < count {
+            if self.step(bus) == StepResult::Halted {
+                break;
+            }
+            done += 1;
+        }
+        done
+    }
+
+    #[inline]
+    fn cond(cond: u32, cpsr: u32) -> bool {
+        let n = cpsr & FLAG_N != 0;
+        let z = cpsr & FLAG_Z != 0;
+        let c = cpsr & FLAG_C != 0;
+        let v = cpsr & FLAG_V != 0;
+        match cond {
+            0x0 => z,
+            0x1 => !z,
+            0x2 => c,
+            0x3 => !c,
+            0x4 => n,
+            0x5 => !n,
+            0x6 => v,
+            0x7 => !v,
+            0x8 => c && !z,
+            0x9 => !c || z,
+            0xA => n == v,
+            0xB => n != v,
+            0xC => !z && n == v,
+            0xD => z || n != v,
+            0xE => true,
+            _ => false,
+        }
+    }
+
+    fn execute<B: Bus>(&mut self, bus: &mut B, insn: u32) {
+        let cond = insn >> 28;
+        if !Self::cond(cond, self.cpsr) {
+            return;
+        }
+        match (insn >> 26) & 0x3 {
+            0b00 => {
+                if self.try_mrs_msr(insn) {
+                    // handled
+                } else if insn & 0x0FC0_00F0 == 0x0000_0090 {
+                    self.mul(insn);
+                } else if insn & 0x0F80_00F0 == 0x0080_0090 {
+                    self.mul_long(insn);
+                } else if insn & 0x0FB0_0FF0 == 0x0100_0090 {
+                    self.swap(bus, insn);
+                } else if insn & 0x0E00_0090 == 0x0000_0090 && (insn >> 5) & 3 != 0 {
+                    self.halfword_transfer(bus, insn);
+                } else {
+                    self.data_processing(bus, insn);
+                }
+            }
+            0b01 => self.single_transfer(bus, insn),
+            0b10 => {
+                if insn & (1 << 25) != 0 {
+                    self.branch(insn);
+                } else {
+                    self.block_transfer(bus, insn);
+                }
+            }
+            _ => {
+                if insn & 0x0F00_0000 == 0x0F00_0000 {
+                    self.enter_exception(VECTOR_SWI, Mode::Supervisor, 4);
+                } else {
+                    self.stats.coprocessor += 1;
+                    self.stats.last_undefined = insn;
+                    self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4);
+                }
+            }
+        }
+    }
+
+    fn shift_imm(&self, value: u32, ty: u32, amount: u32, carry_in: bool) -> (u32, bool) {
+        match ty {
+            0 => match amount {
+                0 => (value, carry_in),
+                a if a < 32 => (value << a, (value >> (32 - a)) & 1 != 0),
+                32 => (0, value & 1 != 0),
+                _ => (0, false),
+            },
+            1 => match amount {
+                0 | 32 => (0, value & 0x8000_0000 != 0),
+                a if a < 32 => (value >> a, (value >> (a - 1)) & 1 != 0),
+                _ => (0, false),
+            },
+            2 => match amount {
+                0 | 32 => {
+                    let sign = value & 0x8000_0000 != 0;
+                    (if sign { u32::MAX } else { 0 }, sign)
+                }
+                a if a < 32 => {
+                    let v = ((value as i32) >> a) as u32;
+                    (v, (value >> (a - 1)) & 1 != 0)
+                }
+                _ => {
+                    let sign = value & 0x8000_0000 != 0;
+                    (if sign { u32::MAX } else { 0 }, sign)
+                }
+            },
+            _ => match amount {
+                0 => {
+                    // RRX
+                    (value >> 1 | (carry_in as u32) << 31, value & 1 != 0)
+                }
+                a => {
+                    let r = value.rotate_right(a & 31);
+                    (r, r & 0x8000_0000 != 0)
+                }
+            },
+        }
+    }
+
+    fn shift_reg(&self, value: u32, ty: u32, amount: u32, carry_in: bool) -> (u32, bool) {
+        if amount == 0 {
+            return (value, carry_in);
+        }
+        match ty {
+            0 => match amount {
+                a if a < 32 => (value << a, (value >> (32 - a)) & 1 != 0),
+                32 => (0, value & 1 != 0),
+                _ => (0, false),
+            },
+            1 => match amount {
+                a if a < 32 => (value >> a, (value >> (a - 1)) & 1 != 0),
+                32 => (0, value & 0x8000_0000 != 0),
+                _ => (0, false),
+            },
+            2 => match amount {
+                a if a < 32 => (((value as i32) >> a) as u32, (value >> (a - 1)) & 1 != 0),
+                _ => {
+                    let sign = value & 0x8000_0000 != 0;
+                    (if sign { u32::MAX } else { 0 }, sign)
+                }
+            },
+            _ => match amount & 31 {
+                0 => (value, value & 0x8000_0000 != 0),
+                a => {
+                    let r = value.rotate_right(a);
+                    (r, r & 0x8000_0000 != 0)
+                }
+            },
+        }
+    }
+
+    fn operand2(&self, insn: u32) -> (u32, Option<bool>) {
+        let carry_in = self.carry();
+        if insn & (1 << 25) != 0 {
+            let imm = insn & 0xFF;
+            let rot = ((insn >> 8) & 0xF) * 2;
+            let value = imm.rotate_right(rot);
+            let carry = if rot == 0 {
+                carry_in
+            } else {
+                value & 0x8000_0000 != 0
+            };
+            (value, Some(carry))
+        } else {
+            let rm = (insn & 0xF) as usize;
+            let value = self.reg(rm);
+            let ty = (insn >> 5) & 3;
+            if insn & (1 << 4) != 0 {
+                let rs = ((insn >> 8) & 0xF) as usize;
+                let amount = self.reg(rs) & 0xFF;
+                let (v, c) = self.shift_reg(value, ty, amount, carry_in);
+                (v, Some(c))
+            } else {
+                let amount = (insn >> 7) & 0x1F;
+                let (v, c) = self.shift_imm(value, ty, amount, carry_in);
+                (v, Some(c))
+            }
+        }
+    }
+
+    fn data_processing<B: Bus>(&mut self, _bus: &mut B, insn: u32) {
+        let opcode = (insn >> 21) & 0xF;
+        let s = insn & (1 << 20) != 0;
+        let rn = ((insn >> 16) & 0xF) as usize;
+        let rd = ((insn >> 12) & 0xF) as usize;
+        let (op2, shifter_carry) = self.operand2(insn);
+        let a = self.reg(rn);
+        let carry = self.carry() as u32;
+
+        let test_only = matches!(opcode, 0x8..=0xB);
+        let write = !test_only;
+        let mut result = 0u32;
+        let mut set_flags = s || test_only;
+        let mut logical = false;
+
+        match opcode {
+            0x0 => {
+                result = a & op2;
+                logical = true;
+            }
+            0x1 => {
+                result = a ^ op2;
+                logical = true;
+            }
+            0x2 => {
+                let (r, c, v) = sub_with_carry(a, op2, true);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x3 => {
+                let (r, c, v) = sub_with_carry(op2, a, true);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x4 => {
+                let (r, c, v) = add_with_carry(a, op2, false);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x5 => {
+                let (r, c, v) = add_with_carry(a, op2, carry != 0);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x6 => {
+                let (r, c, v) = sub_with_carry(a, op2, carry == 0);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x7 => {
+                let (r, c, v) = sub_with_carry(op2, a, carry == 0);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0x8 => {
+                result = a & op2;
+                logical = true;
+            }
+            0x9 => {
+                result = a ^ op2;
+                logical = true;
+            }
+            0xA => {
+                let (r, c, v) = sub_with_carry(a, op2, true);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0xB => {
+                let (r, c, v) = add_with_carry(a, op2, false);
+                result = r;
+                self.set_c(c);
+                self.cpsr = (self.cpsr & !FLAG_V) | if v { FLAG_V } else { 0 };
+            }
+            0xC => {
+                result = a | op2;
+                logical = true;
+            }
+            0xD => {
+                result = op2;
+                logical = true;
+            }
+            0xE => {
+                result = a & !op2;
+                logical = true;
+            }
+            _ => {
+                result = !op2;
+                logical = true;
+            }
+        }
+
+        if logical {
+            if let Some(c) = shifter_carry {
+                if set_flags {
+                    self.set_c(c);
+                }
+            }
+        }
+        if set_flags {
+            self.set_nz(result);
+        }
+
+        if write {
+            if rd == 15 && s {
+                self.restore_cpsr(self.spsr);
+                self.r[15] = result;
+                self.branched = true;
+            } else {
+                self.set_reg(rd, result);
+            }
+        }
+        let _ = &mut set_flags;
+    }
+
+    fn mul(&mut self, insn: u32) {
+        let s = insn & (1 << 20) != 0;
+        let rd = ((insn >> 16) & 0xF) as usize;
+        let rs = ((insn >> 8) & 0xF) as usize;
+        let rm = (insn & 0xF) as usize;
+        let acc = if insn & (1 << 21) != 0 {
+            self.reg(rd)
+        } else {
+            0
+        };
+        let result = self.reg(rm).wrapping_mul(self.reg(rs)).wrapping_add(acc);
+        self.set_reg(rd, result);
+        if s {
+            self.set_nz(result);
+        }
+    }
+
+    fn mul_long(&mut self, insn: u32) {
+        let s = insn & (1 << 20) != 0;
+        let signed = insn & (1 << 22) != 0;
+        let accumulate = insn & (1 << 21) != 0;
+        let rd_hi = ((insn >> 16) & 0xF) as usize;
+        let rd_lo = ((insn >> 12) & 0xF) as usize;
+        let rs = ((insn >> 8) & 0xF) as usize;
+        let rm = (insn & 0xF) as usize;
+        let acc: u64 = if accumulate {
+            ((self.reg(rd_hi) as u64) << 32) | self.reg(rd_lo) as u64
+        } else {
+            0
+        };
+        let result: u64 = if signed {
+            ((self.reg(rm) as i32 as i64) * (self.reg(rs) as i32 as i64)) as u64
+        } else {
+            (self.reg(rm) as u64) * (self.reg(rs) as u64)
+        }
+        .wrapping_add(acc);
+        self.r[rd_hi] = (result >> 32) as u32;
+        self.r[rd_lo] = result as u32;
+        if s {
+            self.cpsr &= !(FLAG_N | FLAG_Z);
+            if result & (1 << 63) != 0 {
+                self.cpsr |= FLAG_N;
+            }
+            if result == 0 {
+                self.cpsr |= FLAG_Z;
+            }
+        }
+    }
+
+    fn swap<B: Bus>(&mut self, bus: &mut B, insn: u32) {
+        let byte = insn & (1 << 22) != 0;
+        let rn = ((insn >> 16) & 0xF) as usize;
+        let rd = ((insn >> 12) & 0xF) as usize;
+        let rm = (insn & 0xF) as usize;
+        let addr = self.reg(rn);
+        if byte {
+            let data = bus.read8(addr);
+            bus.write8(addr, self.reg(rm) & 0xFF);
+            self.set_reg(rd, data & 0xFF);
+        } else {
+            let aligned = addr & !3;
+            let data = bus.read32(aligned);
+            bus.write32(aligned, self.reg(rm));
+            self.set_reg(rd, data);
+        }
+    }
+
+    fn halfword_transfer<B: Bus>(&mut self, bus: &mut B, insn: u32) {
+        let pre = insn & (1 << 24) != 0;
+        let up = insn & (1 << 23) != 0;
+        let immediate = insn & (1 << 22) != 0;
+        let writeback = insn & (1 << 21) != 0;
+        let load = insn & (1 << 20) != 0;
+        let rn = ((insn >> 16) & 0xF) as usize;
+        let rd = ((insn >> 12) & 0xF) as usize;
+        let op = (insn >> 5) & 3; // 1 = H, 2 = SB, 3 = SH
+        let offset = if immediate {
+            ((insn >> 4) & 0xF0) | (insn & 0xF)
+        } else {
+            self.reg((insn & 0xF) as usize)
+        };
+        let base = self.reg(rn);
+        let address = if pre {
+            if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            }
+        } else {
+            base
+        };
+
+        if load {
+            let value = match op {
+                1 => bus.read16(address) & 0xFFFF,
+                2 => {
+                    let b = bus.read8(address) & 0xFF;
+                    ((b as i32) << 24 >> 24) as u32
+                }
+                _ => {
+                    let h = bus.read16(address) & 0xFFFF;
+                    ((h as i32) << 16 >> 16) as u32
+                }
+            };
+            self.set_reg(rd, value);
+        } else {
+            bus.write16(address, self.reg(rd) & 0xFFFF);
+        }
+        if !pre || writeback {
+            let new_base = if up {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            };
+            self.set_reg(rn, new_base);
+        }
+    }
+
+    fn single_transfer<B: Bus>(&mut self, bus: &mut B, insn: u32) {
+        let pre = insn & (1 << 24) != 0;
+        let up = insn & (1 << 23) != 0;
+        let byte = insn & (1 << 22) != 0;
+        let writeback = insn & (1 << 21) != 0;
+        let load = insn & (1 << 20) != 0;
+        let rn = ((insn >> 16) & 0xF) as usize;
+        let rd = ((insn >> 12) & 0xF) as usize;
+        let offset = if insn & (1 << 25) != 0 {
+            let rm = (insn & 0xF) as usize;
+            let ty = (insn >> 5) & 3;
+            let amount = (insn >> 7) & 0x1F;
+            self.shift_imm(self.reg(rm), ty, amount, self.carry()).0
+        } else {
+            insn & 0xFFF
+        };
+        let base = self.reg(rn);
+        let offset_addr = if up {
+            base.wrapping_add(offset)
+        } else {
+            base.wrapping_sub(offset)
+        };
+        let address = if pre { offset_addr } else { base };
+
+        if load {
+            let value = if byte {
+                bus.read8(address) & 0xFF
+            } else {
+                let aligned = address & !3;
+                let word = bus.read32(aligned);
+                if address & 3 != 0 {
+                    self.stats.unaligned += 1;
+                }
+                word.rotate_right((address & 3) * 8)
+            };
+            self.set_reg(rd, value);
+        } else if byte {
+            bus.write8(address, self.reg(rd) & 0xFF);
+        } else {
+            if address & 3 != 0 {
+                self.stats.unaligned += 1;
+            }
+            bus.write32(address & !3, self.reg(rd));
+        }
+        if !pre || writeback {
+            self.set_reg(rn, offset_addr);
+        }
+    }
+
+    fn block_transfer<B: Bus>(&mut self, bus: &mut B, insn: u32) {
+        let pre = insn & (1 << 24) != 0;
+        let up = insn & (1 << 23) != 0;
+        let user_bank = insn & (1 << 22) != 0;
+        let writeback = insn & (1 << 21) != 0;
+        let load = insn & (1 << 20) != 0;
+        let rn = ((insn >> 16) & 0xF) as usize;
+        let list = insn & 0xFFFF;
+        let count = list.count_ones();
+
+        if list == 0 {
+            // ARMv3 quirk: an empty list transfers PC and the base register.
+            self.stats.undefined += 1;
+            self.stats.last_undefined = insn;
+            return;
+        }
+
+        let base = self.reg(rn);
+        let mut addr = if up {
+            if pre {
+                base.wrapping_add(4)
+            } else {
+                base
+            }
+        } else if pre {
+            base.wrapping_sub(count * 4)
+        } else {
+            base.wrapping_sub((count - 1) * 4)
+        };
+
+        let return_from_exception = load && user_bank && list & (1 << 15) != 0;
+
+        for i in 0..16 {
+            if list & (1 << i) == 0 {
+                continue;
+            }
+            if load {
+                let value = bus.read32(addr);
+                if user_bank && !return_from_exception {
+                    self.set_user_reg(i, value);
+                } else {
+                    self.set_reg(i, value);
+                }
+            } else {
+                let value = if user_bank {
+                    self.user_reg(i)
+                } else {
+                    self.reg(i)
+                };
+                bus.write32(addr, value);
+            }
+            addr = addr.wrapping_add(4);
+        }
+
+        if writeback {
+            let new_base = if up {
+                base.wrapping_add(count * 4)
+            } else {
+                base.wrapping_sub(count * 4)
+            };
+            // ARM: when the base is in the list, LDM keeps the loaded value.
+            if !(load && list & (1 << rn) != 0) {
+                self.set_reg(rn, new_base);
+            }
+        }
+        if return_from_exception {
+            self.restore_cpsr(self.spsr);
+            self.branched = true;
+        }
+    }
+
+    fn branch(&mut self, insn: u32) {
+        let link = insn & (1 << 24) != 0;
+        let mut offset = ((insn & 0x00FF_FFFF) << 2) as i32;
+        if offset & 0x0200_0000 != 0 {
+            offset -= 0x0400_0000;
+        }
+        let target = self.r[15].wrapping_add(8).wrapping_add(offset as u32);
+        if link {
+            self.r[14] = self.r[15].wrapping_add(4);
+        }
+        self.set_reg(15, target);
+    }
+
+    /// Execute a MRS/MSR instruction if the encoding matches.
+    fn try_mrs_msr(&mut self, insn: u32) -> bool {
+        if insn & 0x0FBF_0FFF == 0x010F_0000 {
+            let rd = ((insn >> 12) & 0xF) as usize;
+            let spsr = insn & (1 << 22) != 0;
+            let value = if spsr { self.spsr } else { self.cpsr };
+            self.set_reg(rd, value);
+            return true;
+        }
+        let (is_msr, immediate) = if insn & 0x0FB0_FFF0 == 0x0120_F000 {
+            (true, false)
+        } else if insn & 0x0FB0_F000 == 0x0320_F000 {
+            (true, true)
+        } else {
+            (false, false)
+        };
+        if !is_msr {
+            return false;
+        }
+        let spsr = insn & (1 << 22) != 0;
+        let field_mask = (insn >> 16) & 0xF;
+        let mut mask = 0u32;
+        if field_mask & 1 != 0 {
+            mask |= 0x0000_00FF;
+        }
+        if field_mask & 2 != 0 {
+            mask |= 0x0000_FF00;
+        }
+        if field_mask & 4 != 0 {
+            mask |= 0x00FF_0000;
+        }
+        if field_mask & 8 != 0 {
+            mask |= 0xFF00_0000;
+        }
+        let value = if immediate {
+            let imm = insn & 0xFF;
+            let rot = ((insn >> 8) & 0xF) * 2;
+            imm.rotate_right(rot)
+        } else {
+            self.reg((insn & 0xF) as usize)
+        };
+        if spsr {
+            self.spsr = (self.spsr & !mask) | (value & mask);
+            self.bank_spsr[self.mode.bank()] = self.spsr;
+        } else {
+            self.write_cpsr(value, mask);
+        }
+        true
+    }
+}
+
+fn add_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool, bool) {
+    let c = carry as u32;
+    let sum = a as u64 + b as u64 + c as u64;
+    let result = sum as u32;
+    let carry_out = sum > u32::MAX as u64;
+    let overflow = ((a ^ result) & (b ^ result) & 0x8000_0000) != 0;
+    (result, carry_out, overflow)
+}
+
+fn sub_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool, bool) {
+    // a - b - !carry
+    let borrow = !carry;
+    let result = a.wrapping_sub(b).wrapping_sub(borrow as u32);
+    let carry_out = (a as u64) >= (b as u64 + borrow as u64);
+    let overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+    (result, carry_out, overflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::testbus::FlatBus;
+
+    fn bus_with(code: &[u32]) -> FlatBus {
+        let mut bus = FlatBus::new(0x10000);
+        for (i, insn) in code.iter().enumerate() {
+            bus.write_word(i as u32 * 4, *insn);
+        }
+        bus
+    }
+
+    #[test]
+    fn mov_add_sub_flags() {
+        // MOV r0, #5 ; ADD r1, r0, #3 ; SUBS r2, r1, #8 ; MOV r3, #0
+        let mut bus = bus_with(&[0xE3A0_0005, 0xE280_1003, 0xE251_2008, 0xE3A0_3000]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 4);
+        assert_eq!(cpu.r[0], 5);
+        assert_eq!(cpu.r[1], 8);
+        assert_eq!(cpu.r[2], 0);
+        assert!(cpu.cpsr & FLAG_Z != 0);
+        assert!(cpu.cpsr & FLAG_C != 0); // 8 - 8 does not borrow
+    }
+
+    #[test]
+    fn load_store_big_endian() {
+        // MOV r0,#0x1000 ; MOV r1,#0x12345678 ; STR r1,[r0] ; LDR r2,[r0]
+        let mut bus = bus_with(&[
+            0xE3A0_0A01, // mov r0,#0x1000 (rotated immediate 1 -> 0x400? no) use literal below
+        ]);
+        // Write explicit instructions instead.
+        bus.write_word(0, 0xE3A0_0B01); // MOV r0, #0x400
+        bus.write_word(4, 0xE59F_100C); // LDR r1, [pc, #12] -> 24
+        bus.write_word(8, 0xE580_1000); // STR r1, [r0]
+        bus.write_word(12, 0xE590_2000); // LDR r2, [r0]
+        bus.write_word(16, 0xEAFF_FFFE); // B .
+        bus.write_word(24, 0x1234_5678); // literal
+        let mut cpu = Arm60::new();
+        cpu.r[15] = 0;
+        cpu.run(&mut bus, 4);
+        assert_eq!(cpu.r[0], 0x400);
+        assert_eq!(cpu.r[2], 0x1234_5678);
+        // Big-endian byte order in memory.
+        assert_eq!(&bus.mem[0x400..0x404], &[0x12, 0x34, 0x56, 0x78]);
+    }
+
+    #[test]
+    fn block_transfer_roundtrip() {
+        // r0 = 0x800; r1..r3 = 1..3; STMIA r0!,{r1-r3}; r7 = 0x800; LDMIA r7,{r4-r6}
+        let mut bus = bus_with(&[
+            0xE3A0_0B02, // mov r0,#0x800
+            0xE3A0_1001, // mov r1,#1
+            0xE3A0_2002, // mov r2,#2
+            0xE3A0_3003, // mov r3,#3
+            0xE8A0_000E, // stmia r0!, {r1,r2,r3}
+            0xE3A0_7B02, // mov r7,#0x800
+            0xE897_0070, // ldmia r7, {r4,r5,r6}
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 7);
+        assert_eq!(cpu.r[0], 0x80C);
+        assert_eq!((cpu.r[4], cpu.r[5], cpu.r[6]), (1, 2, 3));
+    }
+
+    #[test]
+    fn branch_and_link() {
+        // BL at 0 -> target 8 (skips the instruction at 4), LR = 4
+        let mut bus = bus_with(&[0xEB00_0000, 0xE3A0_0001, 0xE3A0_1002]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 2);
+        assert_eq!(cpu.r[14], 4);
+        assert_eq!(cpu.r[15], 12);
+        assert_eq!(cpu.r[0], 0, "instruction at 4 must be skipped");
+        assert_eq!(cpu.r[1], 2);
+    }
+
+    #[test]
+    fn multiply_and_long_multiply() {
+        // r0=7; r1=6; MUL r2,r0,r1; UMULL r3,r4,r0,r1
+        let mut bus = bus_with(&[
+            0xE3A0_0007,
+            0xE3A0_1006,
+            0xE002_0190, // mul r2, r1, r0
+            0xE0A3_4190, // umull r4, r3, r0, r1  (rdhi=3, rdlo=4)
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 4);
+        assert_eq!(cpu.r[2], 42);
+        assert_eq!(cpu.r[3], 0);
+        assert_eq!(cpu.r[4], 42);
+    }
+
+    #[test]
+    fn swi_enters_supervisor() {
+        let mut bus = bus_with(&[0xEF00_0000]);
+        let mut cpu = Arm60::new();
+        // Start in user mode to check the exception.
+        cpu.cpsr = MODE_USER_BITS;
+        cpu.mode = Mode::User;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.r[15], VECTOR_SWI);
+        assert_eq!(cpu.r[14], 4);
+        assert!(cpu.cpsr & FLAG_I != 0);
+    }
+
+    #[test]
+    fn irq_and_return() {
+        // At 0x100: SUBS pc, lr, #4  (exception return)
+        let mut bus = FlatBus::new(0x10000);
+        bus.write_word(0x100, 0xE25E_F004); // subs pc, lr, #4
+        bus.write_word(VECTOR_IRQ, 0xEA00_0000); // b ...
+        let mut cpu = Arm60::new();
+        cpu.r[15] = 0x100;
+        cpu.irq_line = true;
+        cpu.cpsr &= !FLAG_I;
+        let before = cpu.cpsr;
+        cpu.step(&mut bus); // takes IRQ
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert_eq!(cpu.r[15], VECTOR_IRQ);
+        assert_eq!(cpu.r[14], 0x104);
+        // Point LR back at a return instruction and execute it.
+        cpu.r[14] = 0x104;
+        cpu.r[15] = 0x100;
+        cpu.irq_line = false;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Supervisor);
+        assert_eq!(cpu.cpsr & 0xFF, before & 0xFF);
+    }
+
+    #[test]
+    fn msr_mrs_roundtrip() {
+        // MSR cpsr_c, r0 ; MRS r1, cpsr ; with r0 = IRQ mode bits
+        let mut bus = bus_with(&[
+            0xE3A0_0012, // mov r0,#0x12 (irq mode) - in supervisor this switches mode
+            0xE129_F000, // msr cpsr_c, r0
+            0xE10F_1000, // mrs r1, cpsr
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 3);
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert_eq!(cpu.r[1] & 0x1F, MODE_IRQ_BITS);
+    }
+}
