@@ -34,7 +34,6 @@ while [ $# -gt 0 ]; do
 done
 
 LA=${LICENSE_ANALYZER:-license-analyzer}
-PINNED_VERSION=${LICENSE_ANALYZER_VERSION:-0.1.0}
 BASELINE=${LICENSE_BASELINE:-docs/license-analysis/baseline.json}
 CONTRACT=${LICENSE_CONTRACT:-license.contract.toml}
 mkdir -p "$OUT"
@@ -85,12 +84,18 @@ run_report() {
   fi
 }
 
-run_report scan 1 scan
-run_report dependencies 1 dependencies
+# The same contract path is used by every command so that their configuration
+# digests agree.
+CONTRACT_ARGS=()
+if [ -f "$CONTRACT" ]; then
+  CONTRACT_ARGS=(--contract "$CONTRACT")
+fi
+run_report scan 1 scan "${CONTRACT_ARGS[@]}"
+run_report dependencies 1 dependencies "${CONTRACT_ARGS[@]}"
 
 CHECK_ARGS=()
 if [ -f "$CONTRACT" ]; then
-  run_report check 2 check --contract "$CONTRACT"
+  run_report check 2 check "${CONTRACT_ARGS[@]}"
   CHECK_ARGS=(--check "$OUT/check.json")
 else
   echo "contract: $CONTRACT not found; check is NOT run (this is not a pass)"

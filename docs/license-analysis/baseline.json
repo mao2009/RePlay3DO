@@ -5,20 +5,20 @@
       "name": "license-analyzer",
       "version": "0.1.0",
       "schema_version": "1",
-      "commit": "30f6fe2283efc46d431e2c03cfeab5cf54c3f787",
+      "commit": "74d0f0f29b2ccb3e4a55ca4947d16e306b99c08c",
       "dirty": "false",
       "profile": "release",
-      "binary_sha256": "7f783b0e3a996a197dd080a119b2d25b858b8cbb5e96be744ccd00de6db9138a"
+      "binary_sha256": "07f4435a12f2209d153dbec580e6c15ff90f11a86fb487d28305980316c41086"
     },
     "source": {
-      "head": "184167d30a5c6bcb0d8c9c977d3eb8331e0a6471",
+      "head": "8b65b7d428775a4ee05a9db99c98aa03eb13fd8c",
       "repository": "https://github.com/mao2009/RePlay3DO.git",
       "prefix": ""
     },
     "config_digest": null,
     "sessions": {
-      "scan": "sha256:f99e2625ce351fc7c5b6640dd0a034331f0c6cc97cc95d91def4b798a08fc13c",
-      "dependencies": "sha256:a994d9e3d5bf10f6625be7ed218d98e920e2cf98c78ee5f0d154bf58e1148c44"
+      "scan": "sha256:b70d51f1e71735783c333374fe8632ee98e07eeb1fe5505b1df2c4497f6c4841",
+      "dependencies": "sha256:1adf1dbe41cc5327339b22ba577f34dc74ef924b30e50e0997fc980490190be9"
     }
   },
   "entries": [
@@ -212,10 +212,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:322a1b39f7bb1f701d85dd00ac41265a3d89855566c3491606beba3372df5a35",
+      "key": "dependencies:LIC024:sha256:d8e11b5609d0d6cc5301c51db44dba416c385ade14140ae53c225ecc53135e30",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:322a1b39f7bb1f701d85dd00ac41265a3d89855566c3491606beba3372df5a35",
+      "fingerprint": "sha256:d8e11b5609d0d6cc5301c51db44dba416c385ade14140ae53c225ecc53135e30",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-cli@0.1.0-alpha.1",
@@ -224,12 +224,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-cli@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cli/Cargo.toml",
+        "origin:path:crates/replay3do-cli/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-cli",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cli/Cargo.toml",
+        "origin": "path:crates/replay3do-cli/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -237,10 +237,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:b5ef2b6d99fe03f15032a3423e26a89131c6699b5bd44bd306a05f782ef56ea0",
+      "key": "dependencies:LIC024:sha256:fe3ba3c4d6dfa5bf4f82f94b47e5e4788c3ee398aa186523c71b3aae4189e39e",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:b5ef2b6d99fe03f15032a3423e26a89131c6699b5bd44bd306a05f782ef56ea0",
+      "fingerprint": "sha256:fe3ba3c4d6dfa5bf4f82f94b47e5e4788c3ee398aa186523c71b3aae4189e39e",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-clio@0.1.0-alpha.1",
@@ -249,12 +249,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-clio@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-clio/Cargo.toml",
+        "origin:path:crates/replay3do-clio/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-clio",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-clio/Cargo.toml",
+        "origin": "path:crates/replay3do-clio/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -262,10 +262,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:f9c0ae926701717a60a0696d837219e4c879b144c637a912157f9f705323a743",
+      "key": "dependencies:LIC024:sha256:9ce54a38d796662dae72ec7edb788501e1d59e4d498435c188298a54af5868e7",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:f9c0ae926701717a60a0696d837219e4c879b144c637a912157f9f705323a743",
+      "fingerprint": "sha256:9ce54a38d796662dae72ec7edb788501e1d59e4d498435c188298a54af5868e7",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-core@0.1.0-alpha.1",
@@ -274,12 +274,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-core@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-core/Cargo.toml",
+        "origin:path:crates/replay3do-core/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-core",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-core/Cargo.toml",
+        "origin": "path:crates/replay3do-core/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -287,10 +287,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:4025485bfb20a89970954608da3998bb4a390187176e454df9ede19b3e04f347",
+      "key": "dependencies:LIC024:sha256:e86882b3866665684662052fb976fbba784da73eec5000a33b642080f60d2fca",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:4025485bfb20a89970954608da3998bb4a390187176e454df9ede19b3e04f347",
+      "fingerprint": "sha256:e86882b3866665684662052fb976fbba784da73eec5000a33b642080f60d2fca",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-cpu@0.1.0-alpha.1",
@@ -299,12 +299,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-cpu@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cpu/Cargo.toml",
+        "origin:path:crates/replay3do-cpu/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-cpu",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cpu/Cargo.toml",
+        "origin": "path:crates/replay3do-cpu/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -312,10 +312,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:7210898ca84eab82c98321d2cce5529cd391253298de36d27cd63976a9692ff8",
+      "key": "dependencies:LIC024:sha256:23408592d5e91b76a7a3e52014e417804e2077de8fa936d086dff256884a652e",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:7210898ca84eab82c98321d2cce5529cd391253298de36d27cd63976a9692ff8",
+      "fingerprint": "sha256:23408592d5e91b76a7a3e52014e417804e2077de8fa936d086dff256884a652e",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-dsp@0.1.0-alpha.1",
@@ -324,12 +324,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-dsp@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-dsp/Cargo.toml",
+        "origin:path:crates/replay3do-dsp/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-dsp",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-dsp/Cargo.toml",
+        "origin": "path:crates/replay3do-dsp/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -337,10 +337,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:6beda55f03ce15ee3a626995c7f3d1361ec2e987823d33e4441f8e158e1f272b",
+      "key": "dependencies:LIC024:sha256:975cbd61370f1d9dae11ced928e3611b7a1f71561cf7fcbb325599e5f6960680",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:6beda55f03ce15ee3a626995c7f3d1361ec2e987823d33e4441f8e158e1f272b",
+      "fingerprint": "sha256:975cbd61370f1d9dae11ced928e3611b7a1f71561cf7fcbb325599e5f6960680",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-gui@0.1.0-alpha.1",
@@ -349,12 +349,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-gui@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-gui/Cargo.toml",
+        "origin:path:crates/replay3do-gui/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-gui",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-gui/Cargo.toml",
+        "origin": "path:crates/replay3do-gui/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -362,10 +362,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:357fdefdc793fc0cfb3e79bce8030696d63cd3063bd3e93d24c7e77fefe75553",
+      "key": "dependencies:LIC024:sha256:a125ff0e81b4941c773873036cf6a6b21267febd857920006625991d208e6ebf",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:357fdefdc793fc0cfb3e79bce8030696d63cd3063bd3e93d24c7e77fefe75553",
+      "fingerprint": "sha256:a125ff0e81b4941c773873036cf6a6b21267febd857920006625991d208e6ebf",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-libretro@0.1.0-alpha.1",
@@ -374,12 +374,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-libretro@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-libretro/Cargo.toml",
+        "origin:path:crates/replay3do-libretro/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-libretro",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-libretro/Cargo.toml",
+        "origin": "path:crates/replay3do-libretro/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -387,10 +387,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:2b77cd23ef0d891312e471544d1fca9ec306c011fe7328ef36117c51b33800a2",
+      "key": "dependencies:LIC024:sha256:6dbc356f587150907fbbb533e9eb1c053efe7e7807bb3df11eb89729ecf27a57",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:2b77cd23ef0d891312e471544d1fca9ec306c011fe7328ef36117c51b33800a2",
+      "fingerprint": "sha256:6dbc356f587150907fbbb533e9eb1c053efe7e7807bb3df11eb89729ecf27a57",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-madam@0.1.0-alpha.1",
@@ -399,12 +399,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-madam@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-madam/Cargo.toml",
+        "origin:path:crates/replay3do-madam/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-madam",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-madam/Cargo.toml",
+        "origin": "path:crates/replay3do-madam/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -412,10 +412,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:c53dfca0cc9433f8eb6ff27de682351d82e9cd28a30bb6c22d91af75716054da",
+      "key": "dependencies:LIC024:sha256:4994f95b5182eebd4b7ee449ea52a55fa4d0707beb90e3df0566d3076b3542cb",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:c53dfca0cc9433f8eb6ff27de682351d82e9cd28a30bb6c22d91af75716054da",
+      "fingerprint": "sha256:4994f95b5182eebd4b7ee449ea52a55fa4d0707beb90e3df0566d3076b3542cb",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-mcp@0.1.0-alpha.1",
@@ -424,12 +424,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-mcp@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-mcp/Cargo.toml",
+        "origin:path:crates/replay3do-mcp/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-mcp",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-mcp/Cargo.toml",
+        "origin": "path:crates/replay3do-mcp/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -437,10 +437,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:95a380294775971fbc2f6a02d7651e8eb1f9f80aa23598bc156a1aa08d26d9c6",
+      "key": "dependencies:LIC024:sha256:315ac6a1a84e2dadee8d38801835873c0cca27ede3eca083ad4505b2a307ae00",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:95a380294775971fbc2f6a02d7651e8eb1f9f80aa23598bc156a1aa08d26d9c6",
+      "fingerprint": "sha256:315ac6a1a84e2dadee8d38801835873c0cca27ede3eca083ad4505b2a307ae00",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-media@0.1.0-alpha.1",
@@ -449,12 +449,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-media@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-media/Cargo.toml",
+        "origin:path:crates/replay3do-media/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-media",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-media/Cargo.toml",
+        "origin": "path:crates/replay3do-media/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",
@@ -462,10 +462,10 @@
       "approval": "pending"
     },
     {
-      "key": "dependencies:LIC024:sha256:bbbd1b95ca24b5c5ad0cfcaa732652bed526aec2c6614cba08289acc8fb1b965",
+      "key": "dependencies:LIC024:sha256:5c75de1851c396e5dd2517aa5f602b8d6fc1472f4543f77596f6ed7fc26bf768",
       "report": "dependencies",
       "id": "LIC024",
-      "fingerprint": "sha256:bbbd1b95ca24b5c5ad0cfcaa732652bed526aec2c6614cba08289acc8fb1b965",
+      "fingerprint": "sha256:5c75de1851c396e5dd2517aa5f602b8d6fc1472f4543f77596f6ed7fc26bf768",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-test@0.1.0-alpha.1",
@@ -474,12 +474,12 @@
       "location": {},
       "evidence": [
         "package:replay3do-test@0.1.0-alpha.1",
-        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-test/Cargo.toml",
+        "origin:path:crates/replay3do-test/Cargo.toml",
         "license-expression:none"
       ],
       "package": {
         "name": "replay3do-test",
-        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-test/Cargo.toml",
+        "origin": "path:crates/replay3do-test/Cargo.toml",
         "version": "0.1.0-alpha.1"
       },
       "license_expression": "none",

@@ -141,10 +141,14 @@ def is_str_list(value):
     return isinstance(value, list) and all(is_str(item) for item in value)
 
 
-def load_json(path):
+def load_json(path, missing_ok=False):
     try:
         with open(path, "rb") as handle:
             raw = handle.read()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        die(f"{path}: cannot be read: file not found")
     except OSError as exc:
         die(f"{path}: cannot be read: {exc}")
     try:
@@ -611,7 +615,11 @@ def validate_baseline_entry(path, entry):
 
 
 def load_baseline(path):
-    doc = load_json(path)
+    doc = load_json(path, missing_ok=True)
+    if doc is None:
+        # No baseline yet: baseline mode can create one, and gate mode then
+        # reports every blocker as unbaselined (never as approved).
+        return empty_baseline()
     expect(isinstance(doc, dict), f"{path}: baseline is not an object")
     schema = doc.get("schema")
     if schema == LEGACY_BASELINE_SCHEMA:

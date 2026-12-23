@@ -272,6 +272,15 @@ class GateTest(unittest.TestCase):
         self.assertIn("absence of a contract is not a compliance pass", out)
         self.assertNotIn("PASS", out.splitlines()[-1])
 
+    def test_baseline_mode_creates_a_missing_baseline(self):
+        self.assertFalse(os.path.exists(self.baseline_path))
+        code, _ = self.run_mode("baseline", self.load())
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(self.baseline_path))
+        with open(self.baseline_path, encoding="utf-8") as handle:
+            baseline = json.load(handle)
+        self.assertEqual(baseline["schema"], gate.BASELINE_SCHEMA)
+
     def test_legacy_approval_is_not_carried_to_a_changed_finding(self):
         legacy = {
             "key": "LIC024:pkg",

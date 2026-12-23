@@ -819,8 +819,8 @@ after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
 
 | Item | Value |
 |---|---|
-| Analyzer | `license-analyzer` 0.1.0, commit `30f6fe2283efc46d431e2c03cfeab5cf54c3f787` (Draft PR `mao2009/license-analyzer-rs#6`) |
-| Binary SHA-256 | `7f783b0e3a996a197dd080a119b2d25b858b8cbb5e96be744ccd00de6db9138a` (release profile, clean tree) |
+| Analyzer | `license-analyzer` 0.1.0, commit `74d0f0f29b2ccb3e4a55ca4947d16e306b99c08c` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `07f4435a12f2209d153dbec580e6c15ff90f11a86fb487d28305980316c41086` (release profile, clean tree) |
 | Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
 | Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
 | Gate self-tests | `scripts/test_license_gate.py` (10 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
