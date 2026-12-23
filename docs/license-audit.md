@@ -968,6 +968,14 @@ broke early BIOS boot and was rejected. The root cause is still open.
   rejection test was added, the unreachable zero-count branch was removed and
   the `0xAA` lead-out path no longer fabricates an entry for an empty TOC.
 * Tests at this HEAD: `cargo test --workspace` 393 passed, 0 failed.
+* `license-analyzer` 0.1.0 (binary sha256 `b6fb9f4c...`) at this HEAD: 24
+  findings, 9 blocking. The blockers are the known Owner-decision items:
+  LIC024 x11 (first-party crates without a `license` field), plus LIC010 x2
+  on `scripts/license-analyze.sh` and `scripts/license_gate.py`
+  (false-positive candidates: scripts that mention license names), LIC012 x1
+  and LIC016 x1 (no project license declaration / no SPDX headers). LIC023 x9
+  are duplicate crate versions. No third-party dependency has an unknown or
+  disallowed license. A clean analyzer run is not a legal MIT guarantee.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The technical
 work does not decide the license, and Owner approval is still required for
