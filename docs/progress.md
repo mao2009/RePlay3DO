@@ -98,12 +98,35 @@ startup failure.
 | Session A handoff | P0 committed and pushed on `mao2009/r19-b-debugger`; see the final report for the fixed SHA. |
 | Unfinished | Timing differences make frame boundaries differ from 5DO; 5DO instruction traces carry no per-instruction registers, so register comparison is limited to RePlay3DO-to-RePlay3DO traces. The root cause of the Operator failure is not claimed. |
 
-Updated: 2026-12-23 (round 19 B)
+Updated: 2026-12-23 (round 20 A)
 
 ## Current phase
 
-Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
-`mao2009/bullhead` (Draft PR #1).
+The in-disc 3DO OS boots through FileSystem startup, but the Operator cannot
+start the private folios (Operamath/graphics/audio) or the shell. The round-20
+work is on `mao2009/r20-a-privserver`, stacked on the round-19 B analysis
+platform (`2057d27`).
+
+## Round 20 A results (PrivServer / game boot, PARTIAL / CHECKPOINT)
+
+Round 20 A starts from `2057d27` (round 19 B integrated; common base
+`5ad981a`) on `mao2009/r20-a-privserver`. Baseline with the analysis platform:
+437 tests pass. The pinned BIOS is `oss-3do-bios` `72caebf`
+(sha256 `22a16ce7...`) with Psychic Detective Disc 1.
+
+| Item | Result |
+|---|---|
+| Analyzer fix (product) | `swi_return` was paired by order with the next supervisor exception return, which is wrong whenever the kernel switches tasks inside a SWI: observed returns were reported at non-return PCs (`0x34488`, `0x33e28`). The pending frame now carries the SWI return address and a return is emitted only for the matching PC. Regression tests: `swi_return_is_not_paired_across_a_task_switch` and `a_new_trace_session_drops_pending_swi_frames`. 439 tests pass. |
+| R19A-01 (5DO evaluation) | Corrected: 5DO never executes the module code at `0x40F00`/`0x40F40`/`0x4a96c`/`0x41000`, so its module banners are not produced there (HLE is likely, not proven). 5DO is still usable for CD/XBUS and instruction-level comparisons, but not for private-folio startup. |
+| R19A-02 (PrivServer port) | **Unverified.** The cached value at `0x26bb4` is `0x1b`, but the item table, object type, port name, owner task and queue state were not decoded, so it is not claimed to be a valid port. |
+| R19A-03 (terminology) | `FIRST_OBSERVED_FAILURE` = `OpenFolio("Operamath")` returning `0xD13D1014`. `FIRST_BEHAVIORAL_DIVERGENCE` is not claimed: there is no reliable reference for real OS module startup. |
+| R19A-04 (module execution) | PRIVFOLIO AIF headers are parsed by the tracer (operamath entry offset `0x1D30`, graphics `0x6BBC`, audio `0x9A6C`). Operamath is DMA-loaded at `0x36500` at frame 337, graphics at `0x364e0` at 930 and shell at `0x364d0` at 2130. The `0x40000+` area is reused (frame 600: a branch table at `0x40F00`; frame 3000: the audio AIF header), so the round-19 statement that no module code runs is superseded: module code does run in the `0x3xxxx` staging area. Whether the relocated entry runs is still unproven. |
+| R19A-05 (error path) | `OpenFolio` (SWI `0x10024`, caller `0x34580`) is called at frame 332 and returns `0xD13D1014` at frame 929 (597 frames). At `0x25abc` the send result is `0xD13D1014` in `r7`; the first send returned `0xD556F101` (the retry sentinel in `r12`), then the NonPrivServer retry returned `0xD13D1014`. The value is written to `0x1F2A5C` by `STR r2,[r1,#0x5c]!` at PC `0x32440` (frame 629), from the literal at `0x32250` loaded in the state switch at `0x32384`. The official meaning of `0xD13D1014` is **not confirmed**. |
+| Timing test | Rebuilding with `ROM_FETCH_CYCLES` 4 instead of the provisional 17 reproduced the same folio failures (147 sectors read), so this failure is not a timing race in that parameter. The constant was restored to 17. |
+| IRQ 0 | Not treated as a defect: the reference (Opera) also has no separate CLIO IRQ output; INT1 is summarised into FIQ. |
+| Milestones | Reached: M01-M05 (BIOS boot, CD access, OS loaded, OS handoff, filesystem ready). Not reached: M06 PRIVSERVER_READY and later. |
+| R19A-06 (evidence) | See `docs/evidence-manifest.md` (source commit, BIOS/disc/binary hashes, commands, artifact hashes, reproduction). No BIOS, ROM or RAM dump is added to the repository. |
+| R19A-07/08 (documentation) | `Current phase` is updated and the old KI-035 statements are explicitly superseded in `KNOWN_ISSUES.md`; the historical round text is kept for the record. |
 
 ## Round 17 results
 
