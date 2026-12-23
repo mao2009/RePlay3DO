@@ -48,7 +48,8 @@ Round 20 A starts from `2057d27` (round 19 B integrated; common base
 | Timing test | Rebuilding with `ROM_FETCH_CYCLES` 4 instead of the provisional 17 reproduced the same folio failures (147 sectors read), so this failure is not a timing race in that parameter. The constant was restored to 17. |
 | IRQ 0 | Not treated as a defect: the reference (Opera) also has no separate CLIO IRQ output; INT1 is summarised into FIQ. |
 | Milestones | Reached: M01-M05 (BIOS boot, CD access, OS loaded, OS handoff, filesystem ready). Not reached: M06 PRIVSERVER_READY and later. |
-| Evidence | See `docs/evidence-manifest.md` (paths, hashes, commands). No BIOS, ROM or RAM dump is added to the repository. |
+| R19A-06 (evidence) | See `docs/evidence-manifest.md` (source commit, BIOS/disc/binary hashes, commands, artifact hashes, reproduction). No BIOS, ROM or RAM dump is added to the repository. |
+| R19A-07/08 (documentation) | `Current phase` is updated and the old KI-035 statements are explicitly superseded in `KNOWN_ISSUES.md`; the historical round text is kept for the record. |
 
 ## Round 17 results
 
