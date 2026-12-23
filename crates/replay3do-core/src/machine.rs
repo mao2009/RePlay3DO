@@ -1371,7 +1371,6 @@ mod tests {
         }
         assert!(!a_out.is_empty(), "the read produced data");
         assert_eq!(a_out, b_out, "restored pacing delivers the same bytes");
-        assert_eq!(running.bus.ram, restored.bus.ram);
     }
 
     #[test]

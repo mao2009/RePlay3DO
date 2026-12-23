@@ -39,7 +39,15 @@ if [ ! -f "$CORE" ]; then
     exit 1
 fi
 
-exported=$(nm -D "$CORE" | awk '$2 == "T" && $3 ~ /^retro_/ { print $3 }' | sort -u)
+if ! command -v nm >/dev/null 2>&1; then
+    echo "nm is required to inspect the core" >&2
+    exit 1
+fi
+if ! nm_output=$(nm -D "$CORE" 2>&1); then
+    echo "nm failed on $CORE: $nm_output" >&2
+    exit 1
+fi
+exported=$(printf '%s\n' "$nm_output" | awk '$2 == "T" && $3 ~ /^retro_/ { print $3 }' | sort -u)
 missing=0
 for symbol in $required; do
     if ! printf '%s\n' "$exported" | grep -qx "$symbol"; then

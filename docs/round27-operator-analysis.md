@@ -5,7 +5,7 @@ Branch: `mao2009/r27-operator`, based on the round-26 integration HEAD
 
 ## 1. Reproduction
 
-Same BIOS (`/home/loach/work/bios-artifacts/oss-3do-bios.bin`) and disc
+Same BIOS (the locally built oss-3do-bios image, not committed) and disc
 (Psychic Detective USA Disc 1). RePlay3DO still prints:
 
 ```
@@ -42,8 +42,9 @@ The debugger's AIF scanner registers the staging copy (`source: aif_dma`).
 Its `module_entry` / `module_entry_executed` events at `0x38230`
 (`0x36500 + 0x1d30`) therefore describe the staging copy, **not** the loaded
 module at `0x40f00` (entry `0x42c30`). The real Operamath entry is never
-entered. This does not change emulation, but it corrects the interpretation of
-the round-26 module-entry evidence.
+entered. This does not change emulation. The interpretation is inferred from the
+RAM contents and address arithmetic and is not yet confirmed by an OS-level
+instrumentation trace.
 
 ## 4. Failure dispatch (unchanged)
 
@@ -64,7 +65,7 @@ based on it. The r1 value in RePlay3DO comes from a message-port field read at
 | CR26-01 | FIXED | PR #16 body and this record are updated to the final counts/state |
 | CR26-02 | DEFERRED_WITH_REASON | The AudioFIQ latch is consumed by CLIO in the same tick and is `serde(skip)`; it is documented as runtime-only, not claimed as saved. A save-path validation would need an API change |
 | CR26-03 | CONFIRMED (mitigated) | Input is bounded by `MAX_STATE_BYTES`, postcard reads only from the slice, crafted-length tests exist. Memory/time limits beyond that are not claimed; fuzzing not run |
-| CR26-04 | FIXED | `write_state` calls `SaveState::validate()` before writing; new test `write_state_refuses_a_state_it_could_not_load` |
+| CR26-04 | FIXED (file path) | `write_state` calls `SaveState::validate()` before writing; new test `write_state_refuses_a_state_it_could_not_load`. In-memory `SaveState::encode`/`Machine::state_bytes` (used by libretro `retro_serialize`) still do not validate before encoding |
 | CR26-05 | FIXED | v4 message no longer implies a migration that does not exist |
 | CR26-06 | CONFIRMED / unverified | CI now emits a warning and a `BLOCKED_ENVIRONMENT` summary instead of a silent `exit 0`; the Android build is still not verified without an NDK |
 | CR26-07 | FIXED | `scripts/check-libretro-abi.sh` checks an explicit 25-symbol list; CI uses it instead of a symbol count. All 25 are exported |
