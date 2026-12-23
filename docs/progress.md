@@ -7,6 +7,25 @@ Updated: 2026-12-23 (round 16)
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
 
+## Round 21 results (D lane)
+
+Round 21 continues from `4a9c040`; the analyzer is pinned at `b8ee92c`.
+
+| ID | Verdict | Evidence |
+|---|---|---|
+| R20D-01 build manifest tampering | **FIXED (local consistency)** | `manifest_field_problems` re-checks profile vs stamp, artifact size/hash, tree, command, features/offline and forbids a reproducible-build claim; `--self-test` mutates each field. Hash equality still does not prove a trusted builder: no signed attestation exists. |
+| R20D-02 JSON duplicate keys | **FIXED (gate)** | `object_pairs_hook` rejects duplicates at any depth; tests for top-level, nested and severity duplicates. Rust `serde_json` keeps the last value; it is not a trust boundary and the gate re-validates. |
+| R20D-03 MCP save_state TOCTOU | **PARTIAL** | Path-based temp file + atomic rename; parent-directory swap remains. Documented, not claimed fixed. |
+| R20D-04 MCP load_game TOCTOU | **PARTIAL** | Media opens are path based with `allowed_root`; `load_state` is descriptor-verified on Linux. Remaining window documented. |
+| R20D-05 SaveState v5 B/C consistency | **BLOCKED on integration** | The D base has SaveState v4. v5, frame anchors and CD request id belong to B/C HEADs; compatibility must be settled by the integration Supervisor with real binaries. D's restore-atomicity contract is documented in the handoff. |
+| R20D-06 ZMD multi-media restore | **PARTIAL** | Selection semantics and failure atomicity are tested; a ZMD multi-media restore test still needs a public/ test-only ZMD writer upstream. |
+| R20D-07 identity-duplicate diff | **FIXED** | Exact fingerprints are matched first and each entry is consumed once; multiple entries per identity are no longer collapsed. |
+| R20D-08 report schema version | **FIXED (policy)** | `docs/schema-policy.md` defines report schema, fingerprint and baseline versions, compatibility, migration and rejection. Report schema stays 1 with the documented rationale. |
+| R20D-09 oversize file truncation | **FIXED** | MCP reads `limit + 1` and rejects oversize input; the core reader already rejected it. |
+| R20D-10 CI trust boundary | **PARTIAL / classified** | The failing job's trusted-base `check` exits 1 (findings), which the job treats as failure. It is not a permission bug; no approval gate was removed. Owner must decide between a baseline/diff policy, accepting exit 1, or bootstrap approval. |
+| R20D-11 Miri small tests | **PARTIAL** | A header-only save-state test passes under Miri (0.22 s); the full suite remains impractical (2 MiB RAM + postcard). |
+| R20D-12 latest D integration | **PARTIAL** | `docs/handoff-d-lane.md` records HEADs, conflicts, compatibility conditions and required tests. Integration with PR #12/#13/#14 is the next Supervisor's task. |
+
 ## Round 20 results (D lane)
 
 Round 20 continues from `53c799b` on `mao2009/r19-d-quality` (analyzer pinned at
