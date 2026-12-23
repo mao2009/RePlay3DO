@@ -758,7 +758,30 @@ impl Debugger {
                             to_mode: to_mode.name().to_string(),
                         },
                     };
+                    let cause = match &kind {
+                        EventKind::Irq { cause } | EventKind::Fiq { cause } => Some(*cause),
+                        _ => None,
+                    };
                     self.emit(kind, cpu, frame, bios_crc32, media, pc_before);
+                    if let Some(cause) = cause {
+                        // VINT0/VINT1 are the CLIO timer interrupts; the
+                        // pending bits identify which one fired.
+                        for (index, bit) in [
+                            (0u8, replay3do_clio::INT_VINT0),
+                            (1u8, replay3do_clio::INT_VINT1),
+                        ] {
+                            if cause & bit != 0 {
+                                self.emit(
+                                    EventKind::Timer { index, cause },
+                                    cpu,
+                                    frame,
+                                    bios_crc32,
+                                    media,
+                                    pc_before,
+                                );
+                            }
+                        }
+                    }
                     if self.stop_on_exception {
                         self.stop(StopReason::Exception {
                             exception: exception.name().to_string(),
