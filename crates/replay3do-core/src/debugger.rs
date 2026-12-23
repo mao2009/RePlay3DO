@@ -359,6 +359,10 @@ impl SwiPairingStats {
     }
 }
 
+/// Upper bound on pending SWI frames. A task can be destroyed while inside a
+/// SWI, so unmatched frames are possible; the oldest is dropped beyond this.
+const MAX_PENDING_SWIS: usize = 256;
+
 /// Debugger state owned by [`crate::Machine`].
 pub struct Debugger {
     pub trace: TraceBuffer,
@@ -2712,6 +2716,101 @@ mod tests {
         write_aif(&mut bus, base, 0x200, base + 0x40);
         scan(&mut debugger, &mut bus, base, 0x10_0000);
         assert_eq!(debugger.modules.len(), 1);
+    }
+
+    #[test]
+    fn a_new_trace_session_drops_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        // The machine drains CPU events even while tracing is off, so a SWI
+        // frame can be pending before the session starts.
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, vec!["exception_return", "swi_unmatched"]);
+        assert!(debugger.swi_stack.is_empty());
+        assert_eq!(debugger.swi_stats.discarded_session_boundary, 1);
+    }
+
+    #[test]
+    fn swi_return_is_not_paired_across_a_task_switch() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        let events = vec![
+            CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            },
+            // Another task resumes from the supervisor: not this SWI's return.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x200,
+                spsr: 0x10,
+            },
+            // The original task finally returns to the instruction after its SWI.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            },
+        ];
+        debugger.handle_cpu_events(&events, &bus, &cpu, 0, 0, &None, 0x100);
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "swi_call",
+                "exception_return",
+                "swi_unmatched",
+                "exception_return",
+                "swi_return"
+            ]
+        );
+        match &debugger.trace.iter().nth(4).unwrap().kind {
+            EventKind::SwiReturn { number, .. } => assert_eq!(*number, 0x42),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(debugger.swi_stack.is_empty());
     }
 
     #[test]

@@ -647,14 +647,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "replay3do-cpu-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "replay3do-core",
-]
-
-[[package]]
 name = "replay3do-dsp"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -675,6 +667,14 @@ dependencies = [
  "chd-rs",
  "thiserror",
  "zmd-core",
+]
+
+[[package]]
+name = "replay3do-savestate-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "replay3do-core",
 ]
 
 [[package]]

@@ -563,7 +563,9 @@ derived timing constant.
 **CD fixed responses.** The response bytes for `0x82`, `0x8B`, `0x8C` and
 `0x8D` are not present in the available reference source, and this repository
 holds no independent evidence for them. They are reference-observed
-behavioural data.
+behavioural data. **Partially superseded at `2fc6711` (§16.10):** `0x8B` and
+`0x8C` are now derived from the inserted disc's TOC; `0x82`, `0x83` and
+`0x8D` remain observed data.
 
 **READ_ID.** ~~The reference implements `0x83` from an explicit persona
 (manufacturer `0x0010`, device `0x0001`, ...). RePlay3DO deliberately does not
@@ -633,7 +635,7 @@ numbers in earlier sections are historical and are not renumbered here.
 | CLIO CSTAT composition | `crates/replay3do-clio/src/lib.rs:318-338` | Still `PROVENANCE_REVIEW_REQUIRED`; mask composition and statement order remain reference-observed |
 | ROM fetch cost | `crates/replay3do-core/src/bus.rs:62` (`ROM_FETCH_CYCLES = 17`) | Still provisional: reference `35/2` rounded down; no in-repo hardware measurement |
 | MADAM line table | `crates/replay3do-madam/src/lib.rs:306` (`PIXELS_PER_LINE_MODULO`) | Table values match the reference; the array type annotation is the only new expression |
-| CD fixed responses | `crates/replay3do-core/src/cdrom.rs` (`0x82`, `0x8B`, `0x8C`, `0x8D`) | Still observed-reference behavioural data; no independent evidence for the bytes |
+| CD fixed responses | `crates/replay3do-core/src/cdrom.rs` (`0x82`, `0x8B`, `0x8C`, `0x8D`) | At `a93a109`: observed-reference behavioural data. `0x8B`/`0x8C` are superseded by §16.10; `0x82`, `0x83` and `0x8D` remain observed |
 | READ_ID persona (`0x83`) | `crates/replay3do-core/src/cdrom.rs:118`, handler `:767`, XBUS variant `:142` | Implemented now; §16.1's "leaves unsupported" text is superseded. Still not a provenance clearance |
 | AI-assisted provenance limitation | §3, §9 | Unchanged: origin is this project under supervision; model-training provenance cannot be proven |
 
@@ -811,3 +813,170 @@ Round-17 result at `mao2009/bullhead-r17` with the development build:
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Recording a
 finding in the baseline is not an exemption; only an Owner approval clears a
 blocker in `gate` mode.
+
+## 16.10 Round 19: independent re-derivation of the CD disc-info and TOC responses
+
+Round 19 starts from `5ad981a` on `mao2009/r19-c-provenance`. Unlike rounds
+16-18, this round replaces product code. It is a technical provenance result,
+not a legal decision.
+
+### 16.10.1 Provenance ledger entries
+
+| Field | `0x8B` READ_DISC_INFO | `0x8C` READ_TOC |
+|---|---|---|
+| Target file / function | `crates/replay3do-core/src/cdrom.rs`, `Cdrom::execute_packet`, arm `0x8B` | same, arm `0x8C` |
+| Old implementation origin | Fixed byte array captured from observed drive behaviour in round 6; no specification in this repository | same |
+| Suspicion | The payload was a constant `[0,1,1,0x47,0x0C,0x34]`; `0x47:0x0C:0x34` is exactly the absolute MSF of Psychic Detective Disc 1's physical lead-out, so it was disc-specific data, not a drive property | The payload was the constant track-1 TOC entry; it described one disc's geometry |
+| New specification basis | CD absolute addressing: LBA 0 is the first sector after the two-second (150-frame) lead-in, so absolute frame = LBA + 150. MSF is that absolute frame count in binary (not BCD). The drive's `disc_data` holds `msf_total` = lead-out in absolute MSF, `msf_current` = current sector in absolute MSF, and the first/last track numbers | The same `disc_data` holds the TOC entry array; entry 1 is `res0, CDCTL, track, res1, MSF, res2`, with `CDCTL = 0x14` for a data track (ADR 1 plus the data-track bit) and the track start in absolute MSF |
+| Evidence | Runtime save states written by the reference core (`~/opera-verify/**/*.state`, measured in this round): Psychic Detective Disc 1 `msf_total = 71:12:52` -> lead-out LBA 320302; Disc 2 `68:22:02` -> 307502; Disc 3 `70:38:42` -> 317742; another disc `59:15:65` -> 266540. In every state `msf_current = current_sector + 150`, which fixes the absolute-MSF convention. Disc 1's `0x8B` value is exactly the old constant, which confirms the old constant's meaning | The track-1 entry in the same states is `[0,0x14,1,0,0,2,0,0]`, i.e. start MSF 00:02:00 = LBA 0 + 150, exactly the old `0x8C` payload |
+| New implementation | `lba_to_msf` (inverse of `msf_to_lba`, saturating at 99:59:74) and the `0x8B` arm built from `MediaManager`'s TOC: `[0x8B, disc_id, first_track, last_track, total MSF, status]` | The `0x8C` arm built from the first TOC entry: `[0x8C, 0, CDCTL, track, 0, start MSF, 0, status]` |
+| Reference material | No external document was needed. CD MSF/LBA addressing and the Q-subchannel control/ADR byte are standard CD conventions (ECMA-130 / MMC); the media TOC is the repository's own `replay3do_media::DiscToc` | same |
+| Specification investigation | This session's agent, from the reference save states (SubQ Savant 1.4 Free, `opencode-go/subq-savant-1.4-free`) | same |
+| Implementation | Same agent and session | same |
+| Independence limit | The specification evidence comes from the reference core's saved runtime data, not from hardware documentation, and the same agent did both the investigation and the implementation. This is not a certified clean-room implementation. The measurements are reproducible by parsing the state files (chunk `XBUS`, CD-ROM payload `CDRM` v2) | same |
+| Tests | `disc_info_follows_the_inserted_media_geometry` (two image sizes give different MSF), `toc_response_is_the_requested_track_entry` (track 1 and an invalid track; extended to track 2/3/0xAA in round 20), `absolute_msf_matches_the_confirmed_disc_geometry` (the three confirmed lead-outs, round trip with `msf_to_lba`, saturation), `disc_info_and_toc_without_a_disc_report_no_geometry`. The identification test now expects the derived 20-sector value. `cargo test --workspace`: 388 passed, 0 failed at `9e5a573` | same run |
+| Remaining legal / technical issues | The disc-id byte is still 0 (no source in the TOC); `0x8D`, `0x83` and `0x82` payloads remain observed data; no real disc image is present on this host in this session, so a boot-level regression could not be measured. The 5DO difference of about 300 sectors is still unexplained: the physical TOC lead-out for Disc 1 is confirmed as 320302, but 5DO's value could not be reproduced here | same |
+
+### 16.10.2 Result
+
+* Newly resolved provenance items: **2** (`0x8B`, `0x8C` fixed payloads
+  replaced by TOC-derived values).
+* The `0x8B` constant was not copied logic in the usual sense, but it was
+  disc-specific observed data embedded in the drive model; it now follows the
+  inserted media.
+* No license verdict changes. `0x8D`, `0x83`, `0x82`, the READ_ID persona, the
+  DSP encodings, the ROM wait figure and the MADAM width table remain
+  `PROVENANCE_REVIEW_REQUIRED` or interoperability data.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**
+
+## 16.11 Round 20: multi-track TOC, the 5DO sector difference, and the boot blocker
+
+Round 20 starts from `9e5a573` (round 19 C, PR #6) on
+`mao2009/r20-supervisor`. It records measured results, not a legal decision.
+Earlier sections are kept unchanged; this section is the current state.
+
+### 16.11.1 `0x8C` READ_TOC: request semantics and multi-track evidence
+
+The `0x8C` response is not always the first TOC entry. The request packet
+carries a track selector in byte 2 (`[0x8C, 0, track, 0, 0, 0, 0]`):
+
+* an existing track number returns that track's entry,
+* `0xAA` returns the lead-out entry,
+* anything else (including 0, a gap in track numbering, or a track beyond the
+  last) is a tagged error with no entry.
+
+Evidence: the reference implements `cdrom_cmd_read_toc` and reads
+`cmd[2]`; its entry is `res0, CDCTL, track, res1, MSF, res2`, `CDCTL` is
+`0x14` for data and `0x10` for audio, and MSF is absolute (LBA + 150). This was
+also observed directly from 5DO with a synthetic two-track CUE built around the
+unchanged Disc 1 data: `[0x8C,0,1,...]` answered
+`8C 00 14 01 00 00 02 00 00 E3` and `[0x8C,0,2,...]` answered
+`8C 00 10 02 00 47 0C 34 00 E3` (track 2 starts at LBA 320302, absolute
+71:12:52). RePlay3DO now implements this, including the `0xAA` lead-out path
+and the two-byte error response.
+
+### 16.11.2 The 5DO difference of about 300 sectors: explained, not applied
+
+The difference is between two legitimate disc sizes, not an emulation error:
+
+| Source | Value | Meaning |
+|---|---|---|
+| 5DO `info` for Disc 1 | `sectorCount` 320302, `volumeBlockCount` 320000 | physical TOC lead-out vs ISO9660 PVD volume size |
+| 5DO `0x8B` reply | `47 08 32` (absolute frames 320150 = 320000 + 150) | uses the ISO volume size |
+| Reference `disc_data` (Opera save states) | `71:12:52` (320452 = 320302 + 150) | uses the TOC lead-out |
+
+RePlay3DO uses the TOC lead-out, like the reference's `disc_data`. The 300
+sectors are the part of the disc outside the ISO volume. No value is
+subtracted blindly; which figure real drive hardware reports is still
+unconfirmed, and both are recorded.
+
+### 16.11.3 READ sector count: reference 24-bit field, product one byte
+
+The reference reads the READ count as `cmd[4]<<16 | cmd[5]<<8 | cmd[6]`, and
+the OS sends packets such as `[0x10,0,2,0,1,0,0]` (0x010000). RePlay3DO uses
+the low byte (zero = one sector). Adopting the 24-bit field was tried in this
+round and **regressed the Boot ROM**: with an unpaced data path the BIOS
+over-read the huge transfer and failed at the label read (`0x96`), before the
+OS loaded. It was reverted. Matching the reference needs paced CD sector
+delivery (the reference schedules sectors by drive speed), which is an open
+implementation item. The current one-byte behaviour is what the boot path was
+verified with, and the divergence is recorded rather than hidden.
+
+### 16.11.4 CLIO `0x308` read mirror
+
+`0x308` (DMA clear) reads back as `0x304` (DMA enable) in the reference
+(`opera_clio_peek`). RePlay3DO now mirrors it and a unit test covers the
+readback and the clear-on-write behaviour. This is a hardware-compatibility
+fact from the reference, not an independent measurement.
+
+### 16.11.5 Operator folio startup: reproduced, not yet resolved
+
+With oss-3do-bios (`22a16ce7...`) and Psychic Detective Disc 1, RePlay3DO still
+prints `oper: couldn't open 'Operamath' folio, err -784527340` and the same
+for graphics/audio, then `no shell task`. 5DO with the same inputs starts
+operamath, graphics, audio and eventbroker and reaches the shell.
+
+Measured in this round (not a fix): at frame 600 both emulators are at
+Operator PC `0x285AC` in User mode, but 5DO has executed 16,417 SWIs and
+RePlay3DO 158. 5DO's module registry list at `0x364F0` is populated; the
+RePlay3DO one is empty. The operamath module is loaded at `0x40F00`, but the
+kernel never reads its header (a read watchpoint saw no access), so the
+relocation/entry patch seen in 5DO never happens. The error literal
+`0xD13D1014` is returned by an Operator dispatcher at `0x32384` when a type
+field is 0.
+
+The module load request is SWI `0x10025` at FileSystem PC `0x3FA24`; its
+handler (SWI vector `0x08` -> `0x18468` -> dispatch) is `0x1BD1C`. The SWI
+**never returns** to `0x3FA28`: the 0x2C18 bytes requested are already in RAM
+at `0x40F00` (written by kernel PC `0x148A0`), so the caller is blocked in a
+kernel wait, not on missing data. The machine then idles at Operator
+`0x284E8`. This is the narrowest confirmed failure point so far.
+
+Independent agents reviewed the ARM exception paths (no defect found) and the
+CLIO interrupt/timing model (the reference raises INT0 bit 11, AudioFIQ, which
+RePlay3DO does not; a naive AudioFIQ injection flooded the FIQ line and was
+rejected). A CPU-timing experiment (adding ~3 cycles per instruction) also
+broke early BIOS boot and was rejected. The root cause is still open.
+
+### 16.11.6 Provenance states
+
+| Item | State |
+|---|---|
+| `0x8B`/`0x8C` fixed payloads | `FIXED_PAYLOAD_REMOVED`, `BEHAVIORAL_EVIDENCE_AVAILABLE`; `INDEPENDENT_SPEC_PENDING` (drive hardware), `LEGAL_REVIEW_PENDING` |
+| `0x8C` track selection / `0xAA` / error path | `BEHAVIORAL_EVIDENCE_AVAILABLE` (reference code + 5DO transcript), `INDEPENDENT_SPEC_PENDING` |
+| 5DO ~300-sector difference | origin measured and explained; hardware choice unresolved |
+| READ 24-bit count | reference-observed; adoption blocked by unpaced data path |
+| `0x82`, `0x83`, `0x8D`, `0x85`, READ_ID persona | unchanged observed data, `LEGAL_REVIEW_PENDING` |
+| CLIO `0x308` mirror | reference-observed hardware behaviour, implemented |
+
+### 16.11.7 Round summary
+
+* Agents: 2 investigations launched in parallel (maximum 2 concurrent); 1
+  failed at launch because its configured model was deprecated, 1 completed;
+  a second delegate for the failed task completed. Results were reviewed by
+  the Supervisor. No agent result is reported that did not run.
+* Newly resolved review items: R19C-01 (track selector), R19C-02 (multi-track
+  tests), R19C-03 (MSF boundary tests and documented saturation), R19C-05
+  (disc-change geometry test), R19C-06 (tray/disc state test), R19C-07..09
+  (documentation). R19C-04 is recorded as the state table above.
+* Newly explained: the 5DO ~300-sector difference.
+* Not resolved: the Operator folio startup failure, the READ 24-bit count,
+  AudioFIQ, and the remaining fixed responses.
+* Independent review of `fd59b99`: 0 MERGE_BLOCKER, 1 MEDIUM (missing test
+  for the READ MSF field rejection) and 3 MINOR/OPTIONAL notes. The MSF
+  rejection test was added, the unreachable zero-count branch was removed and
+  the `0xAA` lead-out path no longer fabricates an entry for an empty TOC.
+* Tests at this HEAD: `cargo test --workspace` 393 passed, 0 failed.
+* `license-analyzer` 0.1.0 (binary sha256 `b6fb9f4c...`) at this HEAD: 24
+  findings, 9 blocking. The blockers are the known Owner-decision items:
+  LIC024 x11 (first-party crates without a `license` field), plus LIC010 x2
+  on `scripts/license-analyze.sh` and `scripts/license_gate.py`
+  (false-positive candidates: scripts that mention license names), LIC012 x1
+  and LIC016 x1 (no project license declaration / no SPDX headers). LIC023 x9
+  are duplicate crate versions. No third-party dependency has an unknown or
+  disallowed license. A clean analyzer run is not a legal MIT guarantee.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The technical
+work does not decide the license, and Owner approval is still required for
+MIT adoption, LICENSE, copyright changes, merge and release.
