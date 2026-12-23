@@ -7,6 +7,26 @@ Updated: 2026-12-23 (round 16)
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
 
+## Round 20 results (D lane)
+
+Round 20 continues from `53c799b` on `mao2009/r19-d-quality` (analyzer pinned at
+`a4e49d9`, PR `mao2009/license-analyzer-rs#7` stacked on #6). Subagents were
+available; the independent reviewer ran as a separate read-only agent.
+
+| Item | Result |
+|---|---|
+| R19D-CR01 fingerprint normalization | **FIXED.** Fingerprint encoding v2 is domain-separated and length-prefixed (`license-analyzer-rs`). Separator characters, NUL, newlines, empty strings, Unicode, array boundaries, field moves and `None` vs `""` are regression-tested. The RePlay3DO baseline schema v3 stores `fingerprint_version`, identity and the full content record; legacy baselines are migration input only and their approvals are never carried over. |
+| R19D-CR02 formal build provenance | **FIXED (tooling).** `scripts/build-provenance.py build/verify` records repository, full commit/tree, HEAD and dirty state before/after, tracked-source digest, Cargo.lock digest, rustc/cargo/target triple, profile/features/command, artifact SHA-256 and build stamp. Verify rejects another commit, dirty tree, changed source/lock/toolchain, swapped binary and tampered manifest. It does not claim bit-reproducible builds; covered/uncovered inputs are listed. The RePlay3DO gate now requires a verified manifest in gate mode. |
+| R19D-CR03 diagnostic identity | **FIXED.** `identity` (rule + subject + detected) is separate from `fingerprint` (exact content). Evidence and references are treated as unordered sets; ordered prose is not. The gate classifies added / resolved / changed / relocated / unchanged and explicitly reports an invalidated approval. |
+| R19D-CR04 schema/compatibility | **DECIDED, PARTIAL.** `analysis.fingerprint_version = 2` and diagnostic `identity` are required; baseline schema is v3. Report `SCHEMA_VERSION` stays `"1"` with a written rationale (unreleased project, additive fields for deserialization, consumer pins commit + binary SHA-256). A version bump is a follow-up. |
+| R19D-CR05 save-state safety | **FIXED/strengthened.** `media_selection` remains an index inside the selected disc; the single-disc, multi-disc, ejected, 1-path-many-media, out-of-range, missing media, outside-root and symlink-escape cases are tested; failed restores leave CPU/RAM/devices/media/frames unchanged. A ZMD multi-media restore test is still missing because the ZMD writer is not public. |
+| R19D-CR06 fuzzing/Miri | **PARTIAL.** Seeded `savestate_decode` reached 2025 edges (1,183,412 execs, 900 s, no crash) versus 29 edges from random starts. Four new analyzer targets (fingerprint, structured document, provenance, contract) ran 900 s each with no crash (438 / 4744 / 3049 / 3353 edges). Miri passes the 9 fingerprint tests; the full save-state suite is too slow under Miri (2 MiB RAM + postcard), with 11 tests timing out. |
+| R19D-CR07 MCP security | **PARTIAL.** Threat model documented (local vs exposed). `load_state` now opens once and verifies the descriptor target (`/proc/self/fd`) is inside the allowed root on Linux, then reads that same descriptor with a bounded size. Save/media paths keep a documented residual race; no `openat2` yet. |
+| License gate | **FAIL maintained: FAILED (8)** - 7 unapproved LIC024 (first-party crates without a license field) and no contract check. No exemption was granted. `cargo deny check licenses` fails on the same crates. |
+| PR dependency analysis | PR #6 = one commit (`403e9e0`) on main; PR #7 = seven commits stacked on it. Overlapping files are intentional (`build.rs`, `detect.rs`, `diagnostic.rs`, `provenance.rs`). Main has not moved, so no rebase is required. CI: all jobs pass except "contract change (trust boundary)" on both PRs (bootstrap/trust-boundary setup, documented in `ci-trust-boundary.md`). |
+| A/B/C integration | **VERIFIED for compile/tests.** Merge-tree showed only documentation conflicts (A: progress; C: license-audit + progress). A detached integration tree (A `83261cb`, B `02b779f`, C `8fd6bde`, D HEAD) with documentation conflicts resolved to D compiled and passed 497 tests. Verification branch `mao2009/r20-integration-verify` was pushed. Game boot was not attempted. |
+| Generic backport | **PARTIAL.** Done in `license-analyzer-rs` (fingerprint identity, report identity, strict schema, provenance manifest, structured documents, ledger error classes). Other analyzer-rs repositories, BiosDevKit and the BIOS repos were not modified in this round. |
+
 ## Round 19 results
 
 Round 19 starts from `5ad981a` on `mao2009/r19-d-quality` (independent
@@ -25,7 +45,7 @@ open in round 18.
 | LA17-CR01 build provenance (HIGH) | **FIXED** in license-analyzer-rs. `build.rs` declares HEAD, index, `logs/HEAD`, packed refs and the branch file as rebuild inputs, and uses git only when the enclosing repository is this project. `scripts/verify-build-provenance.sh` passes for consecutive builds after a commit, dirty/untracked, detached HEAD, packed refs, linked worktree, no-git source and a copy vendored in a foreign repository. |
 | LA17-CR02 carrier over-exclusion (MEDIUM) | **FIXED** in license-analyzer-rs. Carriers are text documents: programs are excluded (`license-analyze.sh`, `license_check.py`, `LICENSE.rs`), structured license documents are parsed (JSON/YAML/TOML/SPDX tag-value), and an explicit manifest `license-file` is honored. Both false positives and misses are tested. |
 | Issue #4 re-verification | **FIXED.** `load_ledger` keeps `NotFound`, `Escape`, `PermissionDenied` and other I/O errors distinct, with regression tests for a missing ledger, traversal, an unreadable file and a directory. |
-| license-analyzer-rs pin | `3435b43b0dd6d741c324718df71df096166ae9b8` (Draft PR #6), release profile, binary SHA-256 `97d9942c3d8b4d786b6bb798b6efb2b6de2a0f1b81d56ad5c80b5b544baa827e`. |
+| license-analyzer-rs pin | `a4e49d9fbc4ba0536ec02f606926a9efe98ae849` (Draft PR #6), release profile, binary SHA-256 `0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4`. |
 | Fuzzing | `savestate_decode`: 220,549,487 runs in 901 s, no crash, peak RSS 587 MB. Coverage is low (29 edges) because the decoder rejects almost every input at the magic/version header; corpus and dictionary seeding is a follow-up. No new target was added for media/CD/CUE/ZMD/MCP in this round. MCP path-confinement TOCTOU is documented as residual risk with mitigations (`MCP.md`), not claimed fixed. |
 | Quality gates | fmt, build, release build, clippy and all workspace tests pass (clippy keeps pre-existing warnings in other crates; CI does not use `-D warnings`). `cargo deny check licenses` still fails on the same unlicensed first-party crates (Owner decision), matching LIC024; it is not exempted. The license gate fails on 7 unapproved LIC024 blockers plus the missing contract. |
 

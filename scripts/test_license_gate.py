@@ -315,6 +315,36 @@ class GateTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gate.validate_build_manifest(self.build_manifest(**bad), args("gate", self.baseline_path))
 
+    def test_reports_must_agree_on_identity(self):
+        for field, value in (
+            ("source_head", "f" * 40),
+            ("repository", "https://example.com/other"),
+            ("config_digest", "sha256:" + "e" * 64),
+            ("source_prefix", "sub"),
+            (
+                "tool_build",
+                f"0.1.0 (commit {'e' * 40}, dirty false, profile release)",
+            ),
+        ):
+            doc = report()
+            doc["analysis"][field] = value
+            deps = write_json(self.dir, f"mismatch-{field}.json", doc)
+            with self.assertRaises(SystemExit):
+                self.run_mode("diff", self.load(deps=deps))
+
+    def test_two_reports_cannot_share_a_session(self):
+        doc = report()
+        doc["analysis"]["session"] = "sha256:" + hashlib.sha256(b"scan").hexdigest()
+        deps = write_json(self.dir, "shared-session.json", doc)
+        with self.assertRaises(SystemExit):
+            self.run_mode("diff", self.load(deps=deps))
+
+    def test_report_tool_build_must_match_the_binary(self):
+        with self.assertRaises(SystemExit):
+            self.run_mode(
+                "diff", self.load(), tool_commit="e" * 40
+            )
+
     def test_fingerprint_version_mismatch_is_rejected(self):
         doc = report()
         doc["analysis"]["fingerprint_version"] = 1

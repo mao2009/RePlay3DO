@@ -685,6 +685,91 @@ mod tests {
     }
 
     #[test]
+    fn different_bios_is_a_warning_not_a_restore_failure() {
+        let mut m = machine();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.rom_crc32 = state.rom_crc32.wrapping_add(1);
+        m.load_state_bytes(&state.encode()).unwrap();
+        assert!(m.logs.iter().any(|line| line.contains("different BIOS")));
+    }
+
+    #[test]
+    fn restore_rejects_media_outside_the_allowed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("disc.iso");
+        std::fs::write(&inside, vec![0u8; 2048 * 20]).unwrap();
+        let outside = dir.path().join("outside.iso");
+        std::fs::write(&outside, vec![0u8; 2048 * 20]).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(inside),
+            allowed_root: Some(root),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.media_paths = vec![outside];
+        state.media_index = Some(0);
+        state.media_ejected = false;
+        let before = m.state_bytes();
+        assert!(matches!(
+            m.load_state_bytes(&state.encode()),
+            Err(MachineError::Media(_))
+        ));
+        assert_eq!(before, m.state_bytes());
+    }
+
+    #[test]
+    fn restore_rejects_missing_media_and_keeps_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(iso),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.media_paths = vec![dir.path().join("gone.iso")];
+        state.media_index = Some(0);
+        state.media_ejected = false;
+        let before = m.state_bytes();
+        assert!(m.load_state_bytes(&state.encode()).is_err());
+        assert_eq!(before, m.state_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_a_symlink_escaping_the_allowed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("disc.iso");
+        std::fs::write(&inside, vec![0u8; 2048 * 20]).unwrap();
+        let outside = dir.path().join("outside.iso");
+        std::fs::write(&outside, vec![0u8; 2048 * 20]).unwrap();
+        let link = root.join("link.iso");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(inside),
+            allowed_root: Some(root),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.media_paths = vec![link];
+        state.media_index = Some(0);
+        state.media_ejected = false;
+        let before = m.state_bytes();
+        assert!(matches!(
+            m.load_state_bytes(&state.encode()),
+            Err(MachineError::Media(_))
+        ));
+        assert_eq!(before, m.state_bytes());
+    }
+
+    #[test]
     fn cdrom_interrupt_reaches_the_cpu_as_fiq() {
         let mut m = machine();
         m.cpu.cpsr &= !FLAG_F;

@@ -385,6 +385,26 @@ mod tests {
     }
 
     #[test]
+    fn invalid_magic_is_rejected() {
+        let mut bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        bytes[0] ^= 0xFF;
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::BadMagic), "{err}");
+    }
+
+    #[test]
+    fn unsupported_header_version_is_rejected() {
+        let mut bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        bytes[5..9].copy_from_slice(&(STATE_VERSION + 1).to_le_bytes());
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::BadVersion(_)), "{err}");
+    }
+
+    #[test]
     fn truncated_payload_is_rejected() {
         let bytes = Machine::new(MachineConfig::default())
             .unwrap()

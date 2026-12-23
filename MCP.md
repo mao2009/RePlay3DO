@@ -54,29 +54,42 @@ not registered otherwise.
 * ROM/BIOS/NVRAM contents are only reachable through the emulated address
   space and the sandboxed paths.
 
-### Path confinement and TOCTOU (residual risk)
+### Path confinement and TOCTOU
+
+Threat model:
+
+* **Local use** (default): the operator owns the machine and chooses
+  `--allowed-root`. A local attacker who can already write inside that root is
+  outside the intended sandbox boundary.
+* **Exposed use** (untrusted MCP client, or a root writable by another user):
+  the client controls path arguments, so path confinement and races matter.
 
 `check_path` canonicalizes the requested path (or its parent when the last
 component does not exist yet) and requires a strict descendant of the
 canonical `--allowed-root`. This rejects `..`, absolute escapes and symlinks
-that point outside the root at check time.
+that already point outside the root.
 
-Residual risk: between the check and the actual open/write, another process
-that can write inside the allowed root could replace a path component with a
-symlink (classic time-of-check/time-of-use). The server does not yet use
-`openat2(RESOLVE_BENEATH)` or dirfd-relative opens, which would close this
-window atomically. Current mitigations:
+For `load_state`, confinement is verified **after** opening: on Linux the
+server resolves `/proc/self/fd/<fd>` and rejects the descriptor unless its
+target is inside the root. The descriptor, not the path, is authoritative, so a
+symlink swapped between the check and the open is detected; the bytes are then
+read from that same descriptor and bounded by `MAX_STATE_BYTES`. A round-trip
+save/load test covers the normal path.
 
-* `--allowed-root` is an operator choice; do not point it at a directory
-  writable by untrusted users.
-* Save states are written through an exclusively created random temp file in
-  the destination directory and renamed, so the final component is never
-  followed as a symlink.
-* Disc images are opened through the media crate's `allowed_root`
-  confinement, which re-checks CUE/M3U references.
+Residual risk (not claimed fixed):
 
-Closing the race fully (openat2 on Linux, `O_NOFOLLOW` plus directory handles
-elsewhere) is tracked as follow-up work; it is not claimed as fixed.
+* `save_state` still creates its atomic temp file through a path; a swapped
+  parent directory could redirect the write. The file is exclusively created
+  and renamed, so the final component is never followed as a symlink.
+* `load_game` and disc references are opened by the media layer from paths;
+  `allowed_root` is re-checked there, but there is no descriptor-identity check.
+* On non-Linux platforms the post-open check falls back to the canonical path,
+  so the race window is wider. Guarantees therefore differ by platform.
+* No `openat2(RESOLVE_BENEATH)` / dirfd-relative access is used yet; that is the
+  follow-up that would close the remaining window.
+
+Recommendation: run the server with an `--allowed-root` that only the operator
+can write, especially before exposing it to another process or network bridge.
 
 ## Example session
 

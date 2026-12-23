@@ -771,6 +771,11 @@ def tool_identity(reports, args):
             f"found {len(entries)}",
         )
         version = entries[0].get("version") or ""
+        expect(
+            report.analysis.get("tool_build") == version,
+            f"{report.path}: analysis.tool_build {report.analysis.get('tool_build')!r} does not "
+            f"match the tool evidence {version!r}",
+        )
         match = TOOL_STAMP.search(version)
         expect(match, f"{report.path}: tool build stamp is unreadable: {version!r}")
         stamps.append(

@@ -819,8 +819,8 @@ after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
 
 | Item | Value |
 |---|---|
-| Analyzer | `license-analyzer` 0.1.0, commit `3435b43b0dd6d741c324718df71df096166ae9b8` (Draft PR `mao2009/license-analyzer-rs#6`) |
-| Binary SHA-256 | `97d9942c3d8b4d786b6bb798b6efb2b6de2a0f1b81d56ad5c80b5b544baa827e` (release profile, clean tree) |
+| Analyzer | `license-analyzer` 0.1.0, commit `a4e49d9fbc4ba0536ec02f606926a9efe98ae849` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4` (release profile, clean tree) |
 | Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
 | Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
 | Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
@@ -858,3 +858,26 @@ magic/version header; corpus seeding is follow-up work.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** No blocker was
 exempted, no license was changed, and no approval was granted.
+
+## 16.11 Round 20: fingerprint identity, build provenance and gate hardening
+
+Round 20 continues from PR #8 with the analyzer pinned at
+`a4e49d9fbc4ba0536ec02f606926a9efe98ae849` (release, binary SHA-256
+`0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4`).
+
+- Fingerprint encoding v2 is domain-separated and length-prefixed; diagnostics
+  expose `identity` separately from the content `fingerprint`, and
+  `analysis.fingerprint_version` is part of the report identity. Baseline
+  schema v3 binds approvals to the full content record; legacy approvals are
+  never migrated.
+- The formal gate requires a build-provenance manifest (commit, clean
+  HEAD before/after, source and Cargo.lock digests, toolchain, target triple,
+  profile/features/command, artifact SHA-256, build stamp).
+- The gate diff classifies added / resolved / changed / relocated / unchanged
+  and reports invalidated approvals.
+- Measured state is unchanged: 22 findings, 7 blocking LIC024, **FAILED (8)**
+  (including the missing contract check), 0 added / 0 resolved / 0 changed /
+  0 relocated, no exemptions. `cargo deny check licenses` still fails on the
+  same first-party crates.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**

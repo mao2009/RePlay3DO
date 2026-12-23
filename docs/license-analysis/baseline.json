@@ -6,20 +6,20 @@
       "name": "license-analyzer",
       "version": "0.1.0",
       "schema_version": "1",
-      "commit": "3435b43b0dd6d741c324718df71df096166ae9b8",
+      "commit": "a4e49d9fbc4ba0536ec02f606926a9efe98ae849",
       "dirty": "false",
       "profile": "release",
-      "binary_sha256": "97d9942c3d8b4d786b6bb798b6efb2b6de2a0f1b81d56ad5c80b5b544baa827e"
+      "binary_sha256": "0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4"
     },
     "source": {
-      "head": "f6c5edd64e431f307cbabe00cf0ee378cca58148",
+      "head": "c7125c371bf9407caeb199f4f8fe64e937a2c614",
       "repository": "https://github.com/mao2009/RePlay3DO.git",
       "prefix": ""
     },
     "config_digest": null,
     "sessions": {
-      "scan": "sha256:2fdd2b800171294e6624af3e4a7b2d66310887402a49c5aaecbd61ffe4c639c4",
-      "dependencies": "sha256:0d128f7cb3e0b63eb5580ac5c21f1ba831a7b9042c4b1ccdaeac79619eaccc8d"
+      "scan": "sha256:c4685ccc364fe60b01325edc3243da66b44dde6c7712314930538257ea955268",
+      "dependencies": "sha256:6ba9db9d88615ab335682cbd1add50c0f9b1fe8f62721f18f189841a38b02084"
     }
   },
   "entries": [
@@ -44,16 +44,16 @@
       "approval": "pending"
     },
     {
-      "key": "scan:LIC016:sha256:4ca5213ddf14fc1f8e3ebf6e51b4f65c04b59a7aee3779f3b54837cd5d6b199f",
+      "key": "scan:LIC016:sha256:ce061161d0069c99c3f4e62d53c9cde19636cf20c099a017930c3618280e92dc",
       "report": "scan",
       "id": "LIC016",
-      "identity": "sha256:010c08ef9220b92c685ab4a6d04ae2dcaa81f41302f6f24e3041dee4a47a69de",
-      "fingerprint": "sha256:4ca5213ddf14fc1f8e3ebf6e51b4f65c04b59a7aee3779f3b54837cd5d6b199f",
+      "identity": "sha256:44f44bd9dc7fd61bb04d115542dda93af3bd80ee8f2f3668b28cb7512b31e69a",
+      "fingerprint": "sha256:ce061161d0069c99c3f4e62d53c9cde19636cf20c099a017930c3618280e92dc",
       "severity": "INFO",
       "disposition": "OPTIONAL",
-      "subject": "55 files",
-      "message": "55 of 55 source files have no SPDX-License-Identifier header",
-      "detected": "55 files",
+      "subject": "56 files",
+      "message": "56 of 56 source files have no SPDX-License-Identifier header",
+      "detected": "56 files",
       "location": {},
       "evidence": [],
       "package": null,
