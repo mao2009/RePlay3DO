@@ -924,10 +924,20 @@ RePlay3DO one is empty. The operamath module is loaded at `0x40F00`, but the
 kernel never reads its header (a read watchpoint saw no access), so the
 relocation/entry patch seen in 5DO never happens. The error literal
 `0xD13D1014` is returned by an Operator dispatcher at `0x32384` when a type
-field is 0. Independent agents reviewed the ARM exception paths (no defect
-found) and the CLIO interrupt/timing model (reference raises INT0 bit 11,
-AudioFIQ, which RePlay3DO does not; a naive AudioFIQ injection flooded the FIQ
-line and was rejected). The root cause is still open.
+field is 0.
+
+The module load request is SWI `0x10025` at FileSystem PC `0x3FA24`; its
+handler (SWI vector `0x08` -> `0x18468` -> dispatch) is `0x1BD1C`. The SWI
+**never returns** to `0x3FA28`: the 0x2C18 bytes requested are already in RAM
+at `0x40F00` (written by kernel PC `0x148A0`), so the caller is blocked in a
+kernel wait, not on missing data. The machine then idles at Operator
+`0x284E8`. This is the narrowest confirmed failure point so far.
+
+Independent agents reviewed the ARM exception paths (no defect found) and the
+CLIO interrupt/timing model (the reference raises INT0 bit 11, AudioFIQ, which
+RePlay3DO does not; a naive AudioFIQ injection flooded the FIQ line and was
+rejected). A CPU-timing experiment (adding ~3 cycles per instruction) also
+broke early BIOS boot and was rejected. The root cause is still open.
 
 ### 16.11.6 Provenance states
 
