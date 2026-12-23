@@ -390,6 +390,14 @@ impl Debugger {
         self.sequence = 0;
         self.events_emitted = 0;
         self.events_dropped = 0;
+        // The CPU event log is drained even while tracing is off, so frames
+        // from before this session may be pending. They cannot be paired with
+        // this session's returns; drop them and count the loss. The module
+        // registry is kept, but the entry cursor must not suppress the first
+        // entry of the new session.
+        self.swi_frames_discarded += self.swi_stack.len() as u64;
+        self.swi_stack.clear();
+        self.current_module = None;
     }
 
     pub fn stop_event_trace(&mut self) {
@@ -2107,6 +2115,39 @@ mod tests {
         debugger.start_event_trace(64, TraceFilter::default());
         debugger.handle_cpu_events(events, &bus, &cpu, 0, 0, &None, 0x100);
         debugger
+    }
+
+    #[test]
+    fn a_new_trace_session_discards_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        // The machine drains CPU events even while tracing is off, so a frame
+        // can be pending before the session starts.
+        debugger.handle_cpu_events(
+            &[swi_event(0x42, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert_eq!(debugger.swi_frames_open(), 1);
+        debugger.start_event_trace(16, TraceFilter::default());
+        assert_eq!(debugger.swi_frames_open(), 0);
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        // The matching return must not resurrect the pre-session call.
+        debugger.handle_cpu_events(
+            &[return_event(Mode::Supervisor, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert_eq!(trace_names(&debugger), vec!["exception_return"]);
     }
 
     #[test]
