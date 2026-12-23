@@ -1,5 +1,5 @@
 [package]
-name = "replay3do-cpu-fuzz"
+name = "replay3do-savestate-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"

@@ -287,8 +287,10 @@ impl SaveState {
 /// The temporary file is created exclusively in the destination directory
 /// with a random name (so concurrent saves cannot collide and a pre-existing
 /// symlink is never followed), fully written and synced, and only then
-/// renamed over the destination. On any error the guard removes the
-/// temporary file and the previous state is left untouched.
+/// renamed over the destination. Before the rename the guard removes the
+/// temporary file and the previous state is untouched; after it (a directory
+/// sync failure) the new state is already installed and the error is
+/// reported as [`StateError::DurabilityUnknown`].
 pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), StateError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
@@ -313,7 +315,8 @@ pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), Stat
     // survive a crash, so it is reported distinctly instead of pretending
     // the old state is still there.
     #[cfg(unix)]
-    if let Ok(dir_file) = std::fs::File::open(dir) {
+    {
+        let dir_file = std::fs::File::open(dir).map_err(StateError::DurabilityUnknown)?;
         dir_file.sync_all().map_err(StateError::DurabilityUnknown)?;
     }
     Ok(())
@@ -618,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_write_keeps_the_old_state_and_cleans_up() {
+    fn pre_rename_failure_keeps_the_old_state_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.bin");
         write_state(&path, &sample_state()).unwrap();

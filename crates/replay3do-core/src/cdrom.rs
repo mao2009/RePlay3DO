@@ -479,8 +479,10 @@ impl Cdrom {
         //
         // The controller path queues its READ_ID response in `ctrl_status`,
         // not `response`, and must be part of the same line.
+        // A drive READ transfer masks the drive status (the data path owns
+        // the FIFO) but never the separate controller queue.
         let status_ready =
-            (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active();
+            (!self.response.is_empty() && !self.transfer_active()) || !self.ctrl_status.is_empty();
         let data_ready = self.data_available();
         let media_changed = self.status & STATUS_MEDIA_CHANGED != 0;
         let level = (status_ready && self.poll & POLL_ENABLE_STATUS != 0)
@@ -1741,7 +1743,13 @@ mod tests {
         cd.write(0x500, XBUS_CONTROLLER, &mut media);
         assert_eq!(cd.read(0x540, &mut media) & POLL_RESPONSE, 0);
         assert!(cd.take_interrupt(), "the drive still requests the FIQ");
-        // The controller queue is part of the same line.
+        // Drain the drive response so the next assertion can only be
+        // satisfied by the controller queue (the window must be the drive).
+        cd.write(0x500, 0, &mut media);
+        while cd.queued_status() > 0 {
+            cd.read(0x580, &mut media);
+        }
+        assert!(!cd.take_interrupt(), "no condition remains after draining");
         cd.write(0x500, XBUS_CONTROLLER, &mut media);
         for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
             cd.write(0x580, byte as u32, &mut media);

@@ -18,7 +18,6 @@ All notable changes to RePlay3DO are documented here.
 * `scripts/license_gate.py` with report/gate/baseline/diff modes, JSON
   validation and a recorded baseline.
 * `fuzz/` cargo-fuzz target for save-state decoding.
-* `cpu_undefined`/`cpu_coprocessor` diagnostics (round 16 follow-up).
 
 ## [Unreleased] - Round 16
 

@@ -21,7 +21,7 @@ OUT=target/license-analysis
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode) MODE=${2:?--mode needs a value}; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) OUT=$1; shift ;;
   esac
 done

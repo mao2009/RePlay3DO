@@ -82,4 +82,4 @@ summary (`--json`) and log lines.
 | ID | New state |
 |---|---|
 | KI-035 | Investigated further: the error `0xD13D1014` is an OS-defined constant of the `0xD13D10xx` family (present in the loaded Operator/FileSystem code), not garbage. The operamath module is byte-correct at `0x040F00` (disc LBA 306-308), its private folio node matches 5DO's, and a shell task object exists; the module entry is never started. Still open. |
-| KI-037 | Low | Fuzzing | A `cargo-fuzz` target for save-state decoding exists, but only that target has been run; the other targets listed in the round-17 plan (CD packets, XBUS, CUE/BIN, ZMD, MCP, ARM, DSP) are not covered yet. |
+| KI-037 | A `cargo-fuzz` target for save-state decoding exists, but only that target has been run; the other targets listed in the round-17 plan (CD packets, XBUS, CUE/BIN, ZMD, MCP, ARM, DSP) are not covered yet. |

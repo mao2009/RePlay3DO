@@ -50,10 +50,7 @@ def load(path):
     summary = doc["summary"]
     if summary.get("diagnostics") != len(doc["diagnostics"]):
         die(f"{path}: summary.diagnostics does not match the diagnostics list")
-    blockers = sum(
-        1 for d in doc["diagnostics"]
-        if d.get("disposition") == "MERGE_BLOCKER"
-    )
+    blockers = sum(1 for d in doc["diagnostics"] if is_blocking(d))
     if summary.get("merge_blockers") != blockers:
         die(f"{path}: summary.merge_blockers does not match the list")
     return doc
@@ -71,6 +68,10 @@ def key(diag):
 def findings(doc):
     out = []
     for diag in doc["diagnostics"]:
+        missing = [k for k in ("id", "severity", "disposition", "message")
+                   if k not in diag]
+        if missing:
+            die(f"diagnostic {diag.get('title', '?')!r} is missing {missing}")
         out.append({
             "key": key(diag),
             "id": diag["id"],
@@ -99,7 +100,11 @@ def load_baseline(path):
         die(f"{path}: not valid JSON: {exc}")
     if doc.get("schema") != "replay3do-license-baseline/1":
         die(f"{path}: unsupported baseline schema")
+    if not isinstance(doc.get("entries"), list):
+        die(f"{path}: entries is not a list")
     for entry in doc["entries"]:
+        if not isinstance(entry, dict) or "key" not in entry:
+            die(f"{path}: each baseline entry must be an object with a key")
         if entry.get("approval") not in ("pending", "approved", "rejected"):
             die(f"{path}: entry {entry.get('key')} has an invalid approval state")
     return doc
@@ -161,14 +166,24 @@ def main():
         return 0
 
     if args.mode == "diff":
+        current_by_key = {f["key"]: f for f in current}
         added = [f for f in current if f["key"] not in known]
-        resolved = [e for e in baseline["entries"]
-                    if e["key"] not in {f["key"] for f in current}]
+        resolved = [e for e in baseline["entries"] if e["key"] not in current_by_key]
+        changed = [
+            (known[f["key"]], f) for f in current
+            if f["key"] in known
+            and (known[f["key"]].get("severity") != f["severity"]
+                 or known[f["key"]].get("disposition") != f["disposition"])
+        ]
         for finding in added:
             print(f"ADDED    {finding['severity']:8} {finding['key']}  {finding['message']}")
         for entry in resolved:
             print(f"RESOLVED {entry['severity']:8} {entry['key']}")
-        print(f"license-gate: {len(added)} added, {len(resolved)} resolved")
+        for old, new in changed:
+            print(f"CHANGED  {new['key']}: {old.get('severity')}/{old.get('disposition')}"
+                  f" -> {new['severity']}/{new['disposition']}")
+        print(f"license-gate: {len(added)} added, {len(resolved)} resolved, "
+              f"{len(changed)} changed")
         return 0
 
     # gate
@@ -181,6 +196,14 @@ def main():
         elif entry.get("approval") != "approved":
             print(f"GATE: unapproved blocker {finding['key']} "
                   f"({finding['severity']}, approval={entry.get('approval')})")
+            failures += 1
+        elif (entry.get("severity") != finding["severity"]
+              or entry.get("disposition") != finding["disposition"]):
+            # An approval is bound to what was triaged; an escalation is a
+            # new finding and needs a new decision.
+            print(f"GATE: blocker {finding['key']} changed since approval "
+                  f"({entry.get('severity')}/{entry.get('disposition')} -> "
+                  f"{finding['severity']}/{finding['disposition']})")
             failures += 1
     if scan["status"] != "COMPLETE" or deps["status"] != "COMPLETE":
         print(f"GATE: incomplete analysis ({scan['status']}, {deps['status']})")
