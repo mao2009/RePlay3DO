@@ -2,6 +2,29 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 21 B
+
+### Fixed
+
+* Stepping no longer skips breakpoints, module detection or value watches;
+  the starting breakpoint is ignored once and the step budget survives other
+  stops.
+* A mid-frame debugger stop keeps the frame budget, so resuming is
+  deterministic and no frame is counted twice or lost.
+* `TraceBuffer::drain` keeps the retained-byte accounting consistent.
+* Module regions are replaced, unloaded and invalidated on reset/state
+  restore; scanned and verified modules are distinguished.
+* Instruction traces never pair a stale instruction word with a new PC after
+  an exception delivery.
+* File disassembly/AIF parsing read only the requested range, and file offset
+  is separate from load address.
+
+### Added
+
+* Device-level CD/XBUS semantic events with request ids (`cd_trace`).
+* `module_unload` events, instruction-record byte budget, SWI discard
+  classification.
+
 ## [Unreleased] - Round 20 B
 
 ### Fixed

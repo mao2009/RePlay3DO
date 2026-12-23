@@ -1,6 +1,32 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 20 B)
+Updated: 2026-12-23 (round 21 B)
+
+## Round 21 B results
+
+Branch `mao2009/r19-b-debugger`, start `c6d5fda`. Subagents were still unavailable in
+the working request (the tool only appears on a later request), so the lanes ran
+sequentially in one agent; this is recorded, not reported as parallel work.
+
+| Item | Result |
+|---|---|
+| CR20B-01 stepping | Observation (module entry, value watches) is separated from stopping. Breakpoints are checked while stepping, with a one-shot ignore for the breakpoint a step starts on. Priority is documented: step budget > breakpoint > value watch. Tests cover 0/1/many steps, module observation, value watch and budget preservation. |
+| CR20B-02 frame timing | A debugger stop keeps `(start, target, instructions)`; resuming continues the same frame budget. `end_frame` runs exactly once. A reset restarts the budget. Save states are unchanged and start a new frame on load. A stop/resume run is bit-identical to a normal run (registers, RAM, cycles, instructions, frames, VCNT, CD stats). |
+| CR20B-03 memory budget | `TraceBuffer::drain` resets `retained_bytes` (full, partial and dropped iterators); tests cover drain/push/clear/shrink/limit/oversized. Instruction records get their own byte budget. Event and instruction budgets are logical retained bytes; RSS is reported separately. |
+| CR20B-04 module lifecycle | Modules have ids and generations, replace on the same base, reject overlaps, can be unloaded, and are cleared with `module_unload` events on reset and state restore. `verified` distinguishes DMA-loaded/registered from passive scans. |
+| CR20B-05 CD semantics | `CdEvent` is recorded at device points (command byte, packet complete, accepted, read begin, sector ready, read error, interrupt, reset, disc change) with a request id, then exported as `cd_trace`. Raw MMIO events remain separate; the old MMIO-to-command synthesis was removed. |
+| CR20B-06 instruction trace | `last_insn_valid` prevents a stale instruction word from being paired with a new PC after IRQ/FIQ delivery. SWI discards are classified (`retry`, `context_switch`, `mismatched_return`). |
+| CR20B-07 frame counts | Only completed frames increment the frame count; the GUI no longer counts a paused frame, and CLI reports attempts versus completed frames. |
+| CR20B-08/10/11 file parsing | `disasm`/`aif` read only the requested range with `seek`/`read_exact`, `--offset` is separate from `--address`, and invalid counts are errors instead of a silent default. |
+| CR20B-09 reset events | Reset events carry `synthetic: true`; the CD reset is also reported by the device itself (`cd_trace`). The machine reset is one synchronous operation whose per-scope events are derived. |
+| SWI re-verification | 158 calls, 146 paired returns, 12 discarded, all `mismatched_return` (no retry or context-switch cases in this run), 0 unmatched. |
+| 61,274 match | Re-verified at the new HEAD with the typed diff (PARTIAL_MATCH because 5DO has no per-instruction registers). |
+| operamath | Registered as a verified DMA module (base `0x36500`, entry `0x38230`); `module_entry` fires twice at frame 337. The entry is the AIF branch target and disassembles as valid ARM code. |
+| Operator `0xD13D1014` | Re-confirmed at the new HEAD: r0 at `0x321d8`, frame 929, `[r6+0x58]=0x40000000`, `[r6+0x5c]=0xD13D1014`. The busy bit is set at frame 629 and cleared at 930. Root cause not proven or fixed. |
+| Tests | `cargo test --workspace`: 487 passed, 0 failed (476 baseline + 11). |
+| Independent review | Not performed in this request. |
+
+Updated: 2026-12-23 (round 21 B)
 
 ## Round 20 B results
 
