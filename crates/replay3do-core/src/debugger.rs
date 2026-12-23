@@ -1309,7 +1309,6 @@ impl Debugger {
                             .last()
                             .is_some_and(|f| f.caller_mode == to_mode && f.return_pc == pc);
                         if top_matches {
-                            self.swi_returns_ambiguous += 1;
                             let swi = self.swi_stack.pop().unwrap();
                             self.emit(
                                 EventKind::SwiReturn {
@@ -1332,6 +1331,7 @@ impl Debugger {
                             // return may belong to an older frame. Frames above
                             // it did not return in order; they are discarded as
                             // `out_of_order` instead of being paired.
+                            self.swi_returns_ambiguous += 1;
                             while self.swi_stack.len() > index + 1 {
                                 let swi = self.swi_stack.pop().unwrap();
                                 // `ambiguous` counts returns, `frames_discarded`
@@ -2177,6 +2177,33 @@ mod tests {
         assert_eq!(returns, vec![(1, 0x20), (0, 0x10)]);
         assert!(debugger.swi_stack.is_empty());
         assert_eq!(debugger.swi_frames_discarded, 0);
+        assert_eq!(
+            debugger.swi_returns_ambiguous, 0,
+            "an exact pair is unambiguous"
+        );
+    }
+
+    #[test]
+    fn out_of_order_swi_return_discards_stale_frames_once() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x100),
+            swi_event(0x11, Mode::User, 0x200),
+            swi_event(0x12, Mode::User, 0x300),
+            // The oldest frame returns first: two frames above it are stale.
+            return_event(Mode::Supervisor, Mode::User, 0x100),
+        ]);
+        let returns: Vec<u32> = debugger
+            .trace
+            .iter()
+            .filter_map(|event| match event.kind {
+                EventKind::SwiReturn { number, .. } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returns, vec![0x10]);
+        assert_eq!(debugger.swi_returns_ambiguous, 1, "one ambiguous return");
+        assert_eq!(debugger.swi_frames_discarded, 2, "two discarded frames");
+        assert!(debugger.swi_stack.is_empty());
     }
 
     #[test]

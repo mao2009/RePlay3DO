@@ -7,8 +7,8 @@ Updated: 2026-12-23 (round 21 C integration)
 Round 21 C integrated validation (`mao2009/r21-c-integrated-validation`, PR
 #13): the Boot ROM loads the in-disc 3DO OS and FileSystem starts, but the
 Operator cannot open the Operamath/graphics/audio folios and no shell task is
-created. The next blocker is the kernel wait behind SWI `0x10025`. No game boot
-is claimed; status is `PARTIAL / CHECKPOINT` (condition D).
+created. The next observed failure is SWI `0x10025`; its root cause is open. No
+game boot is claimed; status is `PARTIAL / CHECKPOINT` (condition D).
 
 ## Round 21 C integrated validation (in progress)
 
@@ -102,7 +102,7 @@ startup failure.
 
 Updated: 2026-12-23 (round 20 A)
 
-## Current phase
+## Round 20 A snapshot (superseded)
 
 The in-disc 3DO OS boots through FileSystem startup, but the Operator cannot
 start the private folios (Operamath/graphics/audio) or the shell. The round-20
