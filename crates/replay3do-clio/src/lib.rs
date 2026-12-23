@@ -877,6 +877,10 @@ mod tests {
             pending,
             "no new request without a DSP INT write"
         );
+        assert!(
+            c.validate_state().is_ok(),
+            "the consumed request leaves a saveable state"
+        );
     }
 
     #[test]

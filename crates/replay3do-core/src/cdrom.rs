@@ -1005,17 +1005,17 @@ impl Cdrom {
                 // polls POLL_DATA; a read in between returns an empty FIFO.
                 return 0;
             }
-            if self.next_sector_cycle == 0 {
-                // Restored state: the phase is not saved, start it now.
-                self.next_sector_cycle = self.clock;
-            }
             self.fetch_sector(media);
-            // Do not bank credit while the guest was idle: the next sector is
-            // at least one period after the sector just delivered.
+            // Do not bank credit while the guest was idle: the next deadline
+            // is one full period after the later of the old deadline and the
+            // current clock. Taking `max` before adding (not after) is what
+            // keeps a long idle from making the following sector immediate.
+            // A restored state has `next_sector_cycle == 0`, so its first
+            // sector is immediate and the deadline starts from the clock.
             self.next_sector_cycle = self
                 .next_sector_cycle
-                .saturating_add(SECTOR_CYCLES_2X)
-                .max(self.clock);
+                .max(self.clock)
+                .saturating_add(SECTOR_CYCLES_2X);
             return self.out.pop_front().unwrap_or(0) as u32;
         }
         0
@@ -2026,6 +2026,29 @@ mod tests {
             let _ = cd.read_data_byte(&mut media);
         }
         assert!(!cd.has_data());
+    }
+
+    #[test]
+    fn pacing_deadline_does_not_bank_after_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 100));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 4]);
+        // First sector after a long idle.
+        cd.tick(SECTOR_CYCLES_2X as u32 * 4);
+        for _ in 0..2048 {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        assert!(!cd.has_data(), "after the first post-idle sector");
+        // A second long idle must not bank another immediate sector: the
+        // deadline has to move one full period past the current clock.
+        cd.tick(SECTOR_CYCLES_2X as u32 * 10);
+        for _ in 0..2048 {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        assert!(!cd.has_data(), "idle time must not bank a second credit");
+        cd.tick(SECTOR_CYCLES_2X as u32);
+        assert!(cd.has_data());
     }
 
     #[test]

@@ -197,6 +197,12 @@ impl Dsp {
         if self.pc > DMEM_MASK {
             return Err(format!("pc {:#06x} is outside the data memory", self.pc));
         }
+        if self.audio_fiq {
+            // The request is runtime-only (serde skip). CLIO consumes it in
+            // the same tick that the DSP sets it, so a pending request at a
+            // save boundary would be silently lost; reject it instead.
+            return Err("an AudioFIQ request must be consumed by CLIO before saving".into());
+        }
         if self.tick_accumulator as u64 >= SAMPLE_PERIOD_TICKS_NUM {
             return Err(format!(
                 "tick_accumulator {} is not below one sample period ({SAMPLE_PERIOD_TICKS_NUM})",
@@ -964,6 +970,18 @@ mod tests {
         dsp.dsp_write(REG_DSP_INT, 0x1234);
         assert_eq!(dsp.int, 0x1234);
         assert!(dsp.audio_fiq, "the INT write requests audio service");
+    }
+
+    #[test]
+    fn pending_audio_fiq_is_not_a_valid_saved_state() {
+        let mut dsp = Dsp::new();
+        dsp.dsp_write(REG_DSP_INT, 1);
+        assert!(
+            dsp.validate_state().is_err(),
+            "a pending request is not saved"
+        );
+        dsp.audio_fiq = false;
+        assert!(dsp.validate_state().is_ok());
     }
 
     #[test]
