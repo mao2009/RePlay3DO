@@ -461,10 +461,13 @@ impl Cdrom {
         // not `response`. `poll_value` already reports it as POLL_RESPONSE;
         // the interrupt line must see the same source or the guest would
         // poll a condition that never becomes an FIQ.
-        let status_ready =
-            (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active();
-        let data_ready = self.data_available();
-        let media_changed = self.status & STATUS_MEDIA_CHANGED != 0;
+        let status_ready = if self.controller_selected() {
+            !self.ctrl_status.is_empty()
+        } else {
+            self.drive_selected() && !self.response.is_empty() && !self.transfer_active()
+        };
+        let data_ready = self.drive_selected() && self.data_available();
+        let media_changed = self.drive_selected() && self.status & STATUS_MEDIA_CHANGED != 0;
         let level = (status_ready && self.poll & POLL_ENABLE_STATUS != 0)
             || (data_ready && self.poll & POLL_ENABLE_DATA != 0)
             || (media_changed && self.poll & POLL_ENABLE_MEDIA != 0);
@@ -566,6 +569,12 @@ impl Cdrom {
         self.selected_device() == XBUS_CONTROLLER
     }
 
+    /// Whether the drive (device 0) is selected. The drive's FIFOs and
+    /// condition bits belong to that device window.
+    fn drive_selected(&self) -> bool {
+        self.selected_device() == 0
+    }
+
     /// Poll register value shared by every XBUS selection.
     ///
     /// The poll latch is one register on the bus, not one per device: the
@@ -575,14 +584,25 @@ impl Cdrom {
     /// and the upper condition bits are derived from the drive state.
     fn poll_value(&self) -> u32 {
         let mut value = self.poll & (POLL_POWER_ON | 0x0F);
-        if (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active() {
-            value |= POLL_RESPONSE;
-        }
-        if self.data_available() {
-            value |= POLL_DATA;
-        }
-        if self.status & STATUS_MEDIA_CHANGED != 0 {
-            value |= POLL_MEDIA;
+        if self.controller_selected() {
+            if !self.ctrl_status.is_empty() {
+                value |= POLL_RESPONSE;
+            }
+        } else if self.drive_selected() {
+            if !self.response.is_empty() && !self.transfer_active() {
+                value |= POLL_RESPONSE;
+            }
+            if self.data_available() {
+                value |= POLL_DATA;
+            }
+            if self.status & STATUS_MEDIA_CHANGED != 0 {
+                value |= POLL_MEDIA;
+            }
+        } else {
+            // An unpopulated XBUS slot floats the condition bits high (open
+            // bus). The OS probe waits for the status bit before reading an
+            // identity packet, so returning zero here would stall the scan.
+            value |= POLL_RESPONSE | POLL_DATA;
         }
         value
     }
@@ -672,11 +692,19 @@ impl Cdrom {
         if self.controller_selected() {
             return self.controller_read_status();
         }
+        if !self.drive_selected() {
+            // Open bus on an unpopulated slot.
+            return 0xFF;
+        }
         self.response.pop_front().unwrap_or(0) as u32
     }
 
     /// Read one data byte (register `0x5C0`).
     pub fn read_data_byte(&mut self, media: &mut MediaManager) -> u32 {
+        if !self.drive_selected() {
+            // Open bus on an unpopulated slot.
+            return 0xFF;
+        }
         if let Some(b) = self.out.pop_front() {
             return b as u32;
         }
@@ -758,11 +786,15 @@ impl Cdrom {
             0x580..=0x5BF => {
                 if self.controller_selected() {
                     self.controller_write_command((value & 0xFF) as u8);
-                } else {
+                } else if self.drive_selected() {
                     self.write_command(&[(value & 0xFF) as u8], media);
                 }
             }
-            0x5C0..=0x5FF => self.write_param(&[(value & 0xFF) as u8], media),
+            0x5C0..=0x5FF => {
+                if self.drive_selected() {
+                    self.write_param(&[(value & 0xFF) as u8], media);
+                }
+            }
             _ => {}
         }
     }
@@ -1489,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn xbus_selection_reads_back_and_shares_the_drive_window() {
+    fn xbus_selection_is_per_device_and_unpopulated_slots_float_high() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
@@ -1500,15 +1532,32 @@ mod tests {
             assert_eq!(cd.read(0x500, &mut media), device);
             assert_eq!(cd.selected_device(), device);
         }
-        // The drive FIFO is not gated by the selection: device 1 reads the
-        // same queued response stream as device 0 (reference trace).
         cd.write(0x500, 0, &mut media);
         send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(cd.read(0x580, &mut media), CMD_DATA_PATH_CHECK as u32);
+
+        // An unpopulated slot does not expose the drive's FIFOs. Its condition
+        // bits float high (the OS probe waits for the status bit before it
+        // reads an identity packet) and the data lines read as open bus.
         cd.write(0x500, 1, &mut media);
-        assert_eq!(cd.read(0x580, &mut media), 0xAA);
+        assert_eq!(
+            cd.read(0x540, &mut media) & (POLL_RESPONSE | POLL_DATA),
+            POLL_RESPONSE | POLL_DATA
+        );
+        assert_eq!(cd.read(0x580, &mut media), 0xFF);
+        assert_eq!(cd.read(0x5C0, &mut media), 0xFF);
+        // Writes to an absent slot never reach the drive.
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+            cd.write(0x5C0, byte as u32, &mut media);
+        }
+        assert_eq!(cd.queued_status(), 4, "drive response untouched");
+        assert_eq!(cd.queued_bytes(), 0, "drive data untouched");
+
+        // The drive's queued response is still there when it is selected.
         cd.write(0x500, 0, &mut media);
-        assert_eq!(cd.read(0x580, &mut media), 0x55);
+        for expected in [CMD_DATA_PATH_CHECK, 0xAA, 0x55] {
+            assert_eq!(cd.read(0x580, &mut media), expected as u32);
+        }
     }
 
     #[test]
