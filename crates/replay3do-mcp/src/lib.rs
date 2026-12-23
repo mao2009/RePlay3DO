@@ -385,11 +385,12 @@ impl McpServer {
                 Ok(text_content(json!({"loaded": path})))
             }
             "read_memory" => {
-                let address = args
-                    .get("address")
-                    .and_then(|a| a.as_u64())
-                    .ok_or_else(|| ToolError::new("read_memory requires 'address'"))?
-                    as u32;
+                let address = u32::try_from(
+                    args.get("address")
+                        .and_then(|a| a.as_u64())
+                        .ok_or_else(|| ToolError::new("read_memory requires 'address'"))?,
+                )
+                .map_err(|_| ToolError::new("address must fit in 32 bits"))?;
                 let length = args
                     .get("length")
                     .and_then(|a| a.as_u64())
@@ -431,18 +432,22 @@ impl McpServer {
             }
             "get_performance" => Ok(text_content(json!(self.machine.performance()))),
             "write_memory" if self.debug => {
-                let address = args
-                    .get("address")
-                    .and_then(|a| a.as_u64())
-                    .ok_or_else(|| ToolError::new("write_memory requires 'address'"))?
-                    as u32;
+                let address = u32::try_from(
+                    args.get("address")
+                        .and_then(|a| a.as_u64())
+                        .ok_or_else(|| ToolError::new("write_memory requires 'address'"))?,
+                )
+                .map_err(|_| ToolError::new("address must fit in 32 bits"))?;
                 let data: Vec<u8> = args
                     .get("data")
                     .and_then(|d| d.as_array())
                     .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
                     .unwrap_or_default();
-                if address >= ADDRESS_SPACE_LIMIT {
-                    return Err(ToolError::new("address outside the emulated address space"));
+                let end = address as u64 + data.len() as u64;
+                if address >= ADDRESS_SPACE_LIMIT || end > ADDRESS_SPACE_LIMIT as u64 {
+                    return Err(ToolError::new(format!(
+                        "address range must stay below 0x{ADDRESS_SPACE_LIMIT:08x}"
+                    )));
                 }
                 self.machine.write_memory(address, &data)?;
                 Ok(text_content(
@@ -518,12 +523,16 @@ mod tests {
     use replay3do_core::MachineConfig;
 
     fn server() -> McpServer {
+        server_with_debug(false)
+    }
+
+    fn server_with_debug(debug: bool) -> McpServer {
         let machine = Machine::new(MachineConfig {
             audio_enabled: true,
             ..Default::default()
         })
         .unwrap();
-        McpServer::new(machine, std::env::current_dir().unwrap(), false)
+        McpServer::new(machine, std::env::current_dir().unwrap(), debug)
     }
 
     #[test]
@@ -590,5 +599,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("allowed root"));
+    }
+
+    #[test]
+    fn read_memory_rejects_address_above_u32() {
+        let mut s = server();
+        let resp = s
+            .handle_message(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_memory","arguments":{"address":4294967296u64,"length":1}}}))
+            .unwrap();
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("32 bits"));
+    }
+
+    #[test]
+    fn write_memory_rejects_address_above_u32() {
+        let mut s = server_with_debug(true);
+        let resp = s
+            .handle_message(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"write_memory","arguments":{"address":4294967296u64,"data":[1]}}}))
+            .unwrap();
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("32 bits"));
+    }
+
+    #[test]
+    fn write_memory_rejects_range_past_address_space() {
+        let mut s = server_with_debug(true);
+        let resp = s
+            .handle_message(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"write_memory","arguments":{"address":ADDRESS_SPACE_LIMIT - 1,"data":[1,2]}}}))
+            .unwrap();
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("address range"));
     }
 }

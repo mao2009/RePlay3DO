@@ -252,6 +252,14 @@ pub fn open_disc_within(
     root: Option<&Path>,
 ) -> Result<Box<dyn DiscBackend>> {
     let path = path.as_ref();
+    let confined;
+    let path = match root {
+        Some(root) => {
+            confined = confine_path(path, root)?;
+            confined.as_path()
+        }
+        None => path,
+    };
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -282,5 +290,79 @@ fn open_chd(path: &Path) -> Result<Box<dyn DiscBackend>> {
             "CHD requires the 'chd' feature: {}",
             path.display()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::{MediaManager, SwapPolicy};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir()
+                .join(format!("replay3do-media-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(base.join("root")).unwrap();
+            Self(base)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.0.join("root")
+        }
+
+        fn write_iso(&self, path: &Path) {
+            std::fs::write(path, vec![0u8; MODE1_SECTOR_SIZE]).unwrap();
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn from_paths_rejects_media_outside_allowed_root() {
+        let tree = TempTree::new();
+        let outside = tree.0.join("outside.iso");
+        tree.write_iso(&outside);
+
+        let result = MediaManager::from_paths(
+            vec![outside],
+            Some(0),
+            false,
+            SwapPolicy::AutoReset,
+            Some(tree.root()),
+        );
+        assert!(result.is_err(), "outside media path must be rejected");
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("outside the allowed root"));
+    }
+
+    #[test]
+    fn from_paths_loads_media_inside_allowed_root() {
+        let tree = TempTree::new();
+        let inside = tree.root().join("inside.iso");
+        tree.write_iso(&inside);
+
+        let manager = MediaManager::from_paths(
+            vec![inside],
+            Some(0),
+            false,
+            SwapPolicy::AutoReset,
+            Some(tree.root()),
+        )
+        .expect("inside media path must load");
+        assert!(manager.has_disc());
     }
 }

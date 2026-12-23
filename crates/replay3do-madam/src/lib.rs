@@ -45,6 +45,11 @@ pub const PLUT_ENTRIES: usize = 256;
 pub const MAX_WIDTH: usize = 1024;
 /// Maximum output height.
 pub const MAX_HEIGHT: usize = 480;
+/// Upper bound on work charged to one CEL: pixel writes on the literal paths
+/// and token/pixel steps on the packed path. Four screenfuls leaves normal
+/// CELs untouched while stopping guest-controlled degenerate geometry from
+/// monopolising a frame.
+const CEL_WORK_BUDGET: u64 = (MAX_WIDTH * MAX_HEIGHT * 4) as u64;
 
 pub const REG_ID: u32 = 0x000;
 pub const REG_MSYSBITS: u32 = 0x004;
@@ -329,6 +334,10 @@ pub struct MadamStats {
     pub cel_culled: u64,
     #[serde(skip)]
     pub cel_ppmpc: u64,
+    #[serde(skip)]
+    pub cel_work: u64,
+    #[serde(skip)]
+    pub cel_budget_exceeded: u64,
 }
 
 /// VDL walker state for the field currently being rendered.
@@ -1356,9 +1365,13 @@ impl Madam {
     ) {
         let xvert = xf as i64;
         let yvert = yf as i64;
+        let mut work = 0u64;
         let mut row_hdx = hdx as i64;
         let mut row_hdy = hdy as i64;
         for sy in 0..src_h {
+            if work >= CEL_WORK_BUDGET {
+                return;
+            }
             let rx = xvert + sy * vdx as i64;
             let ry = yvert + sy * vdy as i64;
             let next_hdx = row_hdx + hddx as i64;
@@ -1375,11 +1388,26 @@ impl Madam {
                 if dec.transparent {
                     continue;
                 }
-                self.fill_texel_quad(ram, cel, &dec, a, b, c, d);
+                self.fill_texel_quad(ram, cel, &dec, a, b, c, d, &mut work);
+                if work >= CEL_WORK_BUDGET {
+                    return;
+                }
             }
             row_hdx = next_hdx;
             row_hdy = next_hdy;
         }
+    }
+
+    /// Charge one unit of CEL work, returning false once the per-CEL budget
+    /// is exhausted.
+    fn charge_cel_work(&mut self, work: &mut u64) -> bool {
+        if *work >= CEL_WORK_BUDGET {
+            self.stats.cel_budget_exceeded += 1;
+            return false;
+        }
+        *work += 1;
+        self.stats.cel_work += 1;
+        true
     }
 
     /// Fill the quad spanned by one texel in 16.16 coordinates.
@@ -1398,6 +1426,7 @@ impl Madam {
         b: (i64, i64),
         c: (i64, i64),
         d: (i64, i64),
+        work: &mut u64,
     ) {
         let corners = [a, b, c, d];
         // Backface test from the projected quad's signed area
@@ -1451,6 +1480,9 @@ impl Madam {
             let first = (-(0x8000 - lo).div_euclid(65536)).max(xmin as i128);
             let last = ((hi - 0x8000).div_euclid(65536)).min(xmax as i128);
             for px in first..=last {
+                if !self.charge_cel_work(work) {
+                    return;
+                }
                 self.draw_texel(ram, cel, dec, px as i32, py as i32);
             }
         }
@@ -1616,7 +1648,8 @@ impl Madam {
             >> CECONTROL_PDCLSB_SHIFT;
         let mut pdata = source;
         let mut ycur = y;
-        for _ in 0..rows {
+        let mut work = 0u64;
+        'rows: for _ in 0..rows {
             let mut reader = VramBitReader {
                 addr: pdata,
                 bit: 0,
@@ -1625,11 +1658,9 @@ impl Madam {
             let lastaddr = pdata.wrapping_add((offset + 2) << 2);
             let mut xcur = x;
             let mut skipx = skipx_total;
-            let mut guard = 0;
             loop {
-                guard += 1;
-                if guard > 1_000_000 {
-                    break;
+                if !self.charge_cel_work(&mut work) {
+                    break 'rows;
                 }
                 let mut kind = reader.read(ram, 2);
                 if reader.addr >= lastaddr {
@@ -1653,6 +1684,9 @@ impl Madam {
                     PACK_EOL => break,
                     PACK_LITERAL => {
                         for _ in 0..count {
+                            if !self.charge_cel_work(&mut work) {
+                                break 'rows;
+                            }
                             let raw = reader.read(ram, bpp) as u16;
                             self.draw_packed_texel(ram, cel, pre0, tllsb, raw, &mut xcur, ycur);
                         }
@@ -1661,6 +1695,9 @@ impl Madam {
                     PACK_PACKED => {
                         let raw = reader.read(ram, bpp) as u16;
                         for _ in 0..count {
+                            if !self.charge_cel_work(&mut work) {
+                                break 'rows;
+                            }
                             self.draw_packed_texel(ram, cel, pre0, tllsb, raw, &mut xcur, ycur);
                         }
                     }
@@ -2906,6 +2943,43 @@ mod tests {
         assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
         assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x7C00));
         assert_eq!(m.framebuffer[2], m.background_color);
+    }
+
+    #[test]
+    fn cel_perspective_work_stays_within_budget() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        // A 1024x1024 CEL whose H vector grows every row: each texel's quad
+        // covers an ever larger slice of the screen, so an unbudgeted fill
+        // would perform ~1e11 pixel writes from one CCoB.
+        let flags =
+            CCB_YOXY | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDSIZE | CCB_LDPRS | CCB_BGND;
+        write_words(
+            &mut ram,
+            0x200,
+            &[
+                flags,
+                0,
+                0x400,
+                0,
+                0,
+                0,
+                (1 << 16) << 4,
+                (1 << 16) << 4,
+                (1024 << 16),
+                0,
+                (4096 << 16) << 4,
+                (480 << 16) << 4,
+                6 | PRE0_LINEAR | (1023 << PRE0_VCNT_SHIFT),
+                1023,
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_perspective, 1);
+        assert_eq!(m.stats.cel_budget_exceeded, 1);
+        assert!(m.stats.cel_work <= CEL_WORK_BUDGET);
     }
 
     #[test]

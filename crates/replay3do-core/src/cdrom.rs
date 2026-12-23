@@ -130,6 +130,30 @@ pub const READ_ID_RESPONSE: [u8; 12] = [
     RESPONSE_END,
 ];
 
+/// XBUS controller address, selected by the low four bits of CLIO `0x500`.
+/// The controller is the bus itself, not a drive: Portfolio uses it to read
+/// the bus identity and poll state.
+pub const XBUS_CONTROLLER: u32 = 0x0F;
+/// READ_ID response produced by the XBUS controller path: opcode, the same
+/// MEI manufacturer `0x0010` / CD-ROM device `0x0001` identity words as the
+/// drive, zero revision/flags/tag-table words, and the controller status
+/// `0xE1` (READY only; the drive-speed, spin-up, disc and door bits belong to
+/// the drive, not the controller).
+pub const XBUS_CONTROLLER_READ_ID: [u8; 12] = [
+    CMD_READ_ID,
+    0x00,
+    0x10,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0xE1,
+];
+
 pub const STATUS_DATA_AVAILABLE: u32 = 1 << 0;
 pub const STATUS_BUSY: u32 = 1 << 1;
 pub const STATUS_MEDIA_CHANGED: u32 = 1 << 2;
@@ -199,6 +223,13 @@ pub struct Cdrom {
     /// True when the last data read failed, so an error can be told apart
     /// from a valid sector that happens to contain zero bytes.
     pub last_read_error: bool,
+    /// XBUS controller path (device `0x0F`): guest-written poll bits.
+    pub ctrl_poll: u32,
+    /// XBUS controller path: device condition bits (high nibble).
+    pub ctrl_poldev: u32,
+    ctrl_cmd: [u8; PACKET_LEN],
+    ctrl_cmd_len: usize,
+    ctrl_status: VecDeque<u8>,
     packet: Vec<u8>,
     out: VecDeque<u8>,
     response: VecDeque<u8>,
@@ -232,6 +263,11 @@ impl Cdrom {
             command_name: String::new(),
             disc_id: DiscId::default(),
             last_read_error: false,
+            ctrl_poll: 0,
+            ctrl_poldev: 0,
+            ctrl_cmd: [0; PACKET_LEN],
+            ctrl_cmd_len: 0,
+            ctrl_status: VecDeque::new(),
             packet: Vec::with_capacity(PACKET_LEN),
             out: VecDeque::new(),
             response: VecDeque::new(),
@@ -252,6 +288,10 @@ impl Cdrom {
         // so the next boot starts from the same state as a fresh device.
         self.last_read_error = false;
         self.disc_changed = false;
+        self.ctrl_poll = 0;
+        self.ctrl_poldev = 0;
+        self.ctrl_cmd_len = 0;
+        self.ctrl_status.clear();
     }
 
     /// Called by the machine when a disc is inserted or ejected.
@@ -378,8 +418,81 @@ impl Cdrom {
         drive
     }
 
+    /// XBUS device address currently selected by the guest (low four bits of
+    /// CLIO `0x500`). Devices other than the CD-ROM and the controller are
+    /// not modelled, so their window reads return zero and writes are ignored.
+    pub fn selected_device(&self) -> u32 {
+        self.selected & 0x0F
+    }
+
+    fn selected_window_active(&self, offset: u32) -> bool {
+        if !(0x540..0x600).contains(&offset) {
+            return true;
+        }
+        self.selected_device() == 0
+    }
+
+    /// Whether the guest has selected the XBUS controller rather than a
+    /// device.
+    fn controller_selected(&self) -> bool {
+        self.selected_device() == XBUS_CONTROLLER
+    }
+
+    /// Poll register of the XBUS controller: guest enable bits in the low
+    /// nibble, device condition bits in the high nibble.
+    fn controller_poll(&self) -> u32 {
+        (self.ctrl_poll & 0x0F) | (self.ctrl_poldev & 0xF0)
+    }
+
+    fn controller_write_poll(&mut self, value: u32) {
+        if value & POLL_RESET != 0 {
+            self.ctrl_status.clear();
+            self.ctrl_cmd_len = 0;
+            self.ctrl_poldev &= !0xF0;
+        }
+        if value & POLL_POWER_ON != 0 {
+            self.ctrl_poldev &= !POLL_POWER_ON;
+        }
+        self.ctrl_poll = (self.ctrl_poll & 0xF0) | (value & 0x07);
+    }
+
+    fn controller_write_command(&mut self, byte: u8) {
+        if self.ctrl_cmd_len < PACKET_LEN {
+            self.ctrl_cmd[self.ctrl_cmd_len] = byte;
+            self.ctrl_cmd_len += 1;
+        }
+        if self.ctrl_cmd_len == PACKET_LEN {
+            // The controller only answers the identity query itself; every
+            // other packet is for a device and is dropped here.
+            if self.ctrl_cmd[0] == CMD_READ_ID {
+                self.ctrl_status.extend(XBUS_CONTROLLER_READ_ID);
+                self.ctrl_poldev |= POLL_RESPONSE;
+            }
+            self.ctrl_cmd_len = 0;
+        }
+    }
+
+    fn controller_read_status(&mut self) -> u32 {
+        let byte = self.ctrl_status.pop_front().unwrap_or(0);
+        if self.ctrl_status.is_empty() {
+            self.ctrl_poldev &= !POLL_RESPONSE;
+        }
+        byte as u32
+    }
+
     /// Read a CD-ROM register.
     pub fn read(&mut self, offset: u32, media: &mut MediaManager) -> u32 {
+        if self.controller_selected() {
+            return match offset {
+                0x500..=0x53F => 0,
+                0x540..=0x57F => self.controller_poll(),
+                0x580..=0x5BF => self.controller_read_status(),
+                _ => 0,
+            };
+        }
+        if !self.selected_window_active(offset) {
+            return 0;
+        }
         match offset {
             0x500..=0x53F => self.selected,
             0x540..=0x57F => {
@@ -407,11 +520,20 @@ impl Cdrom {
 
     /// Read one response byte (register `0x580`).
     pub fn read_status_byte(&mut self) -> u32 {
+        if self.controller_selected() {
+            return self.controller_read_status();
+        }
+        if !self.selected_window_active(0x580) {
+            return 0;
+        }
         self.response.pop_front().unwrap_or(0) as u32
     }
 
     /// Read one data byte (register `0x5C0`).
     pub fn read_data_byte(&mut self, media: &mut MediaManager) -> u32 {
+        if self.controller_selected() || !self.selected_window_active(0x5C0) {
+            return 0;
+        }
         if let Some(b) = self.out.pop_front() {
             return b as u32;
         }
@@ -481,6 +603,21 @@ impl Cdrom {
 
     /// Write a CD-ROM register.
     pub fn write(&mut self, offset: u32, value: u32, media: &mut MediaManager) {
+        if (0x500..0x540).contains(&offset) {
+            self.selected = value;
+            return;
+        }
+        if self.controller_selected() {
+            match offset {
+                0x540..=0x57F => self.controller_write_poll(value),
+                0x580..=0x5BF => self.controller_write_command((value & 0xFF) as u8),
+                _ => {}
+            }
+            return;
+        }
+        if !self.selected_window_active(offset) {
+            return;
+        }
         match offset {
             0x500..=0x53F => self.selected = value,
             0x540..=0x57F => {
@@ -519,6 +656,15 @@ impl Cdrom {
     /// Push bytes into the command FIFO. Every complete 7-byte packet is
     /// executed.
     pub fn write_command(&mut self, bytes: &[u8], media: &mut MediaManager) {
+        if self.controller_selected() {
+            for &b in bytes {
+                self.controller_write_command(b);
+            }
+            return;
+        }
+        if !self.selected_window_active(0x580) {
+            return;
+        }
         for &b in bytes {
             self.packet.push(b);
             if self.packet.len() == PACKET_LEN {
@@ -533,6 +679,9 @@ impl Cdrom {
     /// Parameter FIFO. The 3DO command packets are sent whole through
     /// `0x580`, so parameter bytes are appended to the current packet.
     pub fn write_param(&mut self, bytes: &[u8], media: &mut MediaManager) {
+        if self.controller_selected() {
+            return;
+        }
         self.write_command(bytes, media);
     }
 

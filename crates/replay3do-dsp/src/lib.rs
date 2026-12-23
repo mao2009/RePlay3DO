@@ -87,6 +87,9 @@ const REG_DSP_INT: u16 = 0x3EE;
 const REG_PROGRAM_COUNT: u16 = 0x3EF;
 const REG_DAC_LEFT: u16 = 0x3FE;
 const REG_DAC_RIGHT: u16 = 0x3FF;
+/// End of the register window. Addresses below it decode as registers; the
+/// rest of the 11-bit data memory is plain memory, matching the ARM window.
+const REG_WINDOW_WORDS: u16 = DMEM_MASK + 1;
 
 /// DSP ALU flags.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -230,29 +233,39 @@ impl Dsp {
         self.dmem[i] = value;
     }
 
-    /// DSP-side read of the 10-bit address space: data memory with the audio
-    /// register file overlaid at the top (mirroring the reference `dsp_read`).
+    /// DSP-side read of the 11-bit data-memory space: the audio register file
+    /// is overlaid only on the low [`REG_WINDOW_WORDS`] words, so the upper half
+    /// reads plain memory exactly as the ARM window does.
     fn dsp_read(&self, addr: u16) -> u16 {
-        match addr & DMEM_MASK {
+        let index = (addr as usize) % DMEM_WORDS;
+        if addr >= REG_WINDOW_WORDS {
+            return self.dmem[index];
+        }
+        match addr {
             REG_AUDIO_STATUS => self.audio_status,
             REG_DSP_INT => self.int,
             REG_PROGRAM_COUNT => self.program_count as u16,
             REG_DAC_LEFT => self.dac_left as u16,
             REG_DAC_RIGHT => self.dac_right as u16,
-            _ => self.dmem[(addr as usize) % DMEM_WORDS],
+            _ => self.dmem[index],
         }
     }
 
-    /// DSP-side write of the 10-bit address space (mirroring the reference
-    /// `dsp_write`). This is the only path that latches the DAC registers.
+    /// DSP-side write of the 11-bit data-memory space. This is the only path
+    /// that latches the DAC registers, and only inside the register window.
     fn dsp_write(&mut self, addr: u16, value: u16) {
-        match addr & DMEM_MASK {
+        let index = (addr as usize) % DMEM_WORDS;
+        if addr >= REG_WINDOW_WORDS {
+            self.dmem[index] = value;
+            return;
+        }
+        match addr {
             REG_AUDIO_STATUS => self.audio_status = value,
             REG_DSP_INT => self.int = value,
             REG_PROGRAM_COUNT => self.program_count = value as i16,
             REG_DAC_LEFT => self.dac_left = value as i16,
             REG_DAC_RIGHT => self.dac_right = value as i16,
-            _ => self.dmem[(addr as usize) % DMEM_WORDS] = value,
+            _ => self.dmem[index] = value,
         }
     }
 
@@ -802,6 +815,28 @@ mod tests {
         assert_eq!(dsp.dac_right, -256);
         assert_eq!(dsp.dsp_read(REG_DAC_LEFT), 0x1234);
         assert_eq!(dsp.dsp_read(REG_DAC_RIGHT), 0xFF00);
+    }
+
+    #[test]
+    fn upper_half_addresses_are_plain_dmem_on_the_dsp_side_too() {
+        let mut dsp = Dsp::new();
+        // 0x7EB is REG_AUDIO_STATUS mirrored by the old 10-bit mask, but it is
+        // outside the register window and must alias the ARM view: dmem[0x7EB].
+        dsp.dmem_write(0x7EB, 0x1234);
+        assert_eq!(dsp.dsp_read(0x7EB), 0x1234);
+        assert_eq!(dsp.audio_status, 0);
+
+        dsp.dsp_write(0x7EB, 0x5678);
+        assert_eq!(dsp.dmem_read(0x7EB), 0x5678);
+        assert_eq!(
+            dsp.audio_status, 0,
+            "must not latch the audio-status register"
+        );
+
+        // The register window itself still decodes.
+        dsp.dsp_write(REG_AUDIO_STATUS, 0x9ABC);
+        assert_eq!(dsp.dsp_read(REG_AUDIO_STATUS), 0x9ABC);
+        assert_eq!(dsp.dmem_read(REG_AUDIO_STATUS), 0);
     }
 
     #[test]

@@ -266,11 +266,92 @@ impl DiscBackend for ZmdDisc {
             .track_for_lba(lba)
             .map(|t| t.form)
             .unwrap_or(self.form);
-        let Some(user) = user_data_from_raw(&raw, form) else {
+        // Cooked MODE1/2048 sectors are stored after a synthetic 16-byte
+        // header by `read_raw_sector`, so decode from that offset instead of
+        // treating the buffer as a raw sector.
+        let user = if form == SectorForm::Mode1_2048 {
+            raw.get(16..16 + MODE1_SECTOR_SIZE)
+        } else {
+            user_data_from_raw(&raw, form)
+        };
+        let Some(user) = user else {
             return Ok(false);
         };
         let n = user.len().min(MODE1_SECTOR_SIZE);
         out[..n].copy_from_slice(&user[..n]);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use zmd_core::{ArchiveWriter, EntryRole, Limits, Manifest, WriteOptions};
+
+    const CUE_MODED1_2048: &str =
+        "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+
+    fn write_fixture(path: &Path, data: &[u8], cue: &str) {
+        let manifest = Manifest::from_json(
+            r#"{
+              "format": "ZMD",
+              "version": "0.1.0-draft",
+              "game": {"platform": "3do", "titles": {"en": "Fixture"}},
+              "media": [{
+                "id": "disc1", "type": "optical-disc", "format": "bin-cue",
+                "entry": "media/disc.cue",
+                "files": ["media/disc.cue", "media/disc.bin"]
+              }]
+            }"#,
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut writer = ArchiveWriter::create(path, manifest, WriteOptions::default()).unwrap();
+        writer
+            .writer_mut()
+            .add_entry(
+                "media/disc.bin",
+                Cursor::new(data),
+                Some(data.len() as u64),
+                EntryRole::Media,
+            )
+            .unwrap();
+        writer
+            .writer_mut()
+            .add_entry(
+                "media/disc.cue",
+                Cursor::new(cue.as_bytes()),
+                Some(cue.len() as u64),
+                EntryRole::Companion,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn mode1_2048_track_returns_cooked_sector_bytes() {
+        let sector0: [u8; MODE1_SECTOR_SIZE] = std::array::from_fn(|i| (i % 251) as u8);
+        let sector1: [u8; MODE1_SECTOR_SIZE] = std::array::from_fn(|i| (255 - i % 256) as u8);
+        let data: Vec<u8> = sector0.iter().chain(sector1.iter()).copied().collect();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("replay3do-zmd-{}-{nanos}.zmd", std::process::id()));
+
+        let result = (|| -> Result<()> {
+            write_fixture(&path, &data, CUE_MODED1_2048);
+            let mut disc = ZmdDisc::open(&path)?;
+            let mut out = [0u8; MODE1_SECTOR_SIZE];
+            assert!(disc.read_sector(0, &mut out)?);
+            assert_eq!(out, sector0);
+            assert!(disc.read_sector(1, &mut out)?);
+            assert_eq!(out, sector1);
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result.unwrap();
     }
 }
