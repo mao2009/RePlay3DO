@@ -811,3 +811,50 @@ Round-17 result at `mao2009/bullhead-r17` with the development build:
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Recording a
 finding in the baseline is not an exemption; only an Owner approval clears a
 blocker in `gate` mode.
+
+## 16.10 Round 19: hardened gate, pinned analyzer, resolved review findings
+
+Round 19 processes the nine license-related review findings that stayed open
+after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
+
+| Item | Value |
+|---|---|
+| Analyzer | `license-analyzer` 0.1.0, commit `30f6fe2283efc46d431e2c03cfeab5cf54c3f787` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `7f783b0e3a996a197dd080a119b2d25b858b8cbb5e96be744ccd00de6db9138a` (release profile, clean tree) |
+| Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
+| Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
+| Gate self-tests | `scripts/test_license_gate.py` (10 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
+
+Measured with the pinned binary at `mao2009/r19-d-quality`:
+
+| Metric | Value |
+|---|---|
+| Findings | 22 (LIC012 x1, LIC016 x1, LIC023 x9, LIC024 x11) |
+| Blocking | 7, all LIC024 MAJOR on first-party crates without a license field |
+| Third-party license violations | 0 |
+| `gate` | FAILED: 7 unapproved LIC024 blockers + no contract check (8 failures) |
+| `diff` vs baseline | 0 added, 0 resolved, 0 changed |
+| `cargo deny check licenses` | FAILED on the same unlicensed first-party crates (not exempted) |
+
+What changed in the evidence chain:
+
+* The gate validates the report JSON strictly and rejects unknown
+  severity/disposition as a format error.
+* Reports are bound to their command kind, repository, source HEAD/prefix,
+  configuration digest, tool build and session; mixing reports is rejected.
+* The tool is pinned by full commit, binary SHA-256 and profile; a dirty build
+  is rejected in gate mode.
+* Approvals are bound to the finding fingerprint and all recorded content;
+  changed findings lose the approval.
+* The contract check runs when a contract exists, and its absence is a gate
+  failure, not a pass.
+* Upstream, build provenance is rebuilt on HEAD changes, license carriers are
+  classified as documents (structured license documents included, explicit
+  `license-file` honored), and ledger error classes are preserved.
+
+Fuzzing: `savestate_decode` ran 220,549,487 executions in 901 s without a
+crash (peak RSS 587 MB, 29 edges covered). Coverage is limited by the
+magic/version header; corpus seeding is follow-up work.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** No blocker was
+exempted, no license was changed, and no approval was granted.

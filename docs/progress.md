@@ -7,6 +7,28 @@ Updated: 2026-12-23 (round 16)
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
 
+## Round 19 results
+
+Round 19 starts from `5ad981a` on `mao2009/r19-d-quality` (independent
+worktree `r19-d`). Items D-1..D-9 were discovered in round 17 and were still
+open in round 18.
+
+| Item | Result |
+|---|---|
+| R17-CR01 approval reuse (HIGH) | **FIXED.** Baseline schema v2 records the stable fingerprint, id, severity, disposition, subject, message, detected, location, package name/version/origin, license expression and evidence. Duplicate keys are rejected. An approval clears a blocker only when the key *and* every recorded field match; a changed finding is a new finding. Approvals from legacy schema/1 entries are never carried over (identity cannot be proven). Covered by `scripts/test_license_gate.py`. |
+| R17-CR02 contract check (HIGH) | **FIXED.** `check` runs whenever `license.contract.toml` exists and its report is validated like the others. A missing contract is reported as "check not run" and fails gate mode; it is never a compliance pass. This repository has no contract (Owner decision LA-01), so the contract check is currently NOT RUN and the gate fails for that reason in addition to the unapproved blockers. |
+| R17-CR03 tool pinning (MEDIUM) | **FIXED.** Gate mode requires the expected full commit, binary SHA-256, build profile and HEAD; a dirty analyzer build is rejected. The report's embedded tool build stamp must equal the binary's `--version`, and `schema_version`/`tool_version` are pinned. |
+| R17-CR04 JSON structure (MEDIUM) | **FIXED.** Strict validation of top-level fields, types, enums, `status`, `analysis_scope`, `evidence`, `summary` (including `by_id`) and diagnostics. An unknown severity or disposition is a hard format error (exit 2), never a non-blocking finding. |
+| R17-CR05 report mix-up (MEDIUM) | **FIXED.** Report `analysis` identity is validated per command kind (`scan`/`dependencies`/`check`), and all reports must agree on repository, source HEAD, source prefix, configuration digest and tool build. Two reports cannot share an execution session. A dependencies report passed as scan is rejected. |
+| R17-CR06 media_selection (MEDIUM) | **FIXED (and the simple `media_paths.len()` validation is REFUTED).** `media_selection` indexes media objects *inside the selected disc image* (ZMD archives can contain several), not entries of `media_paths`; it belongs to `media_index`, is reset on a disc change and survives an eject. Validation now requires `media_index` when the selection is non-zero and never compares it with the playlist length. Ejected, multi-disc and one-path-many-media states decode; an invalid selection fails at restore against the backend and leaves the machine untouched. Tests in `savestate.rs` and `machine.rs`. |
+| R17-CR07 baseline diff (MEDIUM) | **FIXED.** `--mode diff` reports added, resolved and changed findings (same id/subject, different fingerprint) and explicitly warns that an approval is not carried over. It shares the R17-CR01 record format. |
+| LA17-CR01 build provenance (HIGH) | **FIXED** in license-analyzer-rs. `build.rs` declares HEAD, index, `logs/HEAD`, packed refs and the branch file as rebuild inputs, and uses git only when the enclosing repository is this project. `scripts/verify-build-provenance.sh` passes for consecutive builds after a commit, dirty/untracked, detached HEAD, packed refs, linked worktree, no-git source and a copy vendored in a foreign repository. |
+| LA17-CR02 carrier over-exclusion (MEDIUM) | **FIXED** in license-analyzer-rs. Carriers are text documents: programs are excluded (`license-analyze.sh`, `license_check.py`, `LICENSE.rs`), structured license documents are parsed (JSON/YAML/TOML/SPDX tag-value), and an explicit manifest `license-file` is honored. Both false positives and misses are tested. |
+| Issue #4 re-verification | **FIXED.** `load_ledger` keeps `NotFound`, `Escape`, `PermissionDenied` and other I/O errors distinct, with regression tests for a missing ledger, traversal, an unreadable file and a directory. |
+| license-analyzer-rs pin | `30f6fe2283efc46d431e2c03cfeab5cf54c3f787` (Draft PR #6), release profile, binary SHA-256 `7f783b0e3a996a197dd080a119b2d25b858b8cbb5e96be744ccd00de6db9138a`. |
+| Fuzzing | `savestate_decode`: 220,549,487 runs in 901 s, no crash, peak RSS 587 MB. Coverage is low (29 edges) because the decoder rejects almost every input at the magic/version header; corpus and dictionary seeding is a follow-up. No new target was added for media/CD/CUE/ZMD/MCP in this round. MCP path-confinement TOCTOU is documented as residual risk with mitigations (`MCP.md`), not claimed fixed. |
+| Quality gates | fmt, build, release build, clippy and all workspace tests pass (clippy keeps pre-existing warnings in other crates; CI does not use `-D warnings`). `cargo deny check licenses` still fails on the same unlicensed first-party crates (Owner decision), matching LIC024; it is not exempted. The license gate fails on 7 unapproved LIC024 blockers plus the missing contract. |
+
 ## Round 17 results
 
 Round 17 starts from `883f64b` (PR #4, `mao2009/bullhead-r16`) on
