@@ -28,6 +28,10 @@ pub const DEFAULT_INSTRUCTION_LIMIT: usize = 262_144;
 pub const MAX_INSTRUCTION_LIMIT: usize = 4_000_000;
 /// Hard cap on a single step budget.
 pub const MAX_STEP_BUDGET: u64 = 1_000_000;
+/// Default byte budget for retained instruction records.
+pub const DEFAULT_INSTRUCTION_BYTES: usize = 64 << 20;
+/// Hard cap for the instruction-record byte budget.
+pub const MAX_INSTRUCTION_BYTES: usize = 256 << 20;
 /// Maximum instructions returned by one disassembly call.
 pub const MAX_DISASSEMBLY: usize = 256;
 /// Highest valid address in the 3DO memory map (ANVIL ROM alias + 1 MiB).
@@ -139,14 +143,39 @@ pub struct ValueWatch {
     pub hits: u64,
 }
 
+/// Outcome of [`Debugger::add_module`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ModuleRegistration {
+    Added {
+        module: ModuleRegion,
+    },
+    Replaced {
+        old: ModuleRegion,
+        new: ModuleRegion,
+    },
+    Rejected {
+        base: u32,
+        reason: String,
+    },
+}
+
 /// A known executable module region (typically an AIF image).
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleRegion {
+    /// Stable identity assigned at registration; a reload gets a new id.
+    pub id: u64,
+    /// Load generation (monotonic per debugger).
+    pub generation: u64,
     pub base: u32,
     pub size: u32,
     pub entry: u32,
     pub name: Option<String>,
+    /// Where the region came from (`aif_dma`, `aif_scan`, `registered`).
     pub source: String,
+    /// True when the header was seen in a DMA target (loaded evidence) or
+    /// explicitly registered; false for a passive scan.
+    pub verified: bool,
 }
 
 /// Why the machine stopped.
@@ -276,6 +305,8 @@ pub struct Debugger {
     pub trace: TraceBuffer,
     pub instruction_trace: VecDeque<InstructionRecord>,
     pub instruction_limit: usize,
+    /// Byte budget for retained instruction records.
+    pub instruction_byte_limit: usize,
     pub instruction_trace_enabled: bool,
     pub breakpoints: Vec<Breakpoint>,
     pub watchpoints: Vec<Watchpoint>,
@@ -283,6 +314,7 @@ pub struct Debugger {
     /// Address ranges whose writes are recorded as events without stopping.
     pub write_watches: Vec<(u32, u32)>,
     pub modules: Vec<ModuleRegion>,
+    next_module_id: u64,
     /// Stop when an exception is delivered.
     pub stop_on_exception: bool,
     /// Detect AIF headers in DMA targets and register them as modules.
@@ -290,6 +322,9 @@ pub struct Debugger {
     pub stop_reason: Option<StopReason>,
     /// Remaining instructions for a step request. `Some(0)` means "stop now".
     pub steps_remaining: Option<u64>,
+    /// Breakpoint address ignored once, so a step can leave the breakpoint it
+    /// started on without disabling it.
+    ignore_breakpoint_once: Option<u32>,
     sequence: u64,
     pub events_emitted: u64,
     pub events_dropped: u64,
@@ -319,16 +354,19 @@ impl Debugger {
             trace: TraceBuffer::disabled(),
             instruction_trace: VecDeque::new(),
             instruction_limit: DEFAULT_INSTRUCTION_LIMIT,
+            instruction_byte_limit: DEFAULT_INSTRUCTION_BYTES,
             instruction_trace_enabled: false,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             value_watches: Vec::new(),
             write_watches: Vec::new(),
             modules: Vec::new(),
+            next_module_id: 0,
             stop_on_exception: false,
             auto_module_detect: true,
             stop_reason: None,
             steps_remaining: None,
+            ignore_breakpoint_once: None,
             sequence: 0,
             events_emitted: 0,
             events_dropped: 0,
@@ -364,9 +402,18 @@ impl Debugger {
 
     /// Start instruction-level tracing with a bounded ring.
     pub fn start_instruction_trace(&mut self, limit: usize) {
-        self.instruction_limit = limit.min(MAX_INSTRUCTION_LIMIT);
+        let byte_cap =
+            self.instruction_byte_limit / std::mem::size_of::<InstructionRecord>().max(1);
+        self.instruction_limit = limit.min(MAX_INSTRUCTION_LIMIT).min(byte_cap);
         self.instruction_trace.clear();
+        self.instruction_trace.shrink_to_fit();
         self.instruction_trace_enabled = self.instruction_limit > 0;
+    }
+
+    /// Set the instruction-record byte budget (used by the next
+    /// [`Self::start_instruction_trace`]).
+    pub fn set_instruction_byte_limit(&mut self, bytes: usize) {
+        self.instruction_byte_limit = bytes.min(MAX_INSTRUCTION_BYTES);
     }
 
     pub fn stop_instruction_trace(&mut self) {
@@ -532,6 +579,11 @@ impl Debugger {
         self.write_watches.clear();
     }
 
+    /// Register a module region.
+    ///
+    /// A module with the same base is replaced; a region overlapping a
+    /// different module is rejected. The outcome is explicit so callers can
+    /// report unloads and rejections instead of guessing.
     pub fn add_module(
         &mut self,
         base: u32,
@@ -539,17 +591,88 @@ impl Debugger {
         entry: u32,
         name: Option<String>,
         source: &str,
-    ) {
-        if self.modules.len() >= MAX_MODULES || self.modules.iter().any(|m| m.base == base) {
-            return;
+    ) -> ModuleRegistration {
+        let span = size.max(4);
+        let Some(base_end) = base.checked_add(span) else {
+            return ModuleRegistration::Rejected {
+                base,
+                reason: "address overflow".to_string(),
+            };
+        };
+        let overlap = self.modules.iter().position(|module| {
+            let module_end = module.base.saturating_add(module.size.max(4));
+            base < module_end && module.base < base_end
+        });
+        let replaced = match overlap {
+            Some(index) if self.modules[index].base == base => Some(self.modules.remove(index)),
+            Some(index) => {
+                return ModuleRegistration::Rejected {
+                    base,
+                    reason: format!(
+                        "overlaps module {} at 0x{:08x}",
+                        self.modules[index].id, self.modules[index].base
+                    ),
+                }
+            }
+            None => None,
+        };
+        if replaced.is_none() && self.modules.len() >= MAX_MODULES {
+            return ModuleRegistration::Rejected {
+                base,
+                reason: "module limit".to_string(),
+            };
         }
-        self.modules.push(ModuleRegion {
+        let id = self.next_module_id;
+        self.next_module_id += 1;
+        let module = ModuleRegion {
+            id,
+            generation: id,
             base,
             size,
             entry,
             name,
             source: source.to_string(),
-        });
+            verified: source == "aif_dma" || source == "registered",
+        };
+        self.modules.push(module.clone());
+        match replaced {
+            Some(old) => ModuleRegistration::Replaced { old, new: module },
+            None => ModuleRegistration::Added { module },
+        }
+    }
+
+    /// Remove the module registered at `base`.
+    pub fn unload_module(&mut self, base: u32) -> Option<ModuleRegion> {
+        let index = self.modules.iter().position(|module| module.base == base)?;
+        Some(self.modules.remove(index))
+    }
+
+    /// Drop every module, reporting each unload. Used on reset and state
+    /// restore, where the old regions may already have been overwritten.
+    pub fn clear_modules_with_reason(
+        &mut self,
+        reason: &str,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        let modules: Vec<ModuleRegion> = std::mem::take(&mut self.modules);
+        self.current_module = None;
+        for module in modules {
+            self.emit(
+                EventKind::ModuleUnload {
+                    base: module.base,
+                    id: module.id,
+                    reason: reason.to_string(),
+                },
+                cpu,
+                frame,
+                bios_crc32,
+                media,
+                module.entry,
+            );
+        }
     }
 
     pub fn clear_modules(&mut self) {
@@ -579,7 +702,14 @@ impl Debugger {
     /// Request exactly `count` more instructions (0 stops immediately).
     pub fn set_steps(&mut self, count: u64) {
         self.steps_remaining = Some(count.min(MAX_STEP_BUDGET));
+        self.ignore_breakpoint_once = None;
         self.clear_stop();
+    }
+
+    /// Like [`Self::set_steps`], but the breakpoint at `pc` is ignored once.
+    pub fn set_steps_at(&mut self, count: u64, pc: u32) {
+        self.set_steps(count);
+        self.ignore_breakpoint_once = Some(pc);
     }
 
     pub fn steps_remaining(&self) -> Option<u64> {
@@ -620,20 +750,23 @@ impl Debugger {
         bios_crc32: u32,
         media: &Option<String>,
     ) {
-        if let Some(remaining) = self.steps_remaining {
-            if remaining == 0 {
-                self.stop(StopReason::StepLimit);
-                return;
-            }
-            self.steps_remaining = Some(remaining - 1);
-            // A step must be able to leave a breakpoint at the current PC.
+        let pc = cpu.pc();
+
+        // 1. Observation that never stops: module entry transitions are
+        // recorded during stepping too.
+        self.check_module_entry(pc, cpu, frame, bios_crc32, media);
+
+        // 2. Stop conditions, in documented priority order:
+        //    step budget exhausted > breakpoint > value watch.
+        if self.steps_remaining == Some(0) {
+            self.stop(StopReason::StepLimit);
             return;
         }
-        let pc = cpu.pc();
-        let mut hit = None;
+
+        let ignore = self.ignore_breakpoint_once.take();
         for index in 0..self.breakpoints.len() {
             let breakpoint = &self.breakpoints[index];
-            if !breakpoint.enabled || breakpoint.address != pc {
+            if !breakpoint.enabled || breakpoint.address != pc || ignore == Some(pc) {
                 continue;
             }
             let matches = match &breakpoint.condition {
@@ -641,42 +774,57 @@ impl Debugger {
                 None => true,
             };
             if matches {
-                hit = Some(index);
-                break;
-            }
-        }
-        if let Some(index) = hit {
-            self.breakpoints[index].hits += 1;
-            self.emit(
-                EventKind::Breakpoint {
-                    address: pc,
-                    reason: "pc".to_string(),
-                },
-                cpu,
-                frame,
-                bios_crc32,
-                media,
-                pc,
-            );
-            self.stop(StopReason::Breakpoint { address: pc });
-            return;
-        }
-        for watch in &self.value_watches {
-            if !watch.registers {
-                continue;
-            }
-            if let Some(index) = cpu.r.iter().enumerate().position(|(index, value)| {
-                watch.register_mask & (1 << index) != 0 && *value == watch.value
-            }) {
-                let location = format!("r{index}");
-                self.stop(StopReason::ValueWatch {
-                    value: watch.value,
-                    location,
-                });
+                self.breakpoints[index].hits += 1;
+                self.emit(
+                    EventKind::Breakpoint {
+                        address: pc,
+                        reason: "pc".to_string(),
+                    },
+                    cpu,
+                    frame,
+                    bios_crc32,
+                    media,
+                    pc,
+                );
+                self.stop(StopReason::Breakpoint { address: pc });
                 return;
             }
         }
-        self.check_module_entry(pc, cpu, frame, bios_crc32, media);
+
+        for index in 0..self.value_watches.len() {
+            let watch = &self.value_watches[index];
+            if !watch.registers {
+                continue;
+            }
+            if let Some(register) = cpu.r.iter().enumerate().position(|(index, value)| {
+                watch.register_mask & (1 << index) != 0 && *value == watch.value
+            }) {
+                let value = watch.value;
+                let location = format!("r{register}");
+                self.value_watches[index].hits += 1;
+                self.emit(
+                    EventKind::ValueSeen {
+                        value,
+                        location: location.clone(),
+                    },
+                    cpu,
+                    frame,
+                    bios_crc32,
+                    media,
+                    pc,
+                );
+                self.stop(StopReason::ValueWatch { value, location });
+                return;
+            }
+        }
+
+        // 3. Consume one instruction of the step budget only when no other
+        // condition stopped us; a breakpoint hit preserves the budget.
+        if let Some(remaining) = self.steps_remaining {
+            if remaining > 0 {
+                self.steps_remaining = Some(remaining - 1);
+            }
+        }
     }
 
     fn check_module_entry(
@@ -716,8 +864,9 @@ impl Debugger {
         cpsr_before: u32,
         registers_before: [u32; 16],
         insn: u32,
+        insn_valid: bool,
     ) {
-        if self.instruction_trace_enabled {
+        if self.instruction_trace_enabled && insn_valid {
             if self.instruction_trace.len() == self.instruction_limit {
                 self.instruction_trace.pop_front();
             }
@@ -749,30 +898,6 @@ impl Debugger {
                             media,
                             pc_before,
                         );
-                        if op == 1 && (0x0340_0580..=0x0340_05BF).contains(&address) {
-                            self.emit(
-                                EventKind::CdCommand {
-                                    command: value & 0xFF,
-                                },
-                                cpu,
-                                frame,
-                                bios_crc32,
-                                media,
-                                pc_before,
-                            );
-                        }
-                        if op == 0 && (0x0340_0580..=0x0340_05BF).contains(&address) {
-                            self.emit(
-                                EventKind::CdStatus {
-                                    status: value & 0xFF,
-                                },
-                                cpu,
-                                frame,
-                                bios_crc32,
-                                media,
-                                pc_before,
-                            );
-                        }
                         if op == 1 && (0x0340_0500..=0x0340_053F).contains(&address) {
                             self.emit(
                                 EventKind::XbusSelect {
@@ -905,6 +1030,108 @@ impl Debugger {
             }
         }
 
+        for event in bus.cdrom.take_events() {
+            let kind = match event {
+                crate::cdrom::CdEvent::CommandByte { request, value } => EventKind::CdTrace {
+                    request,
+                    event: "command_byte".to_string(),
+                    command: Some(value as u32),
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+                crate::cdrom::CdEvent::PacketComplete { request, command } => EventKind::CdTrace {
+                    request,
+                    event: "packet_complete".to_string(),
+                    command: Some(command as u32),
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+                crate::cdrom::CdEvent::CommandAccepted {
+                    request,
+                    command,
+                    read,
+                } => EventKind::CdTrace {
+                    request,
+                    event: if read {
+                        "command_accepted_read".to_string()
+                    } else {
+                        "command_accepted".to_string()
+                    },
+                    command: Some(command as u32),
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+                crate::cdrom::CdEvent::ReadBegin {
+                    request,
+                    lba,
+                    sectors,
+                } => EventKind::CdTrace {
+                    request,
+                    event: "read_begin".to_string(),
+                    command: Some(0x10),
+                    lba: Some(lba),
+                    sectors: Some(sectors),
+                    status: None,
+                },
+                crate::cdrom::CdEvent::SectorReady {
+                    request,
+                    lba,
+                    queued,
+                } => EventKind::CdTrace {
+                    request,
+                    event: "sector_ready".to_string(),
+                    command: Some(0x10),
+                    lba: Some(lba),
+                    sectors: Some(queued),
+                    status: None,
+                },
+                crate::cdrom::CdEvent::ReadError { request, status } => EventKind::CdTrace {
+                    request,
+                    event: "read_error".to_string(),
+                    command: None,
+                    lba: None,
+                    sectors: None,
+                    status: Some(status),
+                },
+                crate::cdrom::CdEvent::Interrupt { request, delivered } => EventKind::CdTrace {
+                    request,
+                    event: if delivered {
+                        "interrupt_delivered".to_string()
+                    } else {
+                        "interrupt_level".to_string()
+                    },
+                    command: None,
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+                crate::cdrom::CdEvent::Reset => EventKind::CdTrace {
+                    request: 0,
+                    event: "reset".to_string(),
+                    command: None,
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+                crate::cdrom::CdEvent::DiscChange { inserted } => EventKind::CdTrace {
+                    request: 0,
+                    event: if inserted {
+                        "disc_insert".to_string()
+                    } else {
+                        "disc_eject".to_string()
+                    },
+                    command: None,
+                    lba: None,
+                    sectors: None,
+                    status: None,
+                },
+            };
+            self.emit(kind, cpu, frame, bios_crc32, media, pc_before);
+        }
+
         if self.steps_remaining == Some(0) {
             self.stop(StopReason::StepLimit);
         }
@@ -938,7 +1165,7 @@ impl Debugger {
                 swi.call_pc,
             );
         }
-        self.current_module = None;
+        self.clear_modules_with_reason("reset", cpu, frame, bios_crc32, media);
         self.stop_reason = None;
         self.steps_remaining = None;
     }
@@ -1097,12 +1324,23 @@ impl Debugger {
                                 self.swi_returns_ambiguous += 1;
                                 self.swi_frames_discarded += 1;
                                 let swi = self.swi_stack.pop().unwrap();
+                                // Classify before discarding: a return to the
+                                // SWI instruction is a retry, a different
+                                // mode is a context switch, anything else is
+                                // a mismatched return.
+                                let class = if pc == swi.call_pc {
+                                    "retry"
+                                } else if to_mode != swi.caller_mode {
+                                    "context_switch"
+                                } else {
+                                    "mismatched_return"
+                                };
                                 self.emit(
                                     EventKind::SwiDiscarded {
                                         id: swi.id,
                                         number: swi.number,
                                         reason: format!(
-                                            "ambiguous return: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
+                                            "{class}: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
                                             swi.id,
                                             swi.depth,
                                             swi.number,
@@ -1241,32 +1479,55 @@ impl Debugger {
         {
             return;
         }
-        let overlaps = self.modules.iter().any(|module| {
-            let existing_end = module.base.saturating_add(module.size);
-            base < existing_end && module.base < image_end
-        });
-        if overlaps {
-            return;
+        match self.add_module(
+            base,
+            parsed.image_size,
+            parsed.entry,
+            parsed.name.clone(),
+            "aif_dma",
+        ) {
+            ModuleRegistration::Added { module } => {
+                self.emit(
+                    EventKind::ModuleLoad {
+                        base: module.base,
+                        entry: module.entry,
+                        name: module.name,
+                    },
+                    cpu,
+                    frame,
+                    bios_crc32,
+                    media,
+                    base,
+                );
+            }
+            ModuleRegistration::Replaced { old, new } => {
+                self.emit(
+                    EventKind::ModuleUnload {
+                        base: old.base,
+                        id: old.id,
+                        reason: "reloaded".to_string(),
+                    },
+                    cpu,
+                    frame,
+                    bios_crc32,
+                    media,
+                    old.base,
+                );
+                self.emit(
+                    EventKind::ModuleLoad {
+                        base: new.base,
+                        entry: new.entry,
+                        name: new.name,
+                    },
+                    cpu,
+                    frame,
+                    bios_crc32,
+                    media,
+                    new.base,
+                );
+            }
+            ModuleRegistration::Rejected { .. } => {}
         }
-        self.modules.push(ModuleRegion {
-            base,
-            size: parsed.image_size,
-            entry: parsed.entry,
-            name: parsed.name.clone(),
-            source: "aif_dma".to_string(),
-        });
-        self.emit(
-            EventKind::ModuleLoad {
-                base,
-                entry: parsed.entry,
-                name: parsed.name,
-            },
-            cpu,
-            frame,
-            bios_crc32,
-            media,
-            base,
-        );
     }
 
     // ---- queries -------------------------------------------------------
@@ -1396,19 +1657,34 @@ mod tests {
     }
 
     #[test]
-    fn step_budget_suppresses_breakpoints_then_stops() {
+    fn step_budget_ignores_the_starting_breakpoint_then_stops() {
         let mut debugger = Debugger::new();
         let mut bus = bus();
         let mut cpu = cpu();
         debugger.add_breakpoint(0x100, None);
-        debugger.set_steps(2);
+        debugger.set_steps_at(2, 0x100);
         debugger.before_step(&cpu, &mut bus, 0, 0, &None);
         assert!(!debugger.stop_requested(), "stepping off a breakpoint");
         assert_eq!(debugger.steps_remaining(), Some(1));
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
         assert!(!debugger.stop_requested());
-        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x104, 0x13, [0; 16], 0);
+        // The same breakpoint still fires on a later visit.
+        let mut cpu2 = Arm60::new();
+        cpu2.r[15] = 0x100;
+        debugger.before_step(&cpu2, &mut bus, 0, 0, &None);
+        assert!(matches!(
+            debugger.stop_reason,
+            Some(StopReason::Breakpoint { .. })
+        ));
+        assert_eq!(debugger.steps_remaining(), Some(1), "budget preserved");
+        debugger.clear_stop();
+        debugger.ignore_breakpoint_once = Some(0x100);
+        debugger.before_step(&cpu2, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu2, &mut bus, 0, 0, &None, 0x104, 0x13, [0; 16], 0, true,
+        );
         assert_eq!(debugger.stop_reason, Some(StopReason::StepLimit));
     }
 
@@ -1425,7 +1701,9 @@ mod tests {
             value: 0xAB,
             width: 4,
         });
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
         assert_eq!(
             debugger.stop_reason,
             Some(StopReason::Watchpoint {
@@ -1449,7 +1727,9 @@ mod tests {
             value: 0x11223344,
             width: 4,
         });
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
         assert!(matches!(
             debugger.stop_reason,
             Some(StopReason::Watchpoint { address: 0x200, .. })
@@ -1470,7 +1750,9 @@ mod tests {
             value: 0xAB,
             width: 4,
         });
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
         assert!(!debugger.stop_requested());
         let event = debugger
             .trace
@@ -1484,6 +1766,158 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn step_zero_one_and_many() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let cpu = cpu();
+
+        debugger.set_steps(0);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert_eq!(debugger.stop_reason, Some(StopReason::StepLimit));
+
+        debugger.clear_stop();
+        debugger.set_steps(1);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(!debugger.stop_requested());
+        assert_eq!(debugger.steps_remaining(), Some(0));
+        debugger.after_step(
+            &mut cpu.clone(),
+            &mut bus,
+            0,
+            0,
+            &None,
+            0,
+            0,
+            [0; 16],
+            0,
+            true,
+        );
+        assert_eq!(debugger.stop_reason, Some(StopReason::StepLimit));
+
+        debugger.clear_stop();
+        debugger.set_steps(3);
+        for _ in 0..3 {
+            debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+            let mut stepped = cpu.clone();
+            debugger.after_step(&mut stepped, &mut bus, 0, 0, &None, 0, 0, [0; 16], 0, true);
+        }
+        assert_eq!(debugger.stop_reason, Some(StopReason::StepLimit));
+    }
+
+    #[test]
+    fn module_entry_is_observed_while_stepping() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.add_module(0x1000, 0x100, 0x1040, None, "test");
+        cpu.r[15] = 0x1040;
+        debugger.set_steps(5);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(!debugger.stop_requested());
+        assert!(debugger
+            .trace
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModuleEntry { .. })));
+    }
+
+    #[test]
+    fn value_watch_still_fires_while_stepping() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let cpu = cpu();
+        debugger.add_value_watch(0x1234, true, false);
+        debugger.set_steps(5);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(matches!(
+            debugger.stop_reason,
+            Some(StopReason::ValueWatch { .. })
+        ));
+        assert_eq!(debugger.steps_remaining(), Some(5), "budget preserved");
+    }
+
+    #[test]
+    fn cd_packet_produces_request_correlated_semantic_events() {
+        use replay3do_cpu::Bus;
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(128, TraceFilter::default());
+        bus.cdrom.enable_events(256);
+        for byte in [0u8, 0, 0, 0, 0, 0, 0] {
+            bus.write8(crate::bus::CLIO_BASE + 0x580, byte as u32);
+        }
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        let traces: Vec<(u64, String)> = debugger
+            .trace
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::CdTrace { request, event, .. } => Some((*request, event.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(!traces.is_empty());
+        assert!(traces.iter().all(|(request, _)| *request == 1));
+        assert!(traces.iter().any(|(_, event)| event == "packet_complete"));
+        assert!(traces.iter().any(|(_, event)| event == "command_accepted"));
+    }
+
+    #[test]
+    fn module_reload_replaces_and_overlap_is_rejected() {
+        let mut debugger = Debugger::new();
+        let first = debugger.add_module(0x1000, 0x100, 0x1040, Some("a".into()), "aif_dma");
+        assert!(matches!(first, ModuleRegistration::Added { .. }));
+        let second = debugger.add_module(0x1000, 0x200, 0x1080, Some("b".into()), "aif_dma");
+        match second {
+            ModuleRegistration::Replaced { old, new } => {
+                assert_eq!(old.id, 0);
+                assert_eq!(new.id, 1);
+                assert_eq!(new.entry, 0x1080);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(debugger.modules.len(), 1);
+        let overlap = debugger.add_module(0x1100, 0x100, 0x1140, None, "aif_dma");
+        assert!(matches!(overlap, ModuleRegistration::Rejected { .. }));
+        assert_eq!(debugger.modules.len(), 1);
+        assert!(debugger.unload_module(0x1000).is_some());
+        assert!(debugger.modules.is_empty());
+    }
+
+    #[test]
+    fn reset_reports_module_unloads() {
+        let mut debugger = Debugger::new();
+        let cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.add_module(0x1000, 0x100, 0x1040, None, "aif_dma");
+        debugger.on_reset(&cpu, 1, 0, &None, "test");
+        assert!(debugger.modules.is_empty());
+        assert!(debugger
+            .trace
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModuleUnload { .. })));
+    }
+
+    #[test]
+    fn instruction_trace_respects_its_byte_budget() {
+        let mut debugger = Debugger::new();
+        debugger.set_instruction_byte_limit(std::mem::size_of::<InstructionRecord>() * 3);
+        debugger.start_instruction_trace(100);
+        assert_eq!(debugger.instruction_limit, 3);
+        let mut cpu = cpu();
+        let mut bus = bus();
+        for i in 0..10 {
+            debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, i, 0, [0; 16], 0, true);
+        }
+        assert_eq!(debugger.instruction_trace.len(), 3);
+        debugger.set_instruction_byte_limit(0);
+        debugger.start_instruction_trace(100);
+        assert!(!debugger.instruction_trace_enabled);
     }
 
     #[test]
@@ -1536,7 +1970,9 @@ mod tests {
             value: 0xD13D_1014,
             width: 4,
         });
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
         assert!(matches!(
             debugger.stop_reason,
             Some(StopReason::ValueWatch { .. })
@@ -1568,7 +2004,7 @@ mod tests {
         assert_eq!(debugger.trace.len(), 0);
         let mut bus = bus();
         let mut cpu = cpu();
-        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0, 0, [0; 16], 0);
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0, 0, [0; 16], 0, true);
         assert_eq!(debugger.trace.len(), 0);
     }
 
@@ -1738,7 +2174,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(discarded.contains("ambiguous"), "{discarded}");
+        assert!(discarded.contains("context_switch"), "{discarded}");
     }
 
     #[test]

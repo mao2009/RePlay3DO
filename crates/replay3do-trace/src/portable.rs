@@ -122,6 +122,10 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
             map.insert("timer".into(), json!(index));
             map.insert("cause".into(), json!(cause));
         }
+        EventKind::ModuleUnload { base, id, .. } => {
+            map.insert("module_base".into(), json!(base));
+            map.insert("module_id".into(), json!(id));
+        }
         EventKind::ModuleLoad { base, entry, .. } | EventKind::ModuleEntry { base, entry } => {
             map.insert("module_base".into(), json!(base));
             map.insert("module_entry".into(), json!(entry));
@@ -156,9 +160,14 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
         EventKind::Marker { label } => {
             map.insert("label".into(), json!(label));
         }
-        EventKind::Reset { scope, cause } => {
+        EventKind::Reset {
+            scope,
+            cause,
+            synthetic,
+        } => {
             map.insert("scope".into(), json!(scope));
             map.insert("cause".into(), json!(cause));
+            map.insert("synthetic".into(), json!(synthetic));
         }
         EventKind::Disc {
             action,
@@ -177,6 +186,27 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
         }
         EventKind::CdStatus { status } => {
             map.insert("status".into(), json!(status));
+        }
+        EventKind::CdTrace {
+            request,
+            event,
+            command,
+            lba,
+            sectors,
+            status,
+        } => {
+            map.insert("request".into(), json!(request));
+            map.insert("cd_event".into(), json!(event));
+            for (key, value) in [
+                ("command", command),
+                ("lba", lba),
+                ("sectors", sectors),
+                ("status", status),
+            ] {
+                if let Some(value) = value {
+                    map.insert(key.into(), json!(value));
+                }
+            }
         }
         EventKind::XbusSelect { device } => {
             map.insert("device".into(), json!(device));

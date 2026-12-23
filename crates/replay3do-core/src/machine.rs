@@ -135,6 +135,11 @@ pub struct Machine {
     /// Structured tracing, breakpoints and watchpoints (observation only).
     pub debugger: Debugger,
     last_frame_cycles: u64,
+    /// Partial frame in progress: (start cycle, target cycle, instructions
+    /// executed so far). A debugger stop keeps it so resuming does not grant
+    /// a fresh frame budget. It is not part of the save state; loading a state
+    /// starts a new frame.
+    frame_progress: Option<(u64, u64, u64)>,
 }
 
 impl Machine {
@@ -169,6 +174,7 @@ impl Machine {
             pc_set_enabled: false,
             debugger: Debugger::new(),
             last_frame_cycles: 0,
+            frame_progress: None,
         };
         // A small CPU event log lets the debugger see exceptions and mode
         // changes even when structured tracing is off (it is drained every
@@ -318,7 +324,7 @@ impl Machine {
     /// Run exactly `count` instructions, stopping on the last one even if a
     /// breakpoint is at the current PC.
     pub fn debugger_step(&mut self, count: u64) {
-        self.debugger.set_steps(count);
+        self.debugger.set_steps_at(count, self.cpu.pc());
         self.resume();
     }
 
@@ -411,9 +417,11 @@ impl Machine {
 
     /// Reset and record why it happened (`explicit`, `clio`, `disc_swap`).
     pub fn reset_with_cause(&mut self, cause: &str) {
+        self.frame_progress = None;
         self.record_event(replay3do_trace::EventKind::Reset {
             scope: "begin".to_string(),
             cause: cause.to_string(),
+            synthetic: true,
         });
         self.cpu.reset();
         self.bus.reset();
@@ -428,6 +436,7 @@ impl Machine {
             self.record_event(replay3do_trace::EventKind::Reset {
                 scope: scope.to_string(),
                 cause: cause.to_string(),
+                synthetic: true,
             });
         }
         self.log(format!("machine reset ({cause})"));
@@ -553,6 +562,7 @@ impl Machine {
         }
         let result = self.cpu.step(&mut self.bus);
         let insn = self.cpu.last_insn;
+        let insn_valid = self.cpu.last_insn_valid;
         self.debugger.after_step(
             &mut self.cpu,
             &mut self.bus,
@@ -563,6 +573,7 @@ impl Machine {
             cpsr_before,
             registers_before,
             insn,
+            insn_valid,
         );
         if self.debugger.stop_requested() {
             self.paused = true;
@@ -578,9 +589,13 @@ impl Machine {
                 ..Default::default()
             });
         }
-        let start = self.cpu.cycles;
-        let mut target = start + CYCLES_PER_FRAME;
-        let mut executed = 0u64;
+        let (start, mut target, mut executed) = match self.frame_progress.take() {
+            Some(progress) => progress,
+            None => {
+                let start = self.cpu.cycles;
+                (start, start + CYCLES_PER_FRAME, 0)
+            }
+        };
         let media = if self.debugger.event_trace_enabled() {
             self.current_disc()
         } else {
@@ -591,7 +606,11 @@ impl Machine {
             if let Some(kind) = self.bus.reset_request.take() {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
                 self.reset_with_cause("clio");
-                target = self.cpu.cycles + CYCLES_PER_FRAME;
+                // A hardware reset restarts the frame budget from the reset
+                // point; the pre-reset progress is deliberately discarded.
+                let restart = self.cpu.cycles;
+                target = restart + CYCLES_PER_FRAME;
+                executed = 0;
             }
             if self.pc_set_enabled {
                 self.pc_set.insert(self.cpu.pc());
@@ -623,6 +642,10 @@ impl Machine {
             }
         }
         if stopped {
+            // Keep the partial frame so a resume continues the same budget
+            // instead of starting a new one. The frame is not counted as
+            // completed.
+            self.frame_progress = Some((start, target, executed));
             let cycles = self.cpu.cycles.saturating_sub(start);
             self.last_frame_cycles = cycles;
             return Ok(FrameResult {
@@ -985,6 +1008,16 @@ impl Machine {
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
         self.bus.media = media;
+        let media_label = self.bus.media.current_label();
+        let bios_crc32 = self.bios.crc32;
+        let frame = self.frames;
+        self.debugger.clear_modules_with_reason(
+            "state restore",
+            &self.cpu,
+            frame,
+            bios_crc32,
+            &media_label,
+        );
         self.record_nvram_persistence("restore");
         self.log("save state loaded".to_string());
         Ok(())
@@ -1099,6 +1132,56 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn stopping_and_resuming_mid_frame_is_deterministic() {
+        let mut normal = machine();
+        normal.run_frames(3).unwrap();
+        let normal_snapshot = (
+            normal.cpu.r,
+            normal.cpu.cpsr,
+            normal.cpu.cycles,
+            normal.cpu.stats.instructions,
+            normal.frames,
+            normal.bus.clio.vcnt,
+            normal.bus.cdrom.stats.commands,
+            normal.bus.ram.clone(),
+        );
+
+        let mut stopped = machine();
+        stopped.set_breakpoint(0x10, None);
+        let mut completed = 0;
+        while completed < 3 {
+            let result = stopped.run_frame().unwrap();
+            if result.paused {
+                stopped.clear_stop();
+                stopped.debugger.clear_breakpoints();
+                stopped.resume();
+            } else {
+                completed += 1;
+            }
+        }
+        let stopped_snapshot = (
+            stopped.cpu.r,
+            stopped.cpu.cpsr,
+            stopped.cpu.cycles,
+            stopped.cpu.stats.instructions,
+            stopped.frames,
+            stopped.bus.clio.vcnt,
+            stopped.bus.cdrom.stats.commands,
+            stopped.bus.ram.clone(),
+        );
+        assert_eq!(normal_snapshot, stopped_snapshot);
+    }
+
+    #[test]
+    fn halted_cpu_is_not_counted_as_progress() {
+        let mut m = machine();
+        m.cpu.halted = true;
+        let result = m.run_frame().unwrap();
+        assert_eq!(result.instructions, 0);
+        assert_eq!(m.frames, 1, "the frame still completes at the target cycle");
     }
 
     #[test]

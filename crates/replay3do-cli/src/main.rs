@@ -3,6 +3,7 @@
 //! Every command runs headless and is scriptable: JSON output, explicit exit
 //! codes (0 success, 1 failure, 2 usage, 3 timeout) and a wall-clock timeout.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -421,9 +422,12 @@ struct DisasmArgs {
     file: Option<PathBuf>,
     #[command(flatten)]
     common: CommonArgs,
-    /// Address the first byte corresponds to.
+    /// Load address the first disassembled byte corresponds to.
     #[arg(long, value_parser = parse_number, default_value_t = 0)]
     address: u32,
+    /// File offset to start reading from (file input only).
+    #[arg(long, value_parser = parse_u64_number, default_value_t = 0)]
+    offset: u64,
     /// Instructions to decode.
     #[arg(long, default_value_t = 16)]
     count: usize,
@@ -438,12 +442,22 @@ struct AifArgs {
     file: Option<PathBuf>,
     #[command(flatten)]
     common: CommonArgs,
-    /// Address of the AIF header.
+    /// Load address of the AIF header.
     #[arg(long, value_parser = parse_number, default_value_t = 0)]
     address: u32,
+    /// File offset of the AIF header (file input only).
+    #[arg(long, value_parser = parse_u64_number, default_value_t = 0)]
+    offset: u64,
     /// Frames to run before reading guest memory.
     #[arg(long, default_value_t = 0)]
     frames: u64,
+}
+
+fn parse_u64_number(s: &str) -> Result<u64, std::num::ParseIntError> {
+    match s.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => s.parse(),
+    }
 }
 
 fn parse_number(s: &str) -> Result<u32, std::num::ParseIntError> {
@@ -915,7 +929,9 @@ fn cmd_debug(args: DebugArgs) -> Result<ExitCode, Failure> {
             Some((address, count)) => (
                 parse_number(address)
                     .map_err(|_| Failure::Error(format!("invalid address in '{spec}'")))?,
-                count.parse::<usize>().unwrap_or(16),
+                count.parse::<usize>().map_err(|_| {
+                    Failure::Error(format!("invalid instruction count in '{spec}'"))
+                })?,
             ),
             None => (
                 parse_number(spec)
@@ -1408,7 +1424,6 @@ fn cmd_trace_diff(args: TraceDiffArgs) -> Result<ExitCode, Failure> {
 
 fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
     if let Some(file) = &args.file {
-        let bytes = std::fs::read(file)?;
         if !args.address.is_multiple_of(4) {
             return Err(Failure::Error(format!(
                 "address 0x{:08x} is not 4-byte aligned",
@@ -1421,19 +1436,25 @@ fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
                 replay3do_core::debugger::MAX_DISASSEMBLY
             )));
         }
-        let start = args.address as usize;
-        let end = start
-            .checked_add(args.count * 4)
-            .ok_or_else(|| Failure::Error("address range overflows".to_string()))?;
-        if end > bytes.len() {
+        let length = (args.count as u64) * 4;
+        let end = args
+            .offset
+            .checked_add(length)
+            .ok_or_else(|| Failure::Error("file offset range overflows".to_string()))?;
+        let mut handle = std::fs::File::open(file)?;
+        let file_len = handle.metadata()?.len();
+        if end > file_len {
             return Err(Failure::Error(format!(
-                "address range 0x{:08x}..0x{end:08x} is past the end of {} ({} bytes)",
-                args.address,
+                "file range 0x{:x}..0x{end:x} is past the end of {} ({} bytes)",
+                args.offset,
                 file.display(),
-                bytes.len()
+                file_len
             )));
         }
-        for line in replay3do_trace::disasm::disassemble_block(&bytes[start..end], args.address) {
+        handle.seek(SeekFrom::Start(args.offset))?;
+        let mut bytes = vec![0u8; length as usize];
+        handle.read_exact(&mut bytes)?;
+        for line in replay3do_trace::disasm::disassemble_block(&bytes, args.address) {
             println!("{line}");
         }
         return Ok(ExitCode::SUCCESS);
@@ -1451,10 +1472,23 @@ fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
 fn cmd_aif(args: AifArgs) -> Result<ExitCode, Failure> {
     const HEADER: usize = 0x100;
     let bytes = if let Some(file) = &args.file {
-        // For a file, --address is the base address the image will be loaded
-        // at, not a file offset; the header is read from the start.
-        let data = std::fs::read(file)?;
-        data[..HEADER.min(data.len())].to_vec()
+        // --address is the load address; --offset selects the header in the
+        // file. Only the header window is read.
+        let mut handle = std::fs::File::open(file)?;
+        let file_len = handle.metadata()?.len();
+        if args.offset >= file_len {
+            return Err(Failure::Error(format!(
+                "offset 0x{:x} is past the end of {} ({} bytes)",
+                args.offset,
+                file.display(),
+                file_len
+            )));
+        }
+        handle.seek(SeekFrom::Start(args.offset))?;
+        let available = (file_len - args.offset) as usize;
+        let mut data = vec![0u8; HEADER.min(available)];
+        handle.read_exact(&mut data)?;
+        data
     } else {
         let mut machine = build_machine(&args.common)?;
         if args.frames > 0 {

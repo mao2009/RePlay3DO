@@ -228,6 +228,10 @@ pub struct Arm60 {
     /// Encoding of the instruction executed by the last [`Arm60::step`].
     #[serde(skip)]
     pub last_insn: u32,
+    /// False when the last step entered an exception instead of executing
+    /// the instruction at `last_pc` (so `last_insn` is stale).
+    #[serde(skip)]
+    pub last_insn_valid: bool,
     /// Bounded CPU event log (debugger/trace support, not saved).
     #[serde(skip)]
     pub events: std::collections::VecDeque<CpuEvent>,
@@ -256,6 +260,7 @@ impl Default for Arm60 {
             branched: false,
             last_pc: 0,
             last_insn: 0,
+            last_insn_valid: false,
             events: std::collections::VecDeque::new(),
             event_limit: 0,
         };
@@ -291,6 +296,7 @@ impl Arm60 {
         self.branched = false;
         self.last_pc = 0;
         self.last_insn = 0;
+        self.last_insn_valid = false;
         self.events.clear();
     }
 
@@ -621,6 +627,7 @@ impl Arm60 {
         }
         if self.fiq_line && !self.flag(FLAG_F) {
             self.exceptions.fiq += 1;
+            self.last_insn_valid = false;
             self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4, None);
             self.cycles += 4;
             bus.tick(4);
@@ -628,6 +635,7 @@ impl Arm60 {
         }
         if self.irq_line && !self.flag(FLAG_I) {
             self.exceptions.irq += 1;
+            self.last_insn_valid = false;
             self.enter_exception(VECTOR_IRQ, Mode::Irq, 4, None);
             self.cycles += 4;
             bus.tick(4);
@@ -638,6 +646,7 @@ impl Arm60 {
         let insn = bus.fetch32(pc & !3);
         self.last_pc = pc;
         self.last_insn = insn;
+        self.last_insn_valid = true;
         self.branched = false;
         self.execute(bus, insn);
         if !self.branched {
@@ -1444,6 +1453,20 @@ mod tests {
         assert_eq!(cpu.r[15], VECTOR_SWI);
         assert_eq!(cpu.r[14], 4);
         assert!(cpu.cpsr & FLAG_I != 0);
+    }
+
+    #[test]
+    fn exception_delivery_invalidates_the_last_instruction() {
+        let mut bus = bus_with(&[0xE1A0_0000]);
+        let mut cpu = Arm60::new();
+        cpu.irq_line = true;
+        cpu.cpsr &= !FLAG_I;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert!(
+            !cpu.last_insn_valid,
+            "an exception entry is not an instruction"
+        );
     }
 
     #[test]

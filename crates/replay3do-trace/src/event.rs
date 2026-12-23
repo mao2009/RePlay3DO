@@ -65,6 +65,8 @@ pub enum EventKind {
     },
     /// Control entered a registered module region.
     ModuleEntry { base: u32, entry: u32 },
+    /// A module region was replaced, unloaded or invalidated.
+    ModuleUnload { base: u32, id: u64, reason: String },
     /// Execution reached a watched PC.
     PcReach { target: u32 },
     /// A watched address was written.
@@ -79,9 +81,15 @@ pub enum EventKind {
         value: u32,
         access: String,
     },
-    /// Reset of the machine, the CPU, or a device. `scope` is `machine`,
-    /// `cpu`, `cd` or `xbus`; `cause` names the trigger.
-    Reset { scope: String, cause: String },
+    /// Reset of the machine, the CPU, or a device. `scope` is `begin`,
+    /// `machine`, `cpu`, `cd`, `xbus` or `complete`; `cause` names the trigger.
+    /// `synthetic` is true when the event was derived from the single
+    /// synchronous machine reset rather than recorded by the device itself.
+    Reset {
+        scope: String,
+        cause: String,
+        synthetic: bool,
+    },
     /// Disc tray or media change.
     Disc {
         action: String,
@@ -96,8 +104,17 @@ pub enum EventKind {
         address: u32,
         value: u32,
     },
-    /// CD status byte read from the XBUS window.
+    /// CD status byte read from the XBUS window (raw MMIO view).
     CdStatus { status: u32 },
+    /// Semantic CD/XBUS event recorded at the device processing point.
+    CdTrace {
+        request: u64,
+        event: String,
+        command: Option<u32>,
+        lba: Option<u32>,
+        sectors: Option<u32>,
+        status: Option<u32>,
+    },
     /// XBUS device selection written by the guest.
     XbusSelect { device: u32 },
     /// Free-form annotation emitted by a front end or a script.
@@ -122,6 +139,7 @@ impl EventKind {
             Self::Timer { .. } => "timer",
             Self::ModuleLoad { .. } => "module_load",
             Self::ModuleEntry { .. } => "module_entry",
+            Self::ModuleUnload { .. } => "module_unload",
             Self::PcReach { .. } => "pc_reach",
             Self::MemoryWrite { .. } => "memory_write",
             Self::ValueSeen { .. } => "value_seen",
@@ -131,6 +149,7 @@ impl EventKind {
             Self::Disc { .. } => "disc",
             Self::Nvram { .. } => "nvram",
             Self::CdStatus { .. } => "cd_status",
+            Self::CdTrace { .. } => "cd_trace",
             Self::XbusSelect { .. } => "xbus_select",
             Self::Marker { .. } => "marker",
         }
@@ -149,11 +168,12 @@ impl EventKind {
             Self::ExceptionReturn { from_mode, to_mode } => from_mode.len() + to_mode.len(),
             Self::ModeChange { from, to } => from.len() + to.len(),
             Self::ModuleLoad { name, .. } => name.as_ref().map(String::len).unwrap_or(0),
+            Self::ModuleUnload { reason, .. } => reason.len(),
             Self::ValueSeen { location, .. } => location.len(),
             Self::Breakpoint { reason, .. } => reason.len(),
             Self::Watchpoint { access, .. } => access.len(),
             Self::Marker { label } => label.len(),
-            Self::Reset { scope, cause } => scope.len() + cause.len(),
+            Self::Reset { scope, cause, .. } => scope.len() + cause.len(),
             Self::Disc {
                 action, from, to, ..
             } => {
@@ -162,6 +182,7 @@ impl EventKind {
                     + to.as_ref().map(String::len).unwrap_or(0)
             }
             Self::Nvram { op, .. } => op.len(),
+            Self::CdTrace { event, .. } => event.len(),
             _ => 0,
         }
     }
@@ -176,10 +197,12 @@ impl EventKind {
             | Self::MemoryWrite { address, .. }
             | Self::Watchpoint { address, .. }
             | Self::Breakpoint { address, .. } => Some(*address),
-            Self::ModuleLoad { base, .. } | Self::ModuleEntry { base, .. } => Some(*base),
+            Self::ModuleLoad { base, .. }
+            | Self::ModuleEntry { base, .. }
+            | Self::ModuleUnload { base, .. } => Some(*base),
             Self::PcReach { target } => Some(*target),
             Self::Nvram { address, .. } => Some(*address),
-            Self::CdStatus { .. } | Self::XbusSelect { .. } => None,
+            Self::CdStatus { .. } | Self::CdTrace { .. } | Self::XbusSelect { .. } => None,
             _ => None,
         }
     }

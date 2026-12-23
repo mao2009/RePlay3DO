@@ -254,7 +254,11 @@ impl TraceBuffer {
         self.events.iter()
     }
 
+    /// Take every retained event. `VecDeque::drain` removes the whole range
+    /// even if the iterator is dropped early, so the byte accounting is reset
+    /// here and stays consistent for every consumption pattern.
     pub fn drain(&mut self) -> impl Iterator<Item = TraceEvent> + '_ {
+        self.retained_bytes = 0;
         self.events.drain(..)
     }
 
@@ -424,6 +428,33 @@ mod tests {
         assert!(buffer.is_empty());
         assert_eq!(buffer.retained_bytes(), 0);
         assert_eq!(buffer.peak_bytes(), 0);
+    }
+
+    #[test]
+    fn drain_keeps_byte_accounting_consistent() {
+        let mut buffer = TraceBuffer::with_limits(100, 1 << 20);
+        for i in 0..5 {
+            buffer.push(event(
+                i,
+                EventKind::Marker {
+                    label: "x".repeat(32),
+                },
+            ));
+        }
+        assert!(buffer.retained_bytes() > 0);
+        {
+            let mut drained = buffer.drain();
+            let _ = drained.next();
+            // Dropping the iterator early still removes every event.
+        }
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.retained_bytes(), 0);
+        buffer.push(event(9, EventKind::Marker { label: "y".into() }));
+        assert_eq!(buffer.len(), 1);
+        assert!(buffer.retained_bytes() > 0);
+        let all: Vec<_> = buffer.drain().collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(buffer.retained_bytes(), 0);
     }
 
     #[test]
