@@ -1,11 +1,29 @@
 # Development Progress
 
-Updated: 2026-12-22 (round 14)
+Updated: 2026-12-23 (round 15)
 
 ## Current phase
 
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
+
+## Round 15 results (in progress)
+
+Round 15 runs from `c4c1e2b` on `mao2009/bullhead-r15` (Draft PR #1 target).
+
+| Item | Result |
+|---|---|
+| ZMD | `zmd-core` 0.1.0 -> 0.2.0; `zip` 2.6.1 -> 9.7.3; RUSTSEC-2026-0548 no longer in the tree. The MODE1/2048 cooked-sector offset test still passes and a new two-media archive test covers disc selection. |
+| Save states | `bincode` 1.3.3 -> `postcard` 1.2.0 (RUSTSEC-2025-0141 cleared), `STATE_VERSION` 4, bounded decode with truncation/trailing/oversized/crafted-length tests. |
+| Advisories | `cargo deny check`: advisories ok, bans ok, sources ok. `licenses` still fails only for the eleven first-party crates without a `license` field (Owner decision). |
+| DSP provenance | Shifter selector, CLIP direction, feedback composition and ALU decode re-derived; shift amounts, CLIP guard, feedback layout and ALU code map remain interoperability data. |
+| CLIO provenance | CSTAT write handler restated field by field with a table-driven test; behaviour checked for all 65,536 old/written byte pairs. |
+| MADAM provenance | VDL modulo width decode documented and derived where possible; wide-mode widths remain interoperability data. |
+| Kernel diagnostics | Writes to MADAM `ID` are captured as the OS kernel debug stream and exposed in the CLI JSON (`diag`), which makes OS boot messages visible. |
+| PC trace | The trace ring now evicts, so `--trace-pc` is bounded by its limit instead of growing without bound. |
+| Frontend | RetroArch 1.22.2 loads the release core; Psychic Detective Disc 1 renders its boot splash at 2400 frames (960x720 screenshot, 98.27% non-black). D no Shokutaku Disc 1 stays on the boot/OS screen. |
+| Boot status | The OS boots and reads the disc, but task/folio startup fails: `LCCD: Could not find xbus device`, then `oper: couldn't open 'Operamath'/'graphics'/'audio' folio, err -715722493` (`0xD556F103`), and on the 23.10 OS a shell-launch retry loop ends in `give up`. FiveDo boots the same BIOS/disc past this point, so this remains an emulation gap, not a disc problem. |
+| License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.7. |
 
 ## Round 14 results
 
