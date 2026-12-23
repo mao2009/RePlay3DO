@@ -252,7 +252,16 @@ impl DeviceBus {
     fn madam_write(&mut self, off: u32, value: u32) {
         let off = off & !3;
         match off {
-            replay3do_madam::REG_ID | replay3do_madam::REG_MSYSBITS => {}
+            // `ID` is read-only in hardware. The in-disc OS uses a write to it
+            // as its kernel debug character sink, so capture the byte instead
+            // of storing it. `MSYSBITS` writes are ignored.
+            replay3do_madam::REG_ID => {
+                self.diag_out.push(value as u8);
+                if self.diag_out.len() > 4096 {
+                    self.diag_out.remove(0);
+                }
+            }
+            replay3do_madam::REG_MSYSBITS => {}
             _ => {
                 self.madam.poke(off, value);
                 if off == REG_SPRSTRT {
@@ -1189,6 +1198,9 @@ mod tests {
         b.write8(MADAM_BASE + 3, 0x7F);
         assert_eq!(b.read32(MADAM_BASE), id, "ID is read-only");
         assert_eq!(b.read32(MADAM_BASE + 4), msys, "MSYSBITS is read-only");
+        // The ID write is the in-disc OS kernel debug character sink; the
+        // sub-word write contributes its lane byte (0x7F).
+        assert_eq!(b.diag_out, vec![0x41, 0x7F]);
     }
 
     #[test]
