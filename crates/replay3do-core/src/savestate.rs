@@ -165,6 +165,34 @@ impl SaveState {
             self.clio.dsp.dmem.len(),
             replay3do_dsp::DMEM_WORDS,
         )?;
+        // Scalar fields feed unchecked arithmetic in the device models. A
+        // crafted state must not be able to underflow a line stride, index
+        // outside the frame buffer or overflow a counter.
+        if self.madam.display_width == 0
+            || self.madam.display_width as usize > replay3do_madam::MAX_WIDTH
+        {
+            return Err(StateError::Corrupt(format!(
+                "madam.display_width {} is outside 1..={}",
+                self.madam.display_width,
+                replay3do_madam::MAX_WIDTH
+            )));
+        }
+        if self.madam.vdl.bitmap > u32::MAX - 4 * replay3do_madam::MAX_WIDTH as u32 {
+            return Err(StateError::Corrupt(format!(
+                "madam.vdl.bitmap {:#010x} is out of range",
+                self.madam.vdl.bitmap
+            )));
+        }
+        if self.madam.frame_counter == u64::MAX {
+            return Err(StateError::Corrupt(
+                "madam.frame_counter is saturated".into(),
+            ));
+        }
+        if self.cpu.cycles > u64::MAX - crate::machine::CYCLES_PER_FRAME {
+            return Err(StateError::Corrupt(
+                "cpu.cycles is too close to u64::MAX".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -259,6 +287,33 @@ mod tests {
         let err = read_state(&path).unwrap_err();
         assert!(matches!(err, StateError::Corrupt(_)), "{err}");
         assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn out_of_range_scalar_fields_are_rejected() {
+        let machine = Machine::new(MachineConfig::default()).unwrap();
+        let base = SaveState::decode(&machine.state_bytes()).unwrap();
+
+        let mut bad_width = base.clone();
+        bad_width.madam.display_width = 0;
+        assert!(matches!(
+            SaveState::decode(&bad_width.encode()),
+            Err(StateError::Corrupt(_))
+        ));
+
+        let mut bad_bitmap = base.clone();
+        bad_bitmap.madam.vdl.bitmap = u32::MAX;
+        assert!(matches!(
+            SaveState::decode(&bad_bitmap.encode()),
+            Err(StateError::Corrupt(_))
+        ));
+
+        let mut bad_cycles = base;
+        bad_cycles.cpu.cycles = u64::MAX;
+        assert!(matches!(
+            SaveState::decode(&bad_cycles.encode()),
+            Err(StateError::Corrupt(_))
+        ));
     }
 
     #[test]

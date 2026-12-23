@@ -343,6 +343,9 @@ fn find_bios(system_dir: &std::path::Path) -> Option<PathBuf> {
                 .map(|n| n.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
             p.is_file()
+                && p.metadata()
+                    .map(|m| replay3do_core::bios::BIOS_SIZES.contains(&(m.len() as usize)))
+                    .unwrap_or(false)
                 && (name.starts_with("panafz")
                     || name.contains("3do")
                     || name.contains("opera")
