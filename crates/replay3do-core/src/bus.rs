@@ -1073,6 +1073,32 @@ mod tests {
     }
 
     #[test]
+    fn xbus_dma_stops_at_a_pacing_boundary_and_keeps_the_remainder() {
+        let (mut b, _dir, _image) = iso_bus();
+        // A two-sector READ: the first sector is released immediately, the
+        // second only after a pacing period, which a zero-time DMA burst
+        // cannot cover.
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 2] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // Length is bytes minus four: 4092 requests 4096 bytes (two sectors).
+        b.madam.poke(MADAM_DMA_LENGTH, 4092);
+        b.xbus_dma();
+        assert_eq!(b.cdrom.queued_bytes(), 0, "the first sector was delivered");
+        assert_eq!(
+            b.stats.xbus_dma_underruns, 1,
+            "the second sector was not yet paced in"
+        );
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x7FC,
+            "the remainder keeps the bytes-minus-four encoding"
+        );
+        assert_ne!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+    }
+
+    #[test]
     fn xbus_status_done_is_cleared_through_0x400_not_0x404() {
         let mut b = bus();
         assert_eq!(

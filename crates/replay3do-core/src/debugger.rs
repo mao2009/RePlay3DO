@@ -1309,6 +1309,7 @@ impl Debugger {
                             .last()
                             .is_some_and(|f| f.caller_mode == to_mode && f.return_pc == pc);
                         if top_matches {
+                            self.swi_returns_ambiguous += 1;
                             let swi = self.swi_stack.pop().unwrap();
                             self.emit(
                                 EventKind::SwiReturn {
@@ -1329,11 +1330,13 @@ impl Debugger {
                         {
                             // The kernel can switch tasks inside a SWI, so a
                             // return may belong to an older frame. Frames above
-                            // it did not return in order and are discarded with
-                            // their classification instead of being paired.
+                            // it did not return in order; they are discarded as
+                            // `out_of_order` instead of being paired.
                             while self.swi_stack.len() > index + 1 {
                                 let swi = self.swi_stack.pop().unwrap();
-                                self.swi_returns_ambiguous += 1;
+                                // `ambiguous` counts returns, `frames_discarded`
+                                // counts frames: several stale frames above the
+                                // matched one are one ambiguous return.
                                 self.swi_frames_discarded += 1;
                                 self.emit(
                                     EventKind::SwiDiscarded {

@@ -621,9 +621,16 @@ impl Cdrom {
         level
     }
 
-    /// Physical drive data availability (FIFO bytes or sectors still to
-    /// fetch). This is device state, not a window view: the XBUS DMA uses it
-    /// regardless of which slot is selected.
+    /// Physical drive data availability: FIFO bytes, or a pending sector that
+    /// the pacing clock has released. This is device state, not a window
+    /// view: the XBUS DMA uses it regardless of which slot is selected.
+    ///
+    /// A DMA burst runs in zero emulated time, so it can only consume sectors
+    /// already released. A burst longer than one sector therefore stops at
+    /// the next pacing boundary, keeps the remaining length in the MADAM DMA
+    /// length register and is counted in `xbus_dma_underruns`; it is not a
+    /// silent success. Retriggering after the next sector is ready continues
+    /// the transfer.
     pub fn has_data(&self) -> bool {
         self.data_available()
     }
