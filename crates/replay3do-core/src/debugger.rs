@@ -207,7 +207,15 @@ pub fn memory_map() -> Vec<MemoryRegion> {
 
 struct SwiFrame {
     number: u32,
+    /// Return address of the SWI (`LR_svc` on entry). A supervisor exception
+    /// return restores exactly this PC when the SWI completes; a return to any
+    /// other PC is a task/context switch and does not complete this SWI.
+    return_pc: u32,
 }
+
+/// Upper bound on pending SWI frames. A task can be destroyed while inside a
+/// SWI, so unmatched frames are possible; the oldest is dropped beyond this.
+const MAX_PENDING_SWIS: usize = 256;
 
 /// Debugger state owned by [`crate::Machine`].
 pub struct Debugger {
@@ -735,6 +743,7 @@ impl Debugger {
                     vector,
                     from_mode,
                     to_mode,
+                    lr,
                     swi_number,
                     ..
                 } => {
@@ -742,7 +751,13 @@ impl Debugger {
                         ExceptionKind::Swi => {
                             let number = swi_number.unwrap_or(0);
                             let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
-                            self.swi_stack.push(SwiFrame { number });
+                            self.swi_stack.push(SwiFrame {
+                                number,
+                                return_pc: lr,
+                            });
+                            if self.swi_stack.len() > MAX_PENDING_SWIS {
+                                self.swi_stack.remove(0);
+                            }
                             EventKind::SwiCall { number, args }
                         }
                         ExceptionKind::Irq => EventKind::Irq {
@@ -806,7 +821,14 @@ impl Debugger {
                         pc_before,
                     );
                     if from_mode == Mode::Supervisor {
-                        if let Some(swi) = self.swi_stack.pop() {
+                        // Only the return to the SWI's own return address
+                        // completes it. The kernel can switch tasks inside a
+                        // SWI, so the most recent exception return often
+                        // belongs to another task; pairing it by order alone
+                        // reports a wrong SWI number and a wrong value.
+                        if let Some(index) = self.swi_stack.iter().rposition(|f| f.return_pc == pc)
+                        {
+                            let swi = self.swi_stack.remove(index);
                             self.emit(
                                 EventKind::SwiReturn {
                                     number: swi.number,
@@ -1158,6 +1180,55 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn swi_return_is_not_paired_across_a_task_switch() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        let events = vec![
+            CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            },
+            // Another task resumes from the supervisor: not this SWI's return.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x200,
+                spsr: 0x10,
+            },
+            // The original task finally returns to the instruction after its SWI.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            },
+        ];
+        debugger.handle_cpu_events(&events, &bus, &cpu, 0, 0, &None, 0x100);
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "swi_call",
+                "exception_return",
+                "exception_return",
+                "swi_return"
+            ]
+        );
+        match &debugger.trace.iter().nth(3).unwrap().kind {
+            EventKind::SwiReturn { number, .. } => assert_eq!(*number, 0x42),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(debugger.swi_stack.is_empty());
     }
 
     #[test]
