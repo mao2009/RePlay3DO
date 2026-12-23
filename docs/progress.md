@@ -169,7 +169,7 @@ startup failure.
 Updated: 2026-12-23 (round 19 B)
 Updated: 2026-12-23 (round 20 A)
 
-## Current phase
+## Round 20 A snapshot (superseded)
 
 The in-disc 3DO OS boots through FileSystem startup (M01-M05), but the Operator
 cannot start the private folios (Operamath/graphics/audio) or the shell. The
