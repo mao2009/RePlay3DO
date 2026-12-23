@@ -291,7 +291,7 @@ impl App {
                     // Count only completed frames: a debugger stop returns a
                     // paused frame that will be resumed, not a new one.
                     if let Ok(result) = self.machine.run_frame() {
-                        if !result.paused {
+                        if !result.paused && !result.halted {
                             self.frame += 1;
                         }
                     }

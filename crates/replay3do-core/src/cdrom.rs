@@ -275,7 +275,7 @@ pub enum CdEvent {
         queued_bytes: u32,
         remaining_sectors: u32,
     },
-    ReadComplete {
+    FifoDrained {
         request: u64,
         lba: u32,
     },
@@ -313,7 +313,7 @@ impl CdEvent {
             Self::CommandAccepted { .. } => "command_accepted",
             Self::ReadBegin { .. } => "read_begin",
             Self::SectorReady { .. } => "sector_ready",
-            Self::ReadComplete { .. } => "read_complete",
+            Self::FifoDrained { .. } => "fifo_drained",
             Self::ReadError { .. } => "read_error",
             Self::Abort { .. } => "abort",
             Self::Interrupt { .. } => "interrupt",
@@ -638,6 +638,14 @@ impl Cdrom {
         delivered
     }
 
+    /// Re-establish derived interrupt bookkeeping after a save-state restore.
+    ///
+    /// `last_interrupt_cause` is not saved, so it is recomputed instead of
+    /// defaulting to zero (which would emit a duplicate level event).
+    pub fn resync_after_restore(&mut self) {
+        self.last_interrupt_cause = self.interrupt_cause();
+    }
+
     /// Bit 0: status response, bit 1: data available, bit 2: media change.
     pub fn interrupt_cause(&self) -> u32 {
         let status_ready =
@@ -937,8 +945,12 @@ impl Cdrom {
                 && self.read_id != 0
                 && self.completion_id != self.read_id
             {
+                // The drive-side transfer is finished: every requested sector
+                // was supplied and the data FIFO is empty. This is NOT the OS
+                // I/O completion, which also needs DMA, interrupt delivery and
+                // the OS driver's own bookkeeping.
                 self.completion_id = self.read_id;
-                self.push_event(CdEvent::ReadComplete {
+                self.push_event(CdEvent::FifoDrained {
                     request: self.read_id,
                     lba: self.current_lba,
                 });
@@ -1497,7 +1509,7 @@ mod tests {
         );
         assert!(events
             .iter()
-            .any(|event| matches!(event, CdEvent::ReadComplete { request: 1, .. })));
+            .any(|event| matches!(event, CdEvent::FifoDrained { request: 1, .. })));
     }
 
     #[test]

@@ -440,7 +440,7 @@ impl McpServer {
                     }
                     last = self.machine.run_frame()?;
                     frames_run += 1;
-                    if last.paused {
+                    if last.paused || last.halted {
                         break;
                     }
                 }
@@ -448,6 +448,7 @@ impl McpServer {
                     "frames": count,
                     "frames_run": frames_run,
                     "paused": last.paused,
+                    "halted": last.halted,
                     "stop_reason": self.machine.stop_reason(),
                     "timed_out": timed_out,
                     "last_frame": last.frame,

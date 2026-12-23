@@ -325,21 +325,38 @@ pub struct SwiFrameInfo {
     pub session: u64,
 }
 
-/// Outcome counters for SWI call/return pairing.
+/// Outcome counters for SWI frame management and return classification.
+///
+/// Frame counters and return counters have different denominators: one frame
+/// produces at most one completed return, but unmatched returns do not belong
+/// to any frame. `frames_pending` is `created - completed - discarded`.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct SwiPairingStats {
-    /// Return matched one frame by mode, return PC and (when known) task.
-    pub exact_match: u64,
-    /// Supervisor return that matched no frame; frames were left open.
-    pub ambiguous: u64,
-    /// Supervisor return with no open frame at all.
-    pub unmatched: u64,
-    /// Frame abandoned (reset, overflow or superseded by a non-LIFO return).
-    pub discarded: u64,
-    /// Frame abandoned because of a reset/session boundary.
-    pub session_boundary: u64,
-    /// Frames whose PC/mode matched but whose task identity differed.
-    pub task_mismatch: u64,
+    pub frames_created: u64,
+    pub frames_completed: u64,
+    pub frames_discarded: u64,
+    /// Unique PC/mode/task match with known task identity.
+    pub returns_exact: u64,
+    /// Unique PC/mode match, but no task identity was available.
+    pub returns_context_unverified: u64,
+    /// More than one frame could have matched.
+    pub returns_ambiguous: u64,
+    /// Return with no matching frame.
+    pub returns_unmatched: u64,
+    /// PC/mode candidates existed but every one had a different task.
+    pub returns_task_mismatch: u64,
+    pub discarded_reset: u64,
+    pub discarded_session_boundary: u64,
+    pub discarded_task_terminated: u64,
+    pub discarded_capacity_limit: u64,
+    pub discarded_other: u64,
+}
+
+impl SwiPairingStats {
+    pub fn frames_pending(&self) -> u64 {
+        self.frames_created
+            .saturating_sub(self.frames_completed + self.frames_discarded)
+    }
 }
 
 /// Debugger state owned by [`crate::Machine`].
@@ -770,6 +787,21 @@ impl Debugger {
         self.trace_session
     }
 
+    /// Discard every pending frame of a terminated task. A task switch alone
+    /// must not discard frames; termination is an explicit event.
+    pub fn terminate_task(&mut self, task: u64) {
+        let mut index = 0;
+        while index < self.swi_stack.len() {
+            if self.swi_stack[index].task == Some(task) {
+                let swi = self.swi_stack.remove(index);
+                self.swi_stats.frames_discarded += 1;
+                self.swi_stats.discarded_task_terminated += 1;
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     /// Snapshot of the open SWI frames (oldest first) for debugger clients.
     pub fn swi_frames(&self) -> Vec<SwiFrameInfo> {
         self.swi_stack
@@ -1189,7 +1221,8 @@ impl Debugger {
         self.trace_session = self.trace_session.wrapping_add(1);
         for swi in frames {
             self.swi_frames_discarded += 1;
-            self.swi_stats.session_boundary += 1;
+            self.swi_stats.frames_discarded += 1;
+            self.swi_stats.discarded_reset += 1;
             self.emit(
                 EventKind::SwiDiscarded {
                     id: swi.id,
@@ -1244,6 +1277,8 @@ impl Debugger {
                                 if let Some(old) = self.swi_stack.first().cloned() {
                                     self.swi_stack.remove(0);
                                     self.swi_frames_discarded += 1;
+                                    self.swi_stats.frames_discarded += 1;
+                                    self.swi_stats.discarded_capacity_limit += 1;
                                     self.emit(
                                         EventKind::SwiDiscarded {
                                             id: old.id,
@@ -1258,6 +1293,7 @@ impl Debugger {
                                     );
                                 }
                             }
+                            self.swi_stats.frames_created += 1;
                             let depth = self.swi_stack.len() as u32 + 1;
                             self.swi_stack.push(SwiFrame {
                                 id,
@@ -1341,42 +1377,41 @@ impl Debugger {
                     );
                     if from_mode == Mode::Supervisor {
                         let open = self.swi_stack.len();
-                        let matching = self.swi_stack.iter().rposition(|swi| {
-                            if swi.return_pc != pc || swi.caller_mode != to_mode {
-                                return false;
+                        let mut candidates: Vec<usize> = (0..open)
+                            .filter(|index| {
+                                let swi = &self.swi_stack[*index];
+                                swi.return_pc == pc && swi.caller_mode == to_mode
+                            })
+                            .collect();
+                        if self.current_task.is_some() {
+                            let before = candidates.len();
+                            candidates.retain(|index| {
+                                match (self.swi_stack[*index].task, self.current_task) {
+                                    (Some(frame_task), Some(task)) => frame_task == task,
+                                    _ => true,
+                                }
+                            });
+                            if candidates.is_empty() && before > 0 {
+                                self.swi_stats.returns_task_mismatch += before as u64;
                             }
-                            match (swi.task, self.current_task) {
-                                (Some(frame_task), Some(task)) => frame_task == task,
-                                _ => true,
+                        }
+                        if candidates.len() == 1 {
+                            let index = candidates[0];
+                            let swi = self.swi_stack.remove(index);
+                            let context_verified =
+                                self.current_task.is_some() && swi.task.is_some();
+                            if context_verified {
+                                self.swi_stats.returns_exact += 1;
+                            } else {
+                                self.swi_stats.returns_context_unverified += 1;
                             }
-                        });
-                        if let Some(index) = matching {
-                            // Frames above the match belong to a task that
-                            // switched away; they cannot return any more.
-                            while self.swi_stack.len() > index + 1 {
-                                let swi = self.swi_stack.pop().unwrap();
-                                self.swi_stats.discarded += 1;
-                                self.swi_frames_discarded += 1;
-                                self.emit(
-                                    EventKind::SwiDiscarded {
-                                        id: swi.id,
-                                        number: swi.number,
-                                        reason: "superseded by a non-LIFO return".to_string(),
-                                    },
-                                    cpu,
-                                    frame,
-                                    bios_crc32,
-                                    media,
-                                    pc,
-                                );
-                            }
-                            let swi = self.swi_stack.pop().unwrap();
-                            self.swi_stats.exact_match += 1;
+                            self.swi_stats.frames_completed += 1;
                             self.emit(
                                 EventKind::SwiReturn {
                                     id: swi.id,
                                     number: swi.number,
                                     value: cpu.r[0],
+                                    context_verified,
                                 },
                                 cpu,
                                 frame,
@@ -1385,18 +1420,12 @@ impl Debugger {
                                 pc,
                             );
                         } else {
-                            let task_mismatches = self
-                                .swi_stack
-                                .iter()
-                                .filter(|swi| swi.return_pc == pc && swi.caller_mode == to_mode)
-                                .count();
-                            self.swi_stats.task_mismatch += task_mismatches as u64;
-                            if open == 0 {
-                                self.swi_stats.unmatched += 1;
-                                self.swi_returns_unmatched += 1;
-                            } else {
-                                self.swi_stats.ambiguous += 1;
+                            if candidates.len() > 1 {
+                                self.swi_stats.returns_ambiguous += 1;
                                 self.swi_returns_ambiguous += 1;
+                            } else {
+                                self.swi_stats.returns_unmatched += 1;
+                                self.swi_returns_unmatched += 1;
                             }
                             self.emit(
                                 EventKind::SwiUnmatched {
@@ -1707,7 +1736,7 @@ fn cd_trace_kind(event: crate::cdrom::CdEvent) -> EventKind {
             *remaining_sectors = Some(rem);
             *sector_size = Some(crate::cdrom::SECTOR_SIZE);
         }
-        CdEvent::ReadComplete {
+        CdEvent::FifoDrained {
             request: id,
             lba: l,
         } => {
@@ -2429,7 +2458,7 @@ mod tests {
         let names = trace_names(&debugger);
         assert!(!names.contains(&"swi_return"), "{names:?}");
         assert!(names.contains(&"swi_unmatched"));
-        assert_eq!(debugger.swi_stats.ambiguous, 1);
+        assert_eq!(debugger.swi_stats.returns_unmatched, 1);
         assert_eq!(
             debugger.swi_stack.len(),
             1,
@@ -2445,13 +2474,13 @@ mod tests {
             // but a different return address.
             return_event(Mode::Supervisor, Mode::System, 0x8000),
         ]);
-        assert_eq!(debugger.swi_stats.ambiguous, 1);
+        assert_eq!(debugger.swi_stats.returns_unmatched, 1);
         assert_eq!(debugger.swi_stack.len(), 1);
         assert!(trace_names(&debugger).contains(&"swi_unmatched"));
     }
 
     #[test]
-    fn non_lifo_return_pairs_the_matching_frame_and_discards_inner_ones() {
+    fn non_lifo_return_pairs_the_matching_frame_and_keeps_others() {
         let debugger = paired_swi_test(&[
             swi_event(0x10, Mode::User, 0x104),
             swi_event(0x20, Mode::Supervisor, 0x204),
@@ -2459,9 +2488,9 @@ mod tests {
             // task that switched away.
             return_event(Mode::Supervisor, Mode::User, 0x104),
         ]);
-        assert_eq!(debugger.swi_stats.exact_match, 1);
-        assert_eq!(debugger.swi_stats.discarded, 1);
-        assert!(debugger.swi_stack.is_empty());
+        assert_eq!(debugger.swi_stats.returns_context_unverified, 1);
+        assert_eq!(debugger.swi_stats.frames_discarded, 0);
+        assert_eq!(debugger.swi_stack.len(), 1, "the inner task frame is kept");
         let returns: Vec<u32> = debugger
             .trace
             .iter()
@@ -2471,6 +2500,47 @@ mod tests {
             })
             .collect();
         assert_eq!(returns, vec![0x10]);
+    }
+
+    #[test]
+    fn task_switches_keep_each_tasks_pending_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        let step = |debugger: &mut Debugger, event: CpuEventKind| {
+            debugger.handle_cpu_events(&[event], &bus, &cpu, 0, 0, &None, 0x100);
+        };
+        debugger.set_task_identity(Some(1));
+        step(&mut debugger, swi_event(0xA, Mode::User, 0x104));
+        debugger.set_task_identity(Some(2));
+        step(&mut debugger, swi_event(0xB, Mode::User, 0x204));
+        debugger.set_task_identity(Some(1));
+        step(
+            &mut debugger,
+            return_event(Mode::Supervisor, Mode::User, 0x104),
+        );
+        assert_eq!(debugger.swi_stats.returns_exact, 1);
+        assert_eq!(debugger.swi_stack.len(), 1, "task B frame survives");
+        debugger.set_task_identity(Some(2));
+        step(
+            &mut debugger,
+            return_event(Mode::Supervisor, Mode::User, 0x204),
+        );
+        assert_eq!(debugger.swi_stats.returns_exact, 2);
+        assert_eq!(debugger.swi_stats.frames_completed, 2);
+        assert_eq!(debugger.swi_stats.frames_discarded, 0);
+        assert!(debugger.swi_stack.is_empty());
+    }
+
+    #[test]
+    fn pc_mode_only_match_is_context_unverified() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            return_event(Mode::Supervisor, Mode::User, 0x104),
+        ]);
+        assert_eq!(debugger.swi_stats.returns_context_unverified, 1);
+        assert_eq!(debugger.swi_stats.returns_exact, 0);
     }
 
     #[test]
@@ -2499,8 +2569,8 @@ mod tests {
             &None,
             0x104,
         );
-        assert_eq!(debugger.swi_stats.task_mismatch, 1);
-        assert_eq!(debugger.swi_stats.exact_match, 0);
+        assert_eq!(debugger.swi_stats.returns_task_mismatch, 1);
+        assert_eq!(debugger.swi_stats.returns_exact, 0);
         assert_eq!(debugger.swi_stack.len(), 1);
     }
 

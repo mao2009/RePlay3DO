@@ -27,7 +27,14 @@ pub enum EventKind {
         depth: u32,
     },
     /// A SWI handler returned to the frame that called it.
-    SwiReturn { id: u64, number: u32, value: u32 },
+    SwiReturn {
+        id: u64,
+        number: u32,
+        value: u32,
+        /// True only when a task/context identity confirmed the match.
+        /// PC and mode alone give a context-unverified match.
+        context_verified: bool,
+    },
     /// A SWI frame was abandoned (reset, overflow, or an ambiguous return).
     SwiDiscarded {
         id: u64,

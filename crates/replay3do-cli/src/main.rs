@@ -606,9 +606,9 @@ fn run_loop(
             }
         }
         on_frame(machine, frame)?;
-        machine.run_frame()?;
+        let result = machine.run_frame()?;
         ran += 1;
-        if machine.is_paused() {
+        if machine.is_paused() || result.halted {
             break;
         }
     }

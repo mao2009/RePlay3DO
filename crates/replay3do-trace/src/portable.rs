@@ -90,10 +90,16 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
                 map.insert(format!("arg{index}"), json!(arg));
             }
         }
-        EventKind::SwiReturn { id, number, value } => {
+        EventKind::SwiReturn {
+            id,
+            number,
+            value,
+            context_verified,
+        } => {
             map.insert("swi_id".into(), json!(id));
             map.insert("swi_number".into(), json!(number));
             map.insert("return_value".into(), json!(value));
+            map.insert("context_verified".into(), json!(context_verified));
         }
         EventKind::SwiDiscarded { id, number, reason } => {
             map.insert("swi_id".into(), json!(id));

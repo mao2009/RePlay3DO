@@ -59,7 +59,10 @@ pub struct FrameResult {
     pub frame: u64,
     pub cycles: u64,
     pub instructions: u64,
+    /// A debugger stop interrupted the frame; it resumes later.
     pub paused: bool,
+    /// The CPU halted; no further guest time can advance.
+    pub halted: bool,
 }
 
 /// Register snapshot for debuggers and MCP clients.
@@ -135,10 +138,11 @@ pub struct Machine {
     /// Structured tracing, breakpoints and watchpoints (observation only).
     pub debugger: Debugger,
     last_frame_cycles: u64,
-    /// Partial frame in progress: (start cycle, target cycle, instructions
-    /// executed so far). A debugger stop keeps it so resuming does not grant
-    /// a fresh frame budget. It is not part of the save state; loading a state
-    /// starts a new frame.
+    /// Partial frame in progress: (frame start cycle, frame target cycle,
+    /// instructions executed in the frame). The target is always
+    /// `start + CYCLES_PER_FRAME`. Every execution API services this clock, so
+    /// frame completion events are never skipped; a debugger stop keeps the
+    /// progress. It is saved in save state v5.
     frame_progress: Option<(u64, u64, u64)>,
 }
 
@@ -575,10 +579,39 @@ impl Machine {
             insn,
             insn_valid,
         );
+        // Frame completion is part of executing the instruction: service it
+        // even when a breakpoint stops us right after.
+        self.service_frame_boundary();
         if self.debugger.stop_requested() {
             self.paused = true;
         }
         Some(result)
+    }
+
+    /// Advance the frame clock after an executed instruction.
+    ///
+    /// Every API (`run_frame`, `run_cycles`, `step_instruction`, debugger step,
+    /// libretro) goes through `step_hooked`, so `end_frame` runs exactly once
+    /// per `CYCLES_PER_FRAME` of guest time regardless of how execution was
+    /// driven. A single instruction can overshoot the target but cannot span
+    /// more than one frame.
+    fn service_frame_boundary(&mut self) {
+        loop {
+            let (start, target, instructions) = match self.frame_progress {
+                Some(progress) => progress,
+                None => {
+                    let start = self.cpu.cycles;
+                    (start, start.saturating_add(CYCLES_PER_FRAME), 0)
+                }
+            };
+            if self.cpu.cycles < target {
+                self.frame_progress = Some((start, target, instructions));
+                return;
+            }
+            self.end_frame();
+            let start = target;
+            self.frame_progress = Some((start, start.saturating_add(CYCLES_PER_FRAME), 0));
+        }
     }
 
     pub fn run_frame(&mut self) -> Result<FrameResult, MachineError> {
@@ -589,28 +622,20 @@ impl Machine {
                 ..Default::default()
             });
         }
-        let (start, mut target, mut executed) = match self.frame_progress.take() {
-            Some(progress) => progress,
-            None => {
-                let start = self.cpu.cycles;
-                (start, start + CYCLES_PER_FRAME, 0)
-            }
-        };
+        let start_frames = self.frames;
+        let start_cycles = self.cpu.cycles;
+        let mut executed = 0u64;
         let media = if self.debugger.event_trace_enabled() {
             self.current_disc()
         } else {
             None
         };
         let mut stopped = false;
-        while self.cpu.cycles < target {
+        let mut halted = false;
+        while self.frames == start_frames {
             if let Some(kind) = self.bus.reset_request.take() {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
                 self.reset_with_cause("clio");
-                // A hardware reset restarts the frame budget from the reset
-                // point; the pre-reset progress is deliberately discarded.
-                let restart = self.cpu.cycles;
-                target = restart + CYCLES_PER_FRAME;
-                executed = 0;
             }
             if self.pc_set_enabled {
                 self.pc_set.insert(self.cpu.pc());
@@ -629,7 +654,10 @@ impl Machine {
                     stopped = true;
                     break;
                 }
-                Some(StepResult::Halted) => break,
+                Some(StepResult::Halted) => {
+                    halted = true;
+                    break;
+                }
                 Some(StepResult::Executed) => executed += 1,
             }
             if self.debugger.stop_requested() {
@@ -641,28 +669,14 @@ impl Machine {
                 break;
             }
         }
-        if stopped {
-            // Keep the partial frame so a resume continues the same budget
-            // instead of starting a new one. The frame is not counted as
-            // completed.
-            self.frame_progress = Some((start, target, executed));
-            let cycles = self.cpu.cycles.saturating_sub(start);
-            self.last_frame_cycles = cycles;
-            return Ok(FrameResult {
-                frame: self.frames,
-                cycles,
-                instructions: executed,
-                paused: true,
-            });
-        }
-        self.end_frame();
-        let cycles = self.cpu.cycles.saturating_sub(start);
+        let cycles = self.cpu.cycles.saturating_sub(start_cycles);
         self.last_frame_cycles = cycles;
         Ok(FrameResult {
             frame: self.frames,
             cycles,
             instructions: executed,
-            paused: false,
+            paused: stopped,
+            halted,
         })
     }
 
@@ -706,10 +720,9 @@ impl Machine {
 
     /// Execute at most `cycles` additional CPU cycles.
     ///
-    /// Contract: only [`Self::run_frame`] owns frame progress and calls
-    /// `end_frame`. `run_cycles` (and [`Self::step_instruction`]) execute guest
-    /// time without completing a frame; a partial frame resumes on the next
-    /// `run_frame`, which completes immediately if its target was passed.
+    /// Contract: every execution API drives the same frame clock, so
+    /// `end_frame` runs exactly once per `CYCLES_PER_FRAME` of guest time and
+    /// frame events are never skipped when `run_cycles` crosses a boundary.
     /// Mixing APIs is allowed and never counts a frame twice.
     pub fn run_cycles(&mut self, cycles: u64) -> u64 {
         let target = self.cpu.cycles + cycles;
@@ -1021,6 +1034,7 @@ impl Machine {
         self.bus.madam = state.madam;
         self.bus.clio = state.clio;
         self.bus.cdrom = state.cdrom;
+        self.bus.cdrom.resync_after_restore();
         self.bus.reset_request = state.reset_request;
         self.bus.rom_overlay = state.rom_overlay;
         self.frames = state.frames;
@@ -1028,12 +1042,6 @@ impl Machine {
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
         self.frame_progress = state.frame_progress;
-        if state.legacy_frame_boundary {
-            self.log(
-                "save state v4 has no partial-frame progress; restored at a frame boundary"
-                    .to_string(),
-            );
-        }
         self.bus.media = media;
         let media_label = self.bus.media.current_label();
         let bios_crc32 = self.bios.crc32;
@@ -1292,14 +1300,28 @@ mod tests {
         let mut m = machine();
         m.set_breakpoint(0x10, None);
         let _ = m.run_frame().unwrap();
+        let before = snapshot(&m);
+        let cases = [
+            (100, 50, 0),
+            (0, u64::MAX, 0),
+            (u64::MAX - 8, u64::MAX, 0),
+            (0, CYCLES_PER_FRAME, MAX_INSTRUCTIONS_PER_FRAME + 1),
+        ];
+        for (start, target, instructions) in cases {
+            let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+            state.frame_progress = Some((start, target, instructions));
+            assert!(
+                matches!(
+                    m.load_state_bytes(&state.encode()),
+                    Err(MachineError::State(_))
+                ),
+                "accepted {start} {target} {instructions}"
+            );
+            assert_eq!(snapshot(&m), before, "machine changed on failed load");
+        }
+        // A start in the future is rejected too.
         let mut state = SaveState::decode(&m.state_bytes()).unwrap();
-        state.frame_progress = Some((100, 50, 0));
-        assert!(matches!(
-            m.load_state_bytes(&state.encode()),
-            Err(MachineError::State(_))
-        ));
-        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
-        state.frame_progress = Some((0, u64::MAX, 0));
+        state.frame_progress = Some((m.cpu.cycles + 4, m.cpu.cycles + CYCLES_PER_FRAME, 0));
         assert!(matches!(
             m.load_state_bytes(&state.encode()),
             Err(MachineError::State(_))
@@ -1334,7 +1356,8 @@ mod tests {
         m.cpu.halted = true;
         let result = m.run_frame().unwrap();
         assert_eq!(result.instructions, 0);
-        assert_eq!(m.frames, 1, "the frame still completes at the target cycle");
+        assert!(result.halted);
+        assert_eq!(m.frames, 0, "a halted CPU cannot complete guest time");
     }
 
     #[test]
