@@ -107,6 +107,7 @@ def write_json(directory, name, doc):
 def args(mode, baseline, check=None, **overrides):
     values = dict(
         mode=mode,
+        root=os.getcwd(),
         baseline=baseline,
         check=check,
         head=HEAD,

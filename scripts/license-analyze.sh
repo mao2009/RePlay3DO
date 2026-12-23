@@ -105,6 +105,7 @@ GATE_ARGS=(
   --tool-dirty "$TOOL_DIRTY"
   --tool-profile "$TOOL_PROFILE"
   --tool-sha256 "$TOOL_SHA256"
+  --root .
   --head "$HEAD"
   --repository "$REPOSITORY"
   --expect-head "${LICENSE_ANALYZER_EXPECT_HEAD:-}"

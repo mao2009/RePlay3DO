@@ -24,6 +24,7 @@ non-blocking finding.
 import argparse
 import json
 import re
+import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -801,6 +802,29 @@ def metadata(identity, tool, reports):
     }
 
 
+def head_is_ancestor(root, old, new):
+    """The baseline may be committed at an ancestor of the analyzed HEAD.
+
+    Approval identity is content-bound; the HEAD check only proves that the
+    baseline belongs to this line of history (a rebased or unrelated baseline
+    is stale).
+    """
+    if old is None or new is None:
+        return False
+    if old.lower() == new.lower():
+        return True
+    if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(old) + "") or not re.fullmatch(
+        r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(new)
+    ):
+        return False
+    result = subprocess.run(
+        ["git", "-C", root, "merge-base", "--is-ancestor", old, new],
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
 def check_metadata(baseline_path, recorded, current, args, require):
     if recorded is None:
         expect(
@@ -824,7 +848,13 @@ def check_metadata(baseline_path, recorded, current, args, require):
     if args.tool_sha256:
         compare("tool.binary_sha256", tool.get("binary_sha256"), current["tool"]["binary_sha256"])
     source = recorded.get("source", {})
-    compare("source.head", source.get("head"), current["source"]["head"])
+    recorded_head = source.get("head")
+    current_head = current["source"]["head"]
+    if not head_is_ancestor(args.root, recorded_head, current_head):
+        problems.append(
+            f"source.head: baseline {recorded_head!r} is not an ancestor of current "
+            f"{current_head!r}"
+        )
     compare("config_digest", recorded.get("config_digest"), current["config_digest"])
     if problems:
         message = f"{baseline_path}: the baseline is stale for this run: " + "; ".join(problems)
@@ -993,6 +1023,7 @@ def main():
     parser.add_argument("--dependencies", required=True)
     parser.add_argument("--check")
     parser.add_argument("--baseline", default="docs/license-analysis/baseline.json")
+    parser.add_argument("--root", default=".")
     parser.add_argument("--head")
     parser.add_argument("--repository")
     parser.add_argument("--tool-commit")
