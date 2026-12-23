@@ -186,8 +186,9 @@ pub const POLL_RESPONSE: u32 = 0x10;
 pub const POLL_DATA: u32 = 0x20;
 /// Poll bit indicating a media/disc-change condition (`POLMA`).
 pub const POLL_MEDIA: u32 = 0x40;
-/// Poll control bit: the reference's reset mask (`POLREMASK`). Writing it
-/// clears the FIFOs and any in-flight transfer.
+/// Poll control bit 3. It is latched with the other low bits like the
+/// reference register; the reference trace does not show it resetting the
+/// FIFOs on a write, so no one-shot reset side effect is modelled.
 pub const POLL_RESET: u32 = 0x08;
 /// Poll control bit: media-access/power-on state (`POLRE`), cleared by
 /// writing one.
@@ -258,8 +259,6 @@ pub struct Cdrom {
     /// `0x82` query reports this without overwriting it.
     #[serde(default)]
     pub last_status: Option<u8>,
-    /// XBUS controller path (device `0x0F`): guest-written poll bits.
-    pub ctrl_poll: u32,
     /// XBUS controller path: device condition bits (high nibble).
     pub ctrl_poldev: u32,
     ctrl_cmd: [u8; PACKET_LEN],
@@ -282,7 +281,7 @@ impl Cdrom {
         Self {
             selected: 0,
             status: 0,
-            poll: 0x80,
+            poll: 0x0F,
             current_lba: 0,
             pending_sectors: 0,
             disc_leadout: 0,
@@ -300,8 +299,6 @@ impl Cdrom {
             disc_id: DiscId::default(),
             last_read_error: false,
             last_status: None,
-            // The controller poll mirrors the drive's power-on bit.
-            ctrl_poll: POLL_POWER_ON,
             ctrl_poldev: 0,
             ctrl_cmd: [0; PACKET_LEN],
             ctrl_cmd_len: 0,
@@ -315,7 +312,7 @@ impl Cdrom {
 
     pub fn reset(&mut self) {
         self.status = 0;
-        self.poll = 0x80;
+        self.poll = 0x0F;
         self.current_lba = 0;
         self.pending_sectors = 0;
         self.out.clear();
@@ -329,7 +326,6 @@ impl Cdrom {
         // The previous command outcome is no longer meaningful; `0x82` falls
         // back to the current drive status until a command completes.
         self.last_status = None;
-        self.ctrl_poll = POLL_POWER_ON;
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
         self.ctrl_status.clear();
@@ -489,35 +485,59 @@ impl Cdrom {
         self.selected & 0x0F
     }
 
-    fn selected_window_active(&self, offset: u32) -> bool {
-        if !(0x540..0x600).contains(&offset) {
-            return true;
-        }
-        self.selected_device() == 0
-    }
-
     /// Whether the guest has selected the XBUS controller rather than a
     /// device.
     fn controller_selected(&self) -> bool {
         self.selected_device() == XBUS_CONTROLLER
     }
 
-    /// Poll register of the XBUS controller: guest enable bits in the low
-    /// nibble, device condition bits in the high nibble.
-    fn controller_poll(&self) -> u32 {
-        (self.ctrl_poll & (POLL_POWER_ON | 0x0F)) | (self.ctrl_poldev & 0xF0)
+    /// Poll register value shared by every XBUS selection.
+    ///
+    /// The poll latch is one register on the bus, not one per device: the
+    /// reference trace shows the low nibble written while one device is
+    /// selected being read back after another is selected. The low nibble is
+    /// the guest control/enable state, bit 7 is the power-on (`POLRE`) state,
+    /// and the upper condition bits are derived from the drive state.
+    fn poll_value(&self) -> u32 {
+        let mut value = self.poll & (POLL_POWER_ON | 0x0F);
+        if (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active()
+        {
+            value |= POLL_RESPONSE;
+        }
+        if self.data_available() {
+            value |= POLL_DATA;
+        }
+        if self.status & STATUS_MEDIA_CHANGED != 0 {
+            value |= POLL_MEDIA;
+        }
+        value
     }
 
-    fn controller_write_poll(&mut self, value: u32) {
+    /// Write the shared poll latch: bit 7 is cleared by writing one, the low
+    /// four bits are latched, and a poll write clears the media-change
+    /// notification.
+    fn write_poll(&mut self, value: u32) {
+        // Bit 3 is the local reset mask: it clears the FIFOs, any in-flight
+        // transfer and the latched error. The bit is also kept in the latch
+        // (the reference reads it back), unlike a one-shot-only model.
         if value & POLL_RESET != 0 {
+            self.out.clear();
+            self.response.clear();
+            self.packet.clear();
+            self.pending_sectors = 0;
+            self.last_read_error = false;
+            self.status &= !STATUS_ERROR;
+            self.last_status = None;
+            self.interrupt_pending = false;
             self.ctrl_status.clear();
             self.ctrl_cmd_len = 0;
             self.ctrl_poldev &= !0xF0;
         }
         if value & POLL_POWER_ON != 0 {
-            self.ctrl_poll &= !POLL_POWER_ON;
+            self.poll &= !POLL_POWER_ON;
         }
-        self.ctrl_poll = (self.ctrl_poll & POLL_POWER_ON) | (value & 0x07);
+        self.clear_media_changed();
+        self.poll = (self.poll & POLL_POWER_ON) | (value & 0x0F);
     }
 
     fn controller_write_command(&mut self, byte: u8) {
@@ -546,37 +566,18 @@ impl Cdrom {
 
     /// Read a CD-ROM register.
     pub fn read(&mut self, offset: u32, media: &mut MediaManager) -> u32 {
-        if self.controller_selected() {
-            return match offset {
-                // 0x500 is the bus-level device-select register, not a
-                // device register: it reads back the last written selection
-                // for the controller and absent devices too (see
-                // `selected_device`).
-                0x500..=0x53F => self.selected,
-                0x540..=0x57F => self.controller_poll(),
-                0x580..=0x5BF => self.controller_read_status(),
-                _ => 0,
-            };
-        }
-        if !self.selected_window_active(offset) {
-            return 0;
-        }
         match offset {
+            // 0x500 is the bus-level device-select register, not a device
+            // register: it reads back the last written selection for every
+            // device (see `selected_device`).
             0x500..=0x53F => self.selected,
             0x540..=0x57F => {
-                // The register combines guest control bits (enable bits and
-                // POLRE) with device condition bits, as the reference does.
-                // Status is not signalled while a READ transfer is active;
-                // the completion status appears after the data is drained.
-                let mut value = self.poll & 0x87;
-                if !self.response.is_empty() && !self.transfer_active() {
-                    value |= POLL_RESPONSE;
-                }
-                if self.data_available() {
-                    value |= POLL_DATA;
-                }
-                if self.status & STATUS_MEDIA_CHANGED != 0 {
-                    value |= POLL_MEDIA;
+                // One shared poll latch for every selection. The condition
+                // bits of the controller path are additionally folded in
+                // when it is selected.
+                let mut value = self.poll_value();
+                if self.controller_selected() {
+                    value |= self.ctrl_poldev & 0xF0;
                 }
                 value
             }
@@ -591,17 +592,11 @@ impl Cdrom {
         if self.controller_selected() {
             return self.controller_read_status();
         }
-        if !self.selected_window_active(0x580) {
-            return 0;
-        }
         self.response.pop_front().unwrap_or(0) as u32
     }
 
     /// Read one data byte (register `0x5C0`).
     pub fn read_data_byte(&mut self, media: &mut MediaManager) -> u32 {
-        if self.controller_selected() || !self.selected_window_active(0x5C0) {
-            return 0;
-        }
         if let Some(b) = self.out.pop_front() {
             return b as u32;
         }
@@ -676,53 +671,17 @@ impl Cdrom {
 
     /// Write a CD-ROM register.
     pub fn write(&mut self, offset: u32, value: u32, media: &mut MediaManager) {
-        if (0x500..0x540).contains(&offset) {
-            self.selected = value;
-            return;
-        }
-        if self.controller_selected() {
-            match offset {
-                0x540..=0x57F => self.controller_write_poll(value),
-                0x580..=0x5BF => self.controller_write_command((value & 0xFF) as u8),
-                _ => {}
-            }
-            return;
-        }
-        if !self.selected_window_active(offset) {
-            return;
-        }
         match offset {
             0x500..=0x53F => self.selected = value,
-            0x540..=0x57F => {
-                // Bit 3 is the reference reset mask: it clears the FIFOs and
-                // any in-flight transfer. The reference holds the drive in
-                // reset while the bit remains set; that hold is not modeled
-                // here, so the bit is treated as a one-shot. Like the
-                // reference local reset it also clears the device error.
-                if value & POLL_RESET != 0 {
-                    self.out.clear();
-                    self.response.clear();
-                    self.packet.clear();
-                    self.pending_sectors = 0;
-                    self.last_read_error = false;
-                    self.status &= !STATUS_ERROR;
-                    self.last_status = None;
-                    self.interrupt_pending = false;
-                }
-                // Bit 7 is the media-access control bit, cleared by writing
-                // one. Writing the poll register also clears the media-change
-                // notification, mirroring the reference's media-access clear
-                // on a poll write. `disc_changed` and `STATUS_MEDIA_CHANGED`
-                // are cleared together.
-                if value & POLL_POWER_ON != 0 {
-                    self.poll &= !POLL_POWER_ON;
-                }
-                self.clear_media_changed();
-                // The low three bits are the guest interrupt enables.
-                self.poll = (self.poll & POLL_POWER_ON) | (value & 0x07);
-            }
+            0x540..=0x57F => self.write_poll(value),
             // Byte-wide FIFOs: a 32-bit store contributes its low byte.
-            0x580..=0x5BF => self.write_command(&[(value & 0xFF) as u8], media),
+            0x580..=0x5BF => {
+                if self.controller_selected() {
+                    self.controller_write_command((value & 0xFF) as u8);
+                } else {
+                    self.write_command(&[(value & 0xFF) as u8], media);
+                }
+            }
             0x5C0..=0x5FF => self.write_param(&[(value & 0xFF) as u8], media),
             _ => {}
         }
@@ -735,9 +694,6 @@ impl Cdrom {
             for &b in bytes {
                 self.controller_write_command(b);
             }
-            return;
-        }
-        if !self.selected_window_active(0x580) {
             return;
         }
         for &b in bytes {
@@ -909,6 +865,34 @@ impl Cdrom {
                     0x00,
                     self.drive_status(),
                 ]);
+            }
+            0x02 => {
+                // Observed reference response: opcode plus the live drive
+                // status byte. The OS issues it during drive initialisation.
+                self.command_name = "DRIVE_INIT".into();
+                self.push_response(&[0x02, self.drive_status()]);
+            }
+            0x85 => {
+                // Observed reference response; the payload bytes have no
+                // independent hardware evidence and describe the inserted
+                // media (subcode/session style data).
+                self.command_name = "READ_SUBCODE".into();
+                self.push_response(&[
+                    0x85,
+                    0x00,
+                    0x3B,
+                    0x0B,
+                    0x41,
+                    0x00,
+                    0x00,
+                    self.drive_status(),
+                ]);
+            }
+            0x09 => {
+                // Observed reference response: opcode plus drive status,
+                // independent of the mode parameters in the packet.
+                self.command_name = "SET_MODE".into();
+                self.push_response(&[0x09, self.drive_status()]);
             }
             other => {
                 self.command_name = format!("UNKNOWN {other:#04x}");
@@ -1183,12 +1167,12 @@ mod tests {
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
         send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
-        // The power-on bit is combined with, not replaced by, the status bit.
-        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON | POLL_RESPONSE);
+        // The latched control nibble is combined with the status bit.
+        assert_eq!(cd.read(0x540, &mut media), 0x0F | POLL_RESPONSE);
         while cd.has_status() {
             cd.read_status_byte();
         }
-        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON);
+        assert_eq!(cd.read(0x540, &mut media), 0x0F);
         cd.write(0x540, 0x80, &mut media);
         assert_eq!(cd.read(0x540, &mut media), 0);
         send(&mut cd, &mut media, [0x10, 0, 2, 0, 0, 0, 1]);
@@ -1211,15 +1195,13 @@ mod tests {
         send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
         // Guest interrupt enables are preserved next to the status bit.
         cd.write(0x540, 0x03, &mut media);
-        assert_eq!(
-            cd.read(0x540, &mut media),
-            POLL_POWER_ON | 0x03 | POLL_RESPONSE
-        );
-        // The reset mask clears the FIFOs instead of latching as a status bit.
+        assert_eq!(cd.read(0x540, &mut media), 0x03 | POLL_RESPONSE);
+        // The reset mask clears the FIFOs and is latched in the poll register.
         cd.write(0x540, POLL_RESET, &mut media);
         assert_eq!(cd.queued_status(), 0);
-        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON);
-        // Writing the power-on bit clears it.
+        assert_eq!(cd.read(0x540, &mut media), POLL_RESET);
+        // Writing the power-on bit clears it; a write without the low bits
+        // also clears the latched control nibble.
         cd.write(0x540, POLL_POWER_ON, &mut media);
         assert_eq!(cd.read(0x540, &mut media), 0);
     }
@@ -1427,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn xbus_selection_reads_back_and_gates_the_device_window() {
+    fn xbus_selection_reads_back_and_shares_the_drive_window() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
@@ -1438,14 +1420,15 @@ mod tests {
             assert_eq!(cd.read(0x500, &mut media), device);
             assert_eq!(cd.selected_device(), device);
         }
-        // Only device 0 owns the FIFO window.
+        // The drive FIFO is not gated by the selection: device 1 reads the
+        // same queued response stream as device 0 (reference trace).
         cd.write(0x500, 0, &mut media);
         send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
-        assert_ne!(cd.read(0x580, &mut media), 0);
-        for device in [XBUS_CONTROLLER, 1] {
-            cd.write(0x500, device, &mut media);
-            assert_eq!(cd.read(0x580, &mut media), 0, "device {device} has no FIFO");
-        }
+        assert_eq!(cd.read(0x580, &mut media), CMD_DATA_PATH_CHECK as u32);
+        cd.write(0x500, 1, &mut media);
+        assert_eq!(cd.read(0x580, &mut media), 0xAA);
+        cd.write(0x500, 0, &mut media);
+        assert_eq!(cd.read(0x580, &mut media), 0x55);
     }
 
     #[test]
@@ -1454,8 +1437,8 @@ mod tests {
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
         cd.write(0x500, XBUS_CONTROLLER, &mut media);
-        // Power-on poll carries the same 0x80 bit as the drive poll.
-        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON);
+        // The poll latch is shared by every selection; it powers on as 0x0F.
+        assert_eq!(cd.read(0x540, &mut media), 0x0F);
         cd.write(0x540, POLL_POWER_ON, &mut media);
         assert_eq!(cd.read(0x540, &mut media), 0);
         for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
@@ -1619,14 +1602,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
-        // Power-on control bit, cleared by writing 0x80 to the poll register.
-        assert_eq!(cd.read(0x540, &mut media), 0x80);
+        // The poll register powers on with the control nibble 0x0F and no
+        // power-on bit; the low nibble is cleared by writing 0x80.
+        assert_eq!(cd.read(0x540, &mut media), 0x0F);
         send(&mut cd, &mut media, [0x8D, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(cd.read(0x540, &mut media), 0x80 | POLL_RESPONSE);
+        assert_eq!(cd.read(0x540, &mut media), 0x0F | POLL_RESPONSE);
         while cd.has_status() {
             cd.read_status_byte();
         }
-        assert_eq!(cd.read(0x540, &mut media), 0x80);
+        assert_eq!(cd.read(0x540, &mut media), 0x0F);
         cd.write(0x540, 0x80, &mut media);
         assert_eq!(cd.read(0x540, &mut media), 0);
     }
@@ -1713,7 +1697,7 @@ mod tests {
         assert!(cd.take_interrupt());
         assert_eq!(
             cd.read(0x540, &mut media),
-            0x80 | POLL_MEDIA | POLL_ENABLE_MEDIA
+            POLL_ENABLE_MEDIA | POLL_MEDIA
         );
         assert!(cd.take_interrupt());
         assert!(cd.take_interrupt(), "still asserted until acknowledged");
