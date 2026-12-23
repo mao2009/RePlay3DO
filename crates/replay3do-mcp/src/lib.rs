@@ -101,7 +101,10 @@ impl McpServer {
                 parent.join(abs.file_name().unwrap_or_default())
             }
         };
-        if !canon.starts_with(&self.allowed_root) {
+        // A strict descendant is required: the allowed root itself is a
+        // directory, and tools that append a suffix (save-state temp file)
+        // would otherwise write next to it, outside the sandbox.
+        if canon == self.allowed_root || !canon.starts_with(&self.allowed_root) {
             return Err(ToolError::new(format!(
                 "path outside allowed root {}",
                 self.allowed_root.display()
@@ -824,6 +827,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("allowed root"));
+    }
+
+    #[test]
+    fn save_state_to_the_allowed_root_is_rejected() {
+        let mut s = server();
+        // The root itself canonicalizes inside the root; a temp-file suffix
+        // would then be written next to it, outside the sandbox.
+        let resp = s
+            .handle_message(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"save_state","arguments":{"path":"."}}}))
+            .unwrap();
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("allowed root"),
+            "the root directory was accepted: {resp}"
+        );
     }
 
     #[test]

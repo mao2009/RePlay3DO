@@ -193,6 +193,14 @@ impl SaveState {
                 "cpu.cycles is too close to u64::MAX".into(),
             ));
         }
+        // A zero scanline period would make the CLIO tick loop never
+        // terminate; a zero field length is equally meaningless.
+        if self.clio.cycles_per_line == 0 {
+            return Err(StateError::Corrupt("clio.cycles_per_line is zero".into()));
+        }
+        if self.clio.lines_per_field == 0 {
+            return Err(StateError::Corrupt("clio.lines_per_field is zero".into()));
+        }
         Ok(())
     }
 }
@@ -308,10 +316,18 @@ mod tests {
             Err(StateError::Corrupt(_))
         ));
 
-        let mut bad_cycles = base;
+        let mut bad_cycles = base.clone();
         bad_cycles.cpu.cycles = u64::MAX;
         assert!(matches!(
             SaveState::decode(&bad_cycles.encode()),
+            Err(StateError::Corrupt(_))
+        ));
+
+        // A zero scanline period would make the CLIO tick loop non-terminating.
+        let mut bad_period = base;
+        bad_period.clio.cycles_per_line = 0;
+        assert!(matches!(
+            SaveState::decode(&bad_period.encode()),
             Err(StateError::Corrupt(_))
         ));
     }

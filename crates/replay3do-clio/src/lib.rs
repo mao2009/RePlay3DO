@@ -461,7 +461,9 @@ impl Clio {
         self.dsp.tick(ticks);
         // Scanline timing: the display counters the boot ROM polls.
         self.hcnt = self.hcnt.saturating_add(ticks);
-        while self.hcnt >= self.cycles_per_line {
+        // A zero period cannot advance; the guard keeps a corrupt device
+        // state from hanging the emulator (see the save-state validation).
+        while self.cycles_per_line != 0 && self.hcnt >= self.cycles_per_line {
             self.hcnt -= self.cycles_per_line;
             self.vcnt = (self.vcnt + 1) % self.lines_per_field.max(1);
             let vint0 = (self.reg(REG_VINT0) & VINT_MASK) as u16;
