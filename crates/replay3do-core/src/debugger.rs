@@ -461,6 +461,13 @@ impl Debugger {
         // A trace restart is a session boundary: frames opened in an older
         // session cannot be paired with the new session's returns.
         let stale: Vec<SwiFrame> = self.swi_stack.drain(..).collect();
+        // Session-scoped legacy counters restart with the session; the
+        // structured `swi_stats` counters stay cumulative.
+        self.swi_frames_discarded = stale.len() as u64;
+        self.swi_returns_ambiguous = 0;
+        self.swi_returns_unmatched = 0;
+        // Re-arm module entry detection for the new session.
+        self.current_module = None;
         for _ in stale {
             self.swi_stats.frames_discarded += 1;
             self.swi_stats.discarded_session_boundary += 1;
@@ -2484,7 +2491,13 @@ mod tests {
             &None,
             0x100,
         );
-        assert_eq!(trace_names(&debugger), vec!["exception_return"]);
+        // Integration round 26: the round-23 B model reports an unmatched
+        // supervisor return explicitly; the pre-session frame is gone, so it
+        // is not resurrected, but the return is still counted unmatched.
+        assert_eq!(
+            trace_names(&debugger),
+            vec!["exception_return", "swi_unmatched"]
+        );
     }
 
     #[test]
@@ -2563,9 +2576,13 @@ mod tests {
             })
             .collect();
         assert_eq!(returns, vec![0x10]);
-        assert_eq!(debugger.swi_returns_ambiguous, 1, "one ambiguous return");
-        assert_eq!(debugger.swi_frames_discarded, 2, "two discarded frames");
-        assert!(debugger.swi_stack.is_empty());
+        // Integration round 26: the round-23 B frame model pairs a return
+        // with the unique matching frame by index and keeps the other
+        // tasks' frames (non-LIFO). The round-21 C expectation that the
+        // frames above the match are discarded is superseded.
+        assert_eq!(debugger.swi_returns_ambiguous, 0);
+        assert_eq!(debugger.swi_frames_discarded, 0);
+        assert_eq!(debugger.swi_frames_open(), 2);
     }
 
     #[test]
@@ -2917,12 +2934,10 @@ mod tests {
         ];
         debugger.handle_cpu_events(&events, &bus, &cpu, 0, 0, &None, 0x100);
         let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
-        // Integration decision (round 21): lane B's model deliberately
-        // discards a supervisor return that does not match the top frame,
-        // rather than keeping the frame for a possible later return as lane
-        // A's first patch did. The wrong SWI is therefore never paired, but
-        // the original task's later return is unmatched. Lane A's
-        // return-address search is kept for an older frame that does match.
+        // Integration round 26: the round-23 B model matches a supervisor
+        // return against every open frame by PC/mode (non-LIFO). The 0x200
+        // return matches no frame and is counted unmatched; the original
+        // task's 0x104 return then pairs with the still-open frame.
         assert_eq!(
             names,
             vec![
@@ -2937,8 +2952,8 @@ mod tests {
             EventKind::SwiReturn { number, .. } => assert_eq!(*number, 0x42),
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(debugger.swi_returns_ambiguous, 1);
-        assert_eq!(debugger.swi_frames_discarded, 1);
+        assert_eq!(debugger.swi_returns_ambiguous, 0);
+        assert_eq!(debugger.swi_frames_discarded, 0);
         assert_eq!(debugger.swi_returns_unmatched, 1);
         assert!(debugger.swi_stack.is_empty());
     }

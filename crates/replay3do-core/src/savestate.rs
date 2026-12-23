@@ -446,6 +446,9 @@ mod tests {
             StateError::Corrupt(message) => assert!(message.contains("version 4")),
             other => panic!("unexpected {other}"),
         }
+    }
+
+    #[test]
     fn header_decisions_are_miri_friendly() {
         // Small, allocation-free inputs: this is the subset that runs under Miri
         // (the full state tests decode 2 MiB of RAM and are impractical there).

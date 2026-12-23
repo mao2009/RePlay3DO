@@ -1493,6 +1493,9 @@ mod tests {
         let _ = m.bus.read32(crate::bus::CLIO_BASE);
         let events = m.bus.take_step_events();
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
     fn different_bios_is_a_warning_not_a_restore_failure() {
         let mut m = machine();
         let mut state = SaveState::decode(&m.state_bytes()).unwrap();
