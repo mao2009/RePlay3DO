@@ -300,8 +300,11 @@ impl Cdrom {
             disc_id: DiscId::default(),
             last_read_error: false,
             last_status: None,
-            // The controller poll mirrors the drive's power-on bit.
-            ctrl_poll: POLL_POWER_ON,
+            // The XBUS controller is not a drive: POLRE (0x80) belongs to
+            // the drive's poll register, not the controller's.  A boot ROM
+            // that selects the controller (SEL 0x0F) and checks bit 0x80
+            // must see it clear.
+            ctrl_poll: 0,
             ctrl_poldev: 0,
             ctrl_cmd: [0; PACKET_LEN],
             ctrl_cmd_len: 0,
@@ -1454,8 +1457,9 @@ mod tests {
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
         cd.write(0x500, XBUS_CONTROLLER, &mut media);
-        // Power-on poll carries the same 0x80 bit as the drive poll.
-        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON);
+        // The XBUS controller is not a drive: POLRE (0x80) belongs to the
+        // drive poll, so a boot ROM selecting the controller sees it clear.
+        assert_eq!(cd.read(0x540, &mut media), 0);
         cd.write(0x540, POLL_POWER_ON, &mut media);
         assert_eq!(cd.read(0x540, &mut media), 0);
         for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
