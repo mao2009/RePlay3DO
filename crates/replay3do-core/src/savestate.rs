@@ -151,12 +151,86 @@ impl SaveState {
         self.cpu
             .validate_state()
             .map_err(|e| StateError::Corrupt(format!("cpu: {e}")))?;
-        // A saturated cycle counter would overflow on the next frame's
-        // increment (a debug-build panic).
-        if self.cpu.cycles > u64::MAX - crate::machine::CYCLES_PER_FRAME {
-            return Err(StateError::Corrupt(
-                "cpu.cycles is too close to u64::MAX".into(),
-            ));
+        // Counters that are incremented with `+=` while the machine runs must
+        // not be saturated in a decoded state: the next increment would panic
+        // in a debug build. The margin covers the largest single increment
+        // (a u32 tick batch).
+        let counter = |name: &str, value: u64| -> Result<(), StateError> {
+            if value > u64::MAX - u32::MAX as u64 {
+                Err(StateError::Corrupt(format!(
+                    "{name} is too close to u64::MAX"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        counter("cpu.cycles", self.cpu.cycles)?;
+        counter("frames", self.frames)?;
+        for (name, value) in [
+            ("cpu.stats.instructions", self.cpu.stats.instructions),
+            ("cpu.stats.undefined", self.cpu.stats.undefined),
+            ("cpu.stats.coprocessor", self.cpu.stats.coprocessor),
+            ("cpu.stats.unaligned", self.cpu.stats.unaligned),
+            (
+                "cpu.stats.branch_exchanges",
+                self.cpu.stats.branch_exchanges,
+            ),
+            ("clio.cpu_ticks", self.clio.cpu_ticks),
+            (
+                "clio.stats.unhandled_writes",
+                self.clio.stats.unhandled_writes,
+            ),
+            (
+                "clio.stats.timer_interrupts",
+                self.clio.stats.timer_interrupts,
+            ),
+            (
+                "clio.stats.dsp_data_writes",
+                self.clio.stats.dsp_data_writes,
+            ),
+            (
+                "clio.stats.dsp_imem_writes",
+                self.clio.stats.dsp_imem_writes,
+            ),
+            ("dsp.stats.instructions", self.clio.dsp.stats.instructions),
+            ("dsp.stats.unsupported", self.clio.dsp.stats.unsupported),
+            ("dsp.stats.samples", self.clio.dsp.stats.samples),
+            ("dsp.stats.fifo_overruns", self.clio.dsp.stats.fifo_overruns),
+            (
+                "dsp.stats.control_instructions",
+                self.clio.dsp.stats.control_instructions,
+            ),
+            (
+                "dsp.stats.alu_instructions",
+                self.clio.dsp.stats.alu_instructions,
+            ),
+            ("madam.stats.vdl_entries", self.madam.stats.vdl_entries),
+            ("madam.stats.vdl_frames", self.madam.stats.vdl_frames),
+            ("madam.stats.cel_lists", self.madam.stats.cel_lists),
+            ("madam.stats.cel_count", self.madam.stats.cel_count),
+            ("madam.stats.cel_pixels", self.madam.stats.cel_pixels),
+            ("madam.stats.cel_skipped", self.madam.stats.cel_skipped),
+            (
+                "madam.stats.cel_unsupported",
+                self.madam.stats.cel_unsupported,
+            ),
+            ("madam.stats.vdl_lines", self.madam.stats.vdl_lines),
+            ("madam.stats.vdl_vints", self.madam.stats.vdl_vints),
+            ("cdrom.stats.commands", self.cdrom.stats.commands),
+            (
+                "cdrom.stats.unsupported_commands",
+                self.cdrom.stats.unsupported_commands,
+            ),
+            ("cdrom.stats.sectors_read", self.cdrom.stats.sectors_read),
+            ("cdrom.stats.read_errors", self.cdrom.stats.read_errors),
+            ("cdrom.stats.disc_changes", self.cdrom.stats.disc_changes),
+            ("cdrom.stats.interrupts", self.cdrom.stats.interrupts),
+            (
+                "cdrom.stats.response_overflows",
+                self.cdrom.stats.response_overflows,
+            ),
+        ] {
+            counter(name, value)?;
         }
         self.madam
             .validate_state()
@@ -445,9 +519,23 @@ mod tests {
         input.input_selected = 2;
         assert!(rejected(&input));
 
-        let mut policy = base;
+        let mut policy = base.clone();
         policy.swap_policy = "sometimes".into();
         assert!(rejected(&policy));
+
+        // Saturated counters would overflow on the next increment.
+        let mut cpu_counter = base.clone();
+        cpu_counter.cpu.stats.instructions = u64::MAX;
+        assert!(rejected(&cpu_counter));
+        let mut clio_counter = base.clone();
+        clio_counter.clio.cpu_ticks = u64::MAX;
+        assert!(rejected(&clio_counter));
+        let mut cd_counter = base.clone();
+        cd_counter.cdrom.stats.commands = u64::MAX;
+        assert!(rejected(&cd_counter));
+        let mut frame_counter = base;
+        frame_counter.frames = u64::MAX;
+        assert!(rejected(&frame_counter));
     }
 
     #[cfg(unix)]

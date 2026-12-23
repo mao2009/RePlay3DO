@@ -796,8 +796,10 @@ impl Madam {
     /// the rest of the pair block (`width * 4 - 2`) when crossing to the next.
     fn fba_tick(bitmap: u32, width: u32) -> u32 {
         if bitmap & 2 != 0 {
-            // A VDL entry can encode a zero line width; `width * 4 - 2`
-            // would underflow and panic in a debug build.
+            // Defensive: `width * 4 - 2` would underflow and panic in a
+            // debug build for a zero width. The current VDL width decode and
+            // save-state validation never produce zero, but this arithmetic
+            // runs on every scanline and must not depend on that.
             bitmap.wrapping_add(width.saturating_mul(4).saturating_sub(2))
         } else {
             bitmap.wrapping_add(2)

@@ -370,6 +370,12 @@ impl Cdrom {
         }
         // A READ packet's sector count is one byte (and zero is normalised
         // to one), so no legitimate transfer exceeds 255 sectors.
+        if self.disc_changed != (self.status & STATUS_MEDIA_CHANGED != 0) {
+            return Err(format!(
+                "disc_changed {} disagrees with status {:#04x}",
+                self.disc_changed, self.status
+            ));
+        }
         if self.pending_sectors > 255 {
             return Err(format!(
                 "pending_sectors {} exceeds the one-byte packet field",
@@ -492,6 +498,9 @@ impl Cdrom {
     }
 
     pub fn has_status(&self) -> bool {
+        if self.controller_selected() {
+            return !self.ctrl_status.is_empty();
+        }
         !self.response.is_empty()
     }
 
@@ -822,7 +831,7 @@ impl Cdrom {
             // Without this a one-byte ABORT would consume the next six bytes
             // of a following command and desynchronise the packet stream.
             if self.packet.is_empty() && b == CMD_ABORT {
-                self.execute_abort(CMD_ABORT);
+                self.execute_immediate_abort();
                 continue;
             }
             self.packet.push(b);
@@ -1045,6 +1054,23 @@ impl Cdrom {
         // from the response FIFO in `read(0x540)`.
     }
 
+    /// Run a one-byte ABORT with the same bookkeeping as a packet command.
+    ///
+    /// The padded abort response is 31 bytes in a 32-byte queue, so a stale
+    /// response byte would make it be dropped whole. A command always starts
+    /// a new transaction, therefore the previous response is discarded here
+    /// exactly as `execute_packet` does.
+    fn execute_immediate_abort(&mut self) {
+        self.response.clear();
+        self.status &= !(STATUS_ERROR | STATUS_MESSAGE);
+        self.stats.commands += 1;
+        self.stats.last_command = CMD_ABORT;
+        self.last_command = CMD_ABORT;
+        self.command_name = "ABORT".into();
+        self.execute_abort(CMD_ABORT);
+        self.last_status = Some(self.drive_status());
+    }
+
     /// Abort or flush the transfer and answer with the padded status the
     /// guest expects.
     ///
@@ -1236,6 +1262,21 @@ mod tests {
             cd.write(0x580, byte as u32, &mut media);
         }
         assert_eq!(cd.read_status_byte(), 0x09);
+    }
+
+    #[test]
+    fn one_byte_abort_discards_a_stale_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        // A READ completion is still queued (2 bytes) when ABORT arrives.
+        send(&mut cd, &mut media, [0x10, 0, 30, 0, 0, 0, 1]);
+        assert_eq!(cd.queued_status(), 2);
+        cd.write(0x580, CMD_ABORT as u32, &mut media);
+        // The 31-byte abort response must not be dropped for lack of space.
+        assert_eq!(cd.queued_status(), ABORT_FLUSH_RESPONSE_LEN);
+        assert_eq!(cd.stats.response_overflows, 0);
+        assert_eq!(cd.read_status_byte(), CMD_ABORT as u32);
     }
 
     #[test]

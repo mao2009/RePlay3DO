@@ -684,7 +684,10 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
     let perf = machine.performance();
     checks.push(json!({
         "name": "diagnostics",
-        "status": if perf.unmapped_reads > 0 { "WARN" } else { "PASS" },
+        "status": if perf.unmapped_reads > 0
+            || perf.cpu_undefined > 0
+            || perf.cpu_coprocessor > 0
+        { "WARN" } else { "PASS" },
         "detail": {
             "cpu_instructions": perf.cpu_instructions,
             "cpu_undefined": perf.cpu_undefined,

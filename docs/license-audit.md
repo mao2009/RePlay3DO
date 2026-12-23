@@ -741,8 +741,10 @@ a pass; the tool correctly reports it as `LIC060` CRITICAL.
 | LIC012 | MINOR | No project license declaration in the root manifest (Owner decision) |
 | LIC016 | INFO | 51 of 51 source files have no SPDX header (optional under the project license) |
 
-`dependencies`: status COMPLETE, 169 packages (11 workspace members, 146
-transitive, 19 direct): 20 diagnostics, 7 MAJOR / MERGE_BLOCKER.
+`dependencies`: status COMPLETE, 169 packages. The tool's category counts
+are 11 workspace members, 19 direct, 146 transitive and 11 path; the
+categories overlap, so they do not sum to the package total. 20 diagnostics,
+7 MAJOR / MERGE_BLOCKER.
 
 | ID | Count | Meaning |
 |---|---|---|
