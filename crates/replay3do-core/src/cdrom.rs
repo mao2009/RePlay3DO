@@ -114,6 +114,14 @@ pub const CMD_READ: u8 = 0x10;
 pub const CMD_DATA_PATH_CHECK: u8 = 0x80;
 /// Read drive identification (READ_ID).
 pub const CMD_READ_ID: u8 = 0x83;
+/// Abort the current operation. Executed on its opcode byte alone.
+pub const CMD_ABORT: u8 = 0x08;
+/// Flush the data transfer.
+pub const CMD_FLUSH: u8 = 0x0B;
+/// Length of the padded ABORT/FLUSH response: opcode, zero padding and the
+/// drive status as the last byte. Portfolio treats 32 or more bytes as an
+/// error, so the response is exactly 31 bytes.
+pub const ABORT_FLUSH_RESPONSE_LEN: usize = 31;
 
 /// READ_ID (`0x83`) response, in FIFO order.
 ///
@@ -809,6 +817,14 @@ impl Cdrom {
             return;
         }
         for &b in bytes {
+            // ABORT is executed on its opcode byte alone (the reference
+            // parser checks `cmd[0] == 0x08` before the seven-byte count).
+            // Without this a one-byte ABORT would consume the next six bytes
+            // of a following command and desynchronise the packet stream.
+            if self.packet.is_empty() && b == CMD_ABORT {
+                self.execute_abort(CMD_ABORT);
+                continue;
+            }
             self.packet.push(b);
             if self.packet.len() == PACKET_LEN {
                 let packet: [u8; PACKET_LEN] =
@@ -1006,6 +1022,14 @@ impl Cdrom {
                 self.command_name = "SET_MODE".into();
                 self.push_response(&[0x09, self.drive_status()]);
             }
+            CMD_ABORT => {
+                self.command_name = "ABORT".into();
+                self.execute_abort(CMD_ABORT);
+            }
+            CMD_FLUSH => {
+                self.command_name = "FLUSH".into();
+                self.execute_abort(CMD_FLUSH);
+            }
             other => {
                 self.command_name = format!("UNKNOWN {other:#04x}");
                 self.stats.unsupported_commands += 1;
@@ -1019,6 +1043,23 @@ impl Cdrom {
         }
         // `poll` holds control bits only; the response-pending bit is derived
         // from the response FIFO in `read(0x540)`.
+    }
+
+    /// Abort or flush the transfer and answer with the padded status the
+    /// guest expects.
+    ///
+    /// Response shape: `[opcode, 0 x 29, drive_status]` (31 bytes). The
+    /// padding length is what Portfolio requires (32+ bytes is an error); the
+    /// zero payload has no further meaning.
+    fn execute_abort(&mut self, opcode: u8) {
+        self.out.clear();
+        self.pending_sectors = 0;
+        self.last_read_error = false;
+        self.status &= !STATUS_ERROR;
+        let mut response = [0u8; ABORT_FLUSH_RESPONSE_LEN];
+        response[0] = opcode;
+        response[ABORT_FLUSH_RESPONSE_LEN - 1] = self.drive_status();
+        self.push_response(&response);
     }
 
     fn refresh_disc_info(&mut self, media: &mut MediaManager) {
@@ -1171,6 +1212,40 @@ mod tests {
             vec![0x8B, 0, 1, 1, 0x47, 0x0C, 0x34, RESPONSE_END]
         );
         assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn one_byte_abort_is_immediate_and_padded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write(0x580, CMD_ABORT as u32, &mut media);
+        // The reference answers ABORT with a 31-byte padded status:
+        // opcode, zero padding and the drive status as the last byte.
+        assert_eq!(cd.queued_status(), ABORT_FLUSH_RESPONSE_LEN);
+        assert_eq!(cd.read_status_byte(), CMD_ABORT as u32);
+        let mut last = 0;
+        for _ in 1..ABORT_FLUSH_RESPONSE_LEN {
+            last = cd.read_status_byte();
+        }
+        assert_eq!(last & DRIVE_STATUS_ERROR as u32, 0);
+        assert_eq!(cd.queued_status(), 0);
+
+        // The following seven-byte packet is still framed correctly.
+        for byte in [0x09, 0, 0, 0x08, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        assert_eq!(cd.read_status_byte(), 0x09);
+    }
+
+    #[test]
+    fn flush_packet_answers_with_the_padded_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [CMD_FLUSH, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.queued_status(), ABORT_FLUSH_RESPONSE_LEN);
+        assert_eq!(cd.read_status_byte(), CMD_FLUSH as u32);
     }
 
     #[test]

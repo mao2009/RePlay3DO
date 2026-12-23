@@ -462,6 +462,8 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         "swap_policy": machine.swap_policy().as_str(),
         "cpu_cycles": perf.cpu_cycles,
         "cpu_instructions": perf.cpu_instructions,
+        "cpu_undefined": perf.cpu_undefined,
+        "cpu_coprocessor": perf.cpu_coprocessor,
         "dsp_unsupported": perf.dsp_unsupported,
         "audio_samples": perf.audio_samples,
         "cel_pixels": perf.cel_pixels,
@@ -685,6 +687,8 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
         "status": if perf.unmapped_reads > 0 { "WARN" } else { "PASS" },
         "detail": {
             "cpu_instructions": perf.cpu_instructions,
+            "cpu_undefined": perf.cpu_undefined,
+            "cpu_coprocessor": perf.cpu_coprocessor,
             "dsp_unsupported": perf.dsp_unsupported,
             "audio_samples": perf.audio_samples,
             "cel_pixels": perf.cel_pixels,

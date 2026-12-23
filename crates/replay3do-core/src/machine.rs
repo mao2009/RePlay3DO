@@ -88,6 +88,11 @@ pub struct Performance {
     pub frames: u64,
     pub cpu_cycles: u64,
     pub cpu_instructions: u64,
+    /// Instructions that raised the undefined exception (an unimplemented
+    /// encoding is a bug or an unsupported feature, never silent success).
+    pub cpu_undefined: u64,
+    /// Coprocessor instructions (the ARM60 has no coprocessors).
+    pub cpu_coprocessor: u64,
     pub arm_clock_hz: u64,
     pub cycles_per_frame: u64,
     pub dsp_instructions: u64,
@@ -461,6 +466,8 @@ impl Machine {
             frames: self.frames,
             cpu_cycles: self.cpu.cycles,
             cpu_instructions: self.cpu.stats.instructions,
+            cpu_undefined: self.cpu.stats.undefined,
+            cpu_coprocessor: self.cpu.stats.coprocessor,
             arm_clock_hz: ARM_CLOCK_HZ,
             cycles_per_frame: CYCLES_PER_FRAME,
             dsp_instructions: self.bus.clio.dsp.stats.instructions,
