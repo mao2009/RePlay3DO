@@ -100,3 +100,32 @@ Local directory `/home/loach/r20-artifacts/` (not committed):
 * 5DO's private-folio banners are not produced by guest module code, so no
   milestone is claimed from a 5DO comparison.
 * The official meaning of `0xD13D1014` is not established by this evidence.
+
+## Round 21 A integration evidence
+
+Regenerated at the integration head; the round 20 A artifact hashes above are
+not reused as round 21 results.
+
+| Input | Identity |
+|---|---|
+| Branch / source HEAD | `mao2009/r21-a-integrated-boot`, `640552aedee0e09a4fde78c0f2611d716201e2cc` |
+| Lanes merged | B `02b779f`, A `276f0fe`, C `9e5a573`, D `c7125c3` (all based on `5ad981a`) |
+| Emulator binary | release `replay3do`, sha256 `7f8c7742f20b5a3825157214435fbbf37528e38de0cdbef47ddd5dc5acc654d9` |
+| BIOS | `oss-3do-bios` `72caebf`, sha256 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc` |
+| Disc | Psychic Detective (USA) Disc 1 (cue/bin hashes in the round 20 A table) |
+| Tests | `cargo test --workspace`: 493 passed, 0 failed |
+| Quality gates | `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets` (no errors) |
+
+Trace runs (3000 frames unless noted, `--no-audio`, pinned BIOS and Disc 1):
+
+| Artifact | Command focus | sha256 |
+|---|---|---|
+| `r21-mmio-clio.jsonl` | all CLIO MMIO, 1000 frames | `72af0e6604f05248d9f9a393546ce00a8b9afbf9d2fceee011e242c1d31e3e5c` |
+| `r21-cdtrace.jsonl` | FIQ + CD command, 1000 frames | `1d9cff2bfec84062986110bb785498d66246181ce0c10ecd7d9dfbe91024ee25` |
+| `r21-watch-58b.jsonl` | watch `0x1f2a58` = `0x40000000` | `89dfd57da34f880506a41f9e0f2f5d8a0c8a50e40c7fd19bd9b2fa8178ef41af` |
+| `r21-swi.jsonl` | SWI call/return/discard | `77db6646ff22a66f078b0a94ca62f80059e7ec2b98846fc4f6e2f7f405713419` |
+
+Observed at this head: the busy bit at `0x1f2a58` is set by the OS at PC `0x32258`
+(frame 629); the CD FIQ (`cause` bit 2) is delivered at frames 629-630 and again
+at 930; no CD interrupt is delivered in between. This is evidence, not a proven
+root cause.
