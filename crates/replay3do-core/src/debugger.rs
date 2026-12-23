@@ -346,6 +346,7 @@ pub struct SwiPairingStats {
     /// PC/mode candidates existed but every one had a different task.
     pub returns_task_mismatch: u64,
     pub discarded_reset: u64,
+    pub discarded_state_restore: u64,
     pub discarded_session_boundary: u64,
     pub discarded_task_terminated: u64,
     pub discarded_capacity_limit: u64,
@@ -392,7 +393,8 @@ pub struct Debugger {
     pub event_budget: Option<u64>,
     swi_stack: Vec<SwiFrame>,
     next_swi_id: u64,
-    /// Frames discarded (reset, overflow, unmatched return).
+    /// Frames discarded (reset, restore, overflow, unmatched return).
+    /// Cumulative, except that a new trace session restarts it.
     pub swi_frames_discarded: u64,
     /// Exception returns from Supervisor that matched no frame.
     pub swi_returns_unmatched: u64,
@@ -1260,7 +1262,13 @@ impl Debugger {
         for swi in frames {
             self.swi_frames_discarded += 1;
             self.swi_stats.frames_discarded += 1;
-            self.swi_stats.discarded_reset += 1;
+            if reason == "state restore" {
+                self.swi_stats.discarded_state_restore += 1;
+            } else if reason.starts_with("reset") {
+                self.swi_stats.discarded_reset += 1;
+            } else {
+                self.swi_stats.discarded_other += 1;
+            }
             self.emit(
                 EventKind::SwiDiscarded {
                     id: swi.id,
@@ -2521,6 +2529,11 @@ mod tests {
         debugger.discard_swi_frames("state restore", &cpu, 0, 0, &None);
         assert_eq!(debugger.swi_frames_open(), 0);
         assert_eq!(debugger.swi_frames_discarded, 1);
+        assert_eq!(debugger.swi_stats.discarded_state_restore, 1);
+        assert_eq!(
+            debugger.swi_stats.discarded_reset, 0,
+            "a restore is not a reset"
+        );
         debugger.handle_cpu_events(
             &[return_event(Mode::Supervisor, Mode::User, 0x104)],
             &bus,

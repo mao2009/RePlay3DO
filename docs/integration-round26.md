@@ -54,10 +54,14 @@ history; neither side was discarded mechanically.
 | `clio/src/lib.rs`, `core/src/cdrom.rs`, `dsp/src/lib.rs` | C | Kept the round-24 C refinements (`10191b6`, `d7ba371`): C's round-21 code is SUPERSEDED by its own later commits. |
 | `core/src/debugger.rs` | C | Kept B's frame model; C's round-21 debugger counter patch is superseded. |
 
-Two round-21 C tests encoded the superseded behaviour (discarding frames above
-a non-LIFO match, and carrying counters across sessions). Their expectations
-were updated to the integrated model with an explanatory comment; they were
-not deleted or skipped.
+Three merged tests encoded older expectations and were updated to the
+integrated model with an explanatory comment (not deleted or skipped):
+`a_new_trace_session_discards_pending_swi_frames` (A; the unmatched return is
+now reported explicitly), `out_of_order_swi_return_discards_stale_frames_once`
+and `swi_return_is_not_paired_across_a_task_switch` (C round 21; the round-23 B
+model pairs by index and keeps the other frames instead of discarding them).
+The independent review noted the mismatch between "two" and the three
+annotated tests; this paragraph is the correction.
 
 ## 4. Verification
 
@@ -66,7 +70,7 @@ not deleted or skipped.
 | `cargo fmt --all -- --check` | pass |
 | `cargo check --workspace` | pass |
 | `cargo clippy --workspace --all-targets` | pass (warnings only, all pre-existing) |
-| `cargo test --workspace` | **540 passed, 0 failed** (before the v6 change); `cargo test -p replay3do-core` 203 passed after it |
+| `cargo test --workspace` | **542 passed, 0 failed** at `e01cf73` (540 before the v6 change); `replay3do-core` 203 passed after the review fixes |
 | `cargo build --release -p replay3do-cli` | pass |
 | `cargo deny check` | advisories/bans/sources ok; **licenses FAILED** (first-party crates, unchanged; `MIT_ADOPTION_PENDING_LEGAL_REVIEW`) |
 | MCP smoke | `initialize` + `tools/list` over stdio returned valid JSON-RPC results |
