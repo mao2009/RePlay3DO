@@ -15,7 +15,7 @@ replay3do-clio.workspace = true
 replay3do-media.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-bincode = "1.3"
+postcard.workspace = true
 crc32fast = "1"
 
 [dev-dependencies]

@@ -1,12 +1,11 @@
 //! Versioned save-state format.
 //!
-//! The payload is a bincode-encoded [`SaveState`] preceded by a magic header
+//! The payload is a postcard-encoded [`SaveState`] preceded by a magic header
 //! and a format version. Media is stored as paths plus the selected index and
 //! is reopened on load; copyrighted disc data is never embedded in a state.
 
 use std::path::PathBuf;
 
-use bincode::Options;
 use replay3do_clio::Clio;
 use replay3do_cpu::Arm60;
 use replay3do_madam::Madam;
@@ -17,7 +16,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -87,7 +86,7 @@ impl SaveState {
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
         out.extend_from_slice(
-            &bincode::serialize(self).expect("save state serialization cannot fail"),
+            &postcard::to_allocvec(self).expect("save state serialization cannot fail"),
         );
         out
     }
@@ -100,12 +99,24 @@ impl SaveState {
         if version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
-        let options = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .with_limit(MAX_STATE_BYTES);
-        let state: SaveState = options
-            .deserialize(&bytes[9..])
-            .map_err(|e| StateError::Corrupt(e.to_string()))?;
+        // postcard only reads from the slice it is given, so bounding the
+        // input bounds every length-prefixed read it performs. The check is
+        // explicit here because `decode` is also reachable without `read_state`.
+        let payload = &bytes[9..];
+        if payload.len() as u64 > MAX_STATE_BYTES {
+            return Err(StateError::Corrupt(format!(
+                "state payload is {} bytes, limit is {MAX_STATE_BYTES}",
+                payload.len()
+            )));
+        }
+        let (state, rest): (SaveState, &[u8]) =
+            postcard::take_from_bytes(payload).map_err(|e| StateError::Corrupt(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(StateError::Corrupt(format!(
+                "{} trailing bytes after save state payload",
+                rest.len()
+            )));
+        }
         state.validate()?;
         Ok(state)
     }
@@ -182,4 +193,98 @@ pub fn read_state(path: &std::path::Path) -> Result<SaveState, StateError> {
     }
     let bytes = std::fs::read(path)?;
     SaveState::decode(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Machine, MachineConfig};
+
+    fn sample_state() -> SaveState {
+        let machine = Machine::new(MachineConfig::default()).unwrap();
+        SaveState::decode(&machine.state_bytes()).unwrap()
+    }
+
+    #[test]
+    fn round_trip_preserves_the_payload() {
+        let machine = Machine::new(MachineConfig::default()).unwrap();
+        let bytes = machine.state_bytes();
+        let state = SaveState::decode(&bytes).unwrap();
+        assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(state.ram, machine.bus.ram);
+        // postcard is canonical: re-encoding a decoded state reproduces it.
+        assert_eq!(state.encode(), bytes);
+    }
+
+    #[test]
+    fn truncated_payload_is_rejected() {
+        let bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        for cut in [9, 10, bytes.len() / 2, bytes.len() - 1] {
+            let err = SaveState::decode(&bytes[..cut]).unwrap_err();
+            assert!(
+                matches!(err, StateError::Corrupt(_)),
+                "cut {cut} gave {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_payload_bytes_are_rejected() {
+        let mut bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        bytes.push(0);
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(err.to_string().contains("trailing"), "{err}");
+    }
+
+    #[test]
+    fn oversized_payload_is_rejected() {
+        let mut bytes = vec![0u8; (MAX_STATE_BYTES + 10) as usize];
+        bytes[..5].copy_from_slice(STATE_MAGIC);
+        bytes[5..9].copy_from_slice(&STATE_VERSION.to_le_bytes());
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn oversized_state_file_is_rejected_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.state");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_STATE_BYTES + 10).unwrap();
+        let err = read_state(&path).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn crafted_length_prefix_does_not_allocate_unbounded_memory() {
+        // Locate the length prefix of `ram` by diffing two encodings that only
+        // differ in that vector's length.
+        let mut state = sample_state();
+        state.ram = vec![0u8; 8];
+        let short = state.encode();
+        state.ram = vec![0u8; 9];
+        let long = state.encode();
+        let offset = short
+            .iter()
+            .zip(&long)
+            .position(|(a, b)| a != b)
+            .expect("encodings must differ");
+        assert_eq!(short[offset], 8, "expected the ram length prefix");
+
+        // Replace it with a u32::MAX length prefix. A codec that trusts the
+        // prefix and reserves capacity eagerly would try to allocate 4 GiB and
+        // abort here; postcard reads from the bounded slice instead.
+        let mut crafted = short[..offset].to_vec();
+        crafted.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+        crafted.extend_from_slice(&short[offset + 1..]);
+
+        let err = SaveState::decode(&crafted).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+    }
 }
