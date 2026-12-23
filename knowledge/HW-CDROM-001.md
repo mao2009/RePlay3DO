@@ -24,6 +24,10 @@ and Psychic Detective Disc 1:
 This is behavioural evidence, not a specification; the remaining handshake
 bits are unknown.
 
-The fixed response bytes are reference-observed and have no independent
-evidence; `0x83` (READ_ID) is not implemented (see
-`docs/license-audit.md` §16.1).
+Round 19 (see `docs/license-audit.md` §16.10): the `0x8B` and `0x8C` payloads
+are now derived from the inserted disc's TOC instead of fixed bytes. The
+reference's runtime `disc_data` shows that its MSF values are absolute
+(LBA + 150) and that `0x8C` is the first track's TOC entry
+(`res0, CDCTL, track, res1, MSF, res2`). The remaining fixed responses
+(`0x82`, `0x83`, `0x8D`, `0x85`) are still reference-observed with no
+independent hardware evidence.
