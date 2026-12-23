@@ -23,6 +23,11 @@ published.
 The BIOS was rebuilt from a separate clone so that no other session's worktree
 is used for results.
 
+The artifact hashes in this document were produced by the binary built from
+`704ae5d`. The later commits `fe4768c` (debugger bookkeeping only: pending SWI
+frames are dropped at trace start) and `908b373` (this document and labels)
+do not change guest execution, so they do not invalidate the artifacts.
+
 ## Commands
 
 Baseline and full event trace (3000 frames):

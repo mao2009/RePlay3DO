@@ -39,7 +39,7 @@ Round 20 A starts from `2057d27` (round 19 B integrated; common base
 
 | Item | Result |
 |---|---|
-| Analyzer fix (product) | `swi_return` was paired by order with the next supervisor exception return, which is wrong whenever the kernel switches tasks inside a SWI: observed returns were reported at non-return PCs (`0x34488`, `0x33e28`). The pending frame now carries the SWI return address and a return is emitted only for the matching PC. Regression test: `swi_return_is_not_paired_across_a_task_switch`. 438 tests pass. |
+| Analyzer fix (product) | `swi_return` was paired by order with the next supervisor exception return, which is wrong whenever the kernel switches tasks inside a SWI: observed returns were reported at non-return PCs (`0x34488`, `0x33e28`). The pending frame now carries the SWI return address and a return is emitted only for the matching PC. Regression tests: `swi_return_is_not_paired_across_a_task_switch` and `a_new_trace_session_drops_pending_swi_frames`. 439 tests pass. |
 | R19A-01 (5DO evaluation) | Corrected: 5DO never executes the module code at `0x40F00`/`0x40F40`/`0x4a96c`/`0x41000`, so its module banners are not produced there (HLE is likely, not proven). 5DO is still usable for CD/XBUS and instruction-level comparisons, but not for private-folio startup. |
 | R19A-02 (PrivServer port) | **Unverified.** The cached value at `0x26bb4` is `0x1b`, but the item table, object type, port name, owner task and queue state were not decoded, so it is not claimed to be a valid port. |
 | R19A-03 (terminology) | `FIRST_OBSERVED_FAILURE` = `OpenFolio("Operamath")` returning `0xD13D1014`. `FIRST_BEHAVIORAL_DIVERGENCE` is not claimed: there is no reliable reference for real OS module startup. |
