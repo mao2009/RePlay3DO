@@ -17,8 +17,11 @@
 //!
 //! The address is MSF with the CD 2-second lead-in (LBA = (m*60+s)*75+f-150).
 //! The drive answers with a response byte stream on `0x580` and sector data
-//! on `0x5C0`. Other commands used during boot are `0x82`, `0x83`, `0x8B`,
-//! `0x8C`, `0x8D` (drive identification/configuration).
+//! on `0x5C0`. Other commands used during boot are `0x80` (data path check),
+//! `0x82` (last status), `0x83` (READ_ID), `0x8B` (disc info), `0x8C` (TOC)
+//! and `0x8D` (session info). Command history from a Boot ROM + in-disc OS
+//! run shows exactly these seven opcodes (`0x10`, `0x80`, `0x82`, `0x83`,
+//! `0x8B`, `0x8C`, `0x8D`), with `0x10`, `0x83` and `0x82` dominating.
 //!
 //! The response bytes were derived from observed drive behaviour; the packet
 //! layout is inferred from the sector data actually returned (each read was
@@ -65,6 +68,20 @@ pub const PACKET_LEN: usize = 7;
 /// DISC_IN | DOOR. Historically named an end-of-response marker; the last
 /// byte of a tagged response is the drive status byte.
 pub const RESPONSE_END: u8 = 0xE3;
+/// Drive (XBUS) status bits reported as the last byte of a tagged response.
+/// Layout is the reference `CDROM_STATUS_*` one, which is distinct from the
+/// internal `STATUS_*` condition bits below.
+///
+/// Provenance: the bit meanings come from the reference implementation
+/// (`opera_cdrom.h`), not from hardware documentation. The persona value
+/// observed at boot is `RESPONSE_END` (`READY | DOUBLE_SPEED | SPIN_UP |
+/// DISC_IN | DOOR`).
+pub const DRIVE_STATUS_READY: u8 = 0x01;
+pub const DRIVE_STATUS_DOUBLE_SPEED: u8 = 0x02;
+pub const DRIVE_STATUS_ERROR: u8 = 0x10;
+pub const DRIVE_STATUS_SPIN_UP: u8 = 0x20;
+pub const DRIVE_STATUS_DISC_IN: u8 = 0x40;
+pub const DRIVE_STATUS_DOOR: u8 = 0x80;
 /// Drive status byte for a failed command: the observed boot status with
 /// READY (`0x01`) cleared and ERROR (`0x10`) set. This follows the reference
 /// `CDROM_STATUS_*` layout; the exact remaining bits are the observed persona
@@ -72,24 +89,33 @@ pub const RESPONSE_END: u8 = 0xE3;
 pub const RESPONSE_STATUS_ERROR: u8 = (RESPONSE_END & !0x01) | 0x10;
 /// Read command.
 pub const CMD_READ: u8 = 0x10;
+/// Data path check.
+pub const CMD_DATA_PATH_CHECK: u8 = 0x80;
 /// Read drive identification (READ_ID).
 pub const CMD_READ_ID: u8 = 0x83;
 
-/// Observed READ_ID (`0x83`) response, in FIFO order.
+/// READ_ID (`0x83`) response, in FIFO order.
 ///
-/// Provenance: OBSERVED drive-persona data from the reference, not a
-/// hardware specification. The reference builds it from a configured persona
-/// (manufacturer id `0x0010` MEI, device `0x0001` CD-ROM, zero revision,
-/// flags and tag-table words); this repository has no independent evidence
-/// for the values and the observation does not resolve MIT eligibility.
+/// Structure: the tagged status layout is `opcode, payload..., drive_status`,
+/// so the length is the payload length plus two. The READ_ID payload is the
+/// five BE16 persona words (manufacturer id, device, revision, flags, driver
+/// tag-table words) = 10 bytes, giving a 12-byte response. Portfolio's
+/// `ReadID` (`xbusdevice.c`) parses exactly that: `0x83`, four BE16 fields,
+/// the tag-table word, then one status byte with the error bit `0x10`.
 ///
-/// Portfolio's `ReadID` (`xbusdevice.c`) parses it as:
-/// `0x83`, manufacturer id BE16, device BE16, revision BE16, flags BE16,
-/// tag-table words BE16, then one status byte (error bit `0x10`). That is 12
-/// bytes. The observed stream has 13: the extra `0x00` sits before the final
-/// `0xE3`, so whether the status byte is the 12th (`0x00`) or the 13th
-/// (`0xE3`) is not resolved by the evidence; neither value has the error bit.
-pub const READ_ID_RESPONSE: [u8; 13] = [
+/// Provenance: the payload is OBSERVED drive-persona data from the reference
+/// (`cdrom_cmd_read_id` calls `cdrom_status_tagged` with a 10-byte payload),
+/// not a hardware specification. The manufacturer id `0x0010` is MEI and the
+/// device `0x0001` is CD-ROM; revision, flags and tag-table words are zero.
+/// This repository has no independent evidence for the values and the
+/// observation does not resolve MIT eligibility.
+///
+/// A previous 13-byte stream carried one spurious `0x00` payload byte before
+/// the status byte. That made the status byte the 13th byte while the driver
+/// consumed 12, leaving one byte queued and `POLST` asserted. Removing the
+/// spurious byte is a structural correction, not truncation: all 10 persona
+/// payload bytes and the drive status byte are still delivered.
+pub const READ_ID_RESPONSE: [u8; 12] = [
     CMD_READ_ID,
     0x00,
     0x10, // manufacturer id 0x0010 (MEI)
@@ -101,7 +127,6 @@ pub const READ_ID_RESPONSE: [u8; 13] = [
     0x00, // manufacturer flags
     0x00,
     0x00, // driver tag table words
-    0x00, // extra byte, see note above
     RESPONSE_END,
 ];
 
@@ -196,7 +221,11 @@ impl Cdrom {
             pending_sectors: 0,
             disc_leadout: 0,
             tray_locked: false,
-            tray_open: true,
+            // A console powers on with the tray closed; `notify_disc_change`
+            // tracks the open/closed state afterwards (insert closes it,
+            // eject opens it). The Boot ROM's drive status reports the door
+            // bit for this state.
+            tray_open: false,
             disc_changed: true,
             interrupt_pending: false,
             last_command: 0,
@@ -315,6 +344,38 @@ impl Cdrom {
     /// True when sector data can be read from the data FIFO now.
     fn data_available(&self) -> bool {
         !self.out.is_empty() || (self.last_command == CMD_READ && self.pending_sectors > 0)
+    }
+
+    /// Drive (XBUS) status byte reported as the last byte of a tagged
+    /// response (the `xbus_status` byte in the reference protocol).
+    ///
+    /// This is separate from `status`: `status` holds internal conditions
+    /// (`STATUS_*`, a different bit layout), while this byte uses the
+    /// reference `CDROM_STATUS_*` layout that the guest driver parses.
+    ///
+    /// Derived from modeled drive state rather than hardcoded: the
+    /// double-speed persona bit is always set; the door bit is set while the
+    /// tray is closed; disc-in and spin-up are set once a disc TOC is known;
+    /// a failed read sets the error bit and clears READY, matching the
+    /// existing error-status convention (`RESPONSE_STATUS_ERROR`).
+    ///
+    /// Limits: the remaining bits are the observed drive persona, not a
+    /// hardware specification, and the media-presence test is the known TOC
+    /// (`disc_leadout`), refreshed when a command executes.
+    fn drive_status(&self) -> u8 {
+        let mut drive = DRIVE_STATUS_DOUBLE_SPEED;
+        if !self.tray_open {
+            drive |= DRIVE_STATUS_DOOR;
+        }
+        if self.disc_leadout != 0 {
+            drive |= DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP;
+        }
+        if self.status & STATUS_ERROR != 0 {
+            drive |= DRIVE_STATUS_ERROR;
+        } else {
+            drive |= DRIVE_STATUS_READY;
+        }
+        drive
     }
 
     /// Read a CD-ROM register.
@@ -520,10 +581,27 @@ impl Cdrom {
                 self.pending_sectors = count;
                 self.push_response(&[CMD_READ, RESPONSE_END]);
             }
+            0x80 => {
+                // DATA_PATH_CHECK. The reference sets READY and answers with a
+                // 4-byte tagged response `[0x80, 0xAA, 0x55, xbus_status]`
+                // (`cdrom_cmd_data_path_check`: status_len 4, POLST set,
+                // MEI_status no_error). `0xAA`/`0x55` are a fixed pattern with
+                // no documented meaning; the last byte is the live drive
+                // status, not an end marker.
+                //
+                // Provenance: response shape and the pattern bytes are from
+                // the reference implementation. The status byte is derived
+                // from modeled drive state (see `drive_status`); its exact
+                // persona bits are observed-reference-derived and not a
+                // hardware specification.
+                self.command_name = "DATA_PATH_CHECK".into();
+                let drive = self.drive_status();
+                self.push_response(&[CMD_DATA_PATH_CHECK, 0xAA, 0x55, drive]);
+            }
             0x82 => {
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
-                self.command_name = "DRIVE_STATUS".into();
+                self.command_name = "GET_LAST_STATUS".into();
                 self.push_response(&[
                     0x82,
                     0x00,
@@ -542,12 +620,13 @@ impl Cdrom {
                 // with command 0x83 and otherwise-unused parameter bytes; the
                 // reference ignores them.
                 //
-                // Response (see READ_ID_RESPONSE): 13 observed bytes ending
-                // in the drive status. Poll transition: queueing it raises
-                // the response-ready condition (`0x10` at 0x540) and, when
-                // the guest enabled the status interrupt (poll bit 0), the
-                // FIQ line; draining it clears both. There is no data or
-                // media condition from this command.
+                // Response (see READ_ID_RESPONSE): 12 bytes (10-byte
+                // persona payload plus opcode and drive status). Poll
+                // transition: queueing it raises the response-ready
+                // condition (`0x10` at 0x540) and, when the guest enabled the
+                // status interrupt (poll bit 0), the FIQ line; consuming the
+                // last byte clears both. There is no data or media condition
+                // from this command.
                 //
                 // Provenance: OBSERVED drive-persona data, not a hardware
                 // specification. It does not resolve MIT eligibility.
@@ -555,16 +634,18 @@ impl Cdrom {
                 self.push_response(&READ_ID_RESPONSE);
             }
             0x8B => {
+                // READ_DISC_INFO.
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
-                self.command_name = "DRIVE_ID".into();
-                // Version 1.1, region 0x47, firmware 0x0C34.
+                self.command_name = "READ_DISC_INFO".into();
+                // Observed persona payload (disc id, tracks, total MSF).
                 self.push_response(&[0x8B, 0x00, 0x01, 0x01, 0x47, 0x0C, 0x34, RESPONSE_END]);
             }
             0x8C => {
+                // READ_TOC.
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
-                self.command_name = "DRIVE_CONFIG".into();
+                self.command_name = "READ_TOC".into();
                 self.push_response(&[
                     0x8C,
                     0x00,
@@ -579,9 +660,10 @@ impl Cdrom {
                 ]);
             }
             0x8D => {
+                // READ_SESSION_INFO.
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
-                self.command_name = "DRIVE_MODE".into();
+                self.command_name = "READ_SESSION_INFO".into();
                 self.push_response(&[0x8D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, RESPONSE_END]);
             }
             other => {
@@ -899,9 +981,50 @@ mod tests {
             .map(|_| cd.read_status_byte() as u8)
             .collect();
         assert_eq!(&response[..], &READ_ID_RESPONSE[..]);
+        // Tagged layout: opcode, 10-byte payload, drive status. The status is
+        // the last byte and carries no error bit.
+        assert_eq!(response.len(), 12);
+        assert_eq!(response[11], RESPONSE_END);
+        assert_eq!(response[11] & DRIVE_STATUS_ERROR, 0);
         // Manufacturer id (MEI) and device (CD-ROM) per the Portfolio parse.
         assert_eq!(u16::from_be_bytes([response[1], response[2]]), 0x0010);
         assert_eq!(u16::from_be_bytes([response[3], response[4]]), 0x0001);
+    }
+
+    #[test]
+    fn drive_status_is_derived_from_media_and_error_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        // No TOC known yet: door closed, but no disc-in/spin-up.
+        assert_eq!(
+            cd.drive_status(),
+            DRIVE_STATUS_READY | DRIVE_STATUS_DOUBLE_SPEED | DRIVE_STATUS_DOOR
+        );
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.drive_status(), RESPONSE_END, "disc present at boot");
+        cd.status |= STATUS_ERROR;
+        assert_eq!(
+            cd.drive_status(),
+            RESPONSE_STATUS_ERROR,
+            "error clears READY and sets the error bit"
+        );
+    }
+
+    #[test]
+    fn data_path_check_returns_the_tagged_drive_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.command_name, "DATA_PATH_CHECK");
+        assert_eq!(cd.stats.unsupported_commands, 0);
+        assert_eq!(cd.queued_status(), 4);
+        let response: Vec<u8> = (0..4).map(|_| cd.read_status_byte() as u8).collect();
+        assert_eq!(response[..3], [0x80, 0xAA, 0x55]);
+        assert_eq!(response[3], RESPONSE_END);
+        assert_eq!(response[3] & DRIVE_STATUS_ERROR, 0);
+        assert_eq!(cd.queued_status(), 0);
     }
 
     #[test]
@@ -1230,6 +1353,86 @@ mod tests {
         let response = mmio_response(&mut bus, READ_ID_RESPONSE.len());
         assert_eq!(&response[..], &READ_ID_RESPONSE[..]);
         assert_eq!(bus.read32(CLIO_BASE + 0x540), 0, "drained");
+    }
+
+    #[test]
+    fn mmio_read_id_leaves_no_fifo_residue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bus = mmio_bus(&iso(dir.path()));
+        bus.write32(CLIO_BASE + 0x540, POLL_POWER_ON);
+        mmio_send(&mut bus, [0x83, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bus.read32(CLIO_BASE + 0x540), POLL_RESPONSE);
+        // The Portfolio driver consumes the 12-byte tagged response.
+        let response = mmio_response(&mut bus, 12);
+        assert_eq!(&response[..], &READ_ID_RESPONSE[..]);
+        assert_eq!(response[11], RESPONSE_END);
+        assert_eq!(
+            bus.read32(CLIO_BASE + 0x540),
+            0,
+            "consuming the last status byte clears POLST"
+        );
+        assert_eq!(
+            bus.cdrom.queued_status(),
+            0,
+            "no residue for the next command"
+        );
+        assert_eq!(
+            bus.cdrom.queued_bytes(),
+            0,
+            "status reads do not touch data"
+        );
+    }
+
+    #[test]
+    fn mmio_data_path_check_raises_and_clears_the_status_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bus = mmio_bus(&iso(dir.path()));
+        bus.write32(CLIO_BASE + 0x540, POLL_POWER_ON);
+        mmio_send(&mut bus, [0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bus.read32(CLIO_BASE + 0x540), POLL_RESPONSE);
+        let response = mmio_response(&mut bus, 4);
+        assert_eq!(response, vec![0x80, 0xAA, 0x55, RESPONSE_END]);
+        assert_eq!(response[3] & DRIVE_STATUS_ERROR, 0, "no error bit");
+        assert_eq!(bus.read32(CLIO_BASE + 0x540), 0);
+        assert_eq!(bus.cdrom.stats.unsupported_commands, 0);
+        assert_eq!(
+            bus.cdrom.queued_bytes(),
+            0,
+            "status reads do not touch data"
+        );
+    }
+
+    #[test]
+    fn mmio_handles_every_command_seen_in_the_boot_os_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bus = mmio_bus(&iso(dir.path()));
+        bus.write32(CLIO_BASE + 0x540, POLL_POWER_ON);
+        // Opcodes observed from the Boot ROM + in-disc OS over 1800 frames,
+        // in first-issue order. READ (0x10) is last because it starts a
+        // transfer.
+        let packets = [
+            [0x82, 0, 0, 0, 0, 0, 0],
+            [0x8B, 0, 0, 0, 0, 0, 0],
+            [0x8D, 0, 0, 0, 0, 0, 0],
+            [0x8C, 0, 1, 0, 0, 0, 0],
+            [0x83, 0, 0, 0, 0, 0, 0],
+            [0x80, 0, 0, 0, 0, 0, 0],
+            [0x10, 0, 2, 0x12, 0, 0, 1],
+        ];
+        for packet in packets {
+            mmio_send(&mut bus, packet);
+            assert_eq!(
+                bus.cdrom.stats.unsupported_commands, 0,
+                "opcode {:#04x} must be handled",
+                packet[0]
+            );
+            while bus.cdrom.has_status() {
+                bus.read8(CLIO_BASE + 0x580);
+            }
+        }
+        assert_eq!(bus.cdrom.stats.commands, 7);
+        assert_eq!(bus.cdrom.stats.sectors_read, 0);
+        assert_eq!(bus.cdrom.pending_sectors, 1);
     }
 
     #[test]

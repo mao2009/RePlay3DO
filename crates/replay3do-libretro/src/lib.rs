@@ -831,7 +831,7 @@ pub extern "C" fn retro_run() {
             &frame,
         );
         let summary = format!(
-            "frame {} pc {:08x} display {}x{} clut_bypass {} vdl_entries {} cel_lists {} cel_pixels {} madam_writes {}",
+            "frame {} pc {:08x} display {}x{} clut_bypass {} vdl_entries {} cel_lists {} cel_pixels {} cel_packed {} cel_lrform {} cel_affine {} cel_perspective {} cel_culled {} cel_clipped {} cel_ppmpc {} cel_unsupported {} madam_writes {}",
             m.frames,
             m.cpu.pc(),
             m.bus.madam.width(),
@@ -840,6 +840,14 @@ pub extern "C" fn retro_run() {
             m.bus.madam.stats.vdl_entries,
             m.bus.madam.stats.cel_lists,
             m.bus.madam.stats.cel_pixels,
+            m.bus.madam.stats.cel_packed,
+            m.bus.madam.stats.cel_lrform,
+            m.bus.madam.stats.cel_affine,
+            m.bus.madam.stats.cel_perspective,
+            m.bus.madam.stats.cel_culled,
+            m.bus.madam.stats.cel_clipped,
+            m.bus.madam.stats.cel_ppmpc,
+            m.bus.madam.stats.cel_unsupported,
             m.bus.stats.madam_writes,
         );
         (

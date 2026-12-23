@@ -12,14 +12,25 @@
 //! * a CEL engine that walks the CCoB (cel control block) list and blits
 //!   unscaled 1/2/4/6/8/16 bpp cels with PLUT lookup, skip/last handling,
 //!   black-key transparency, overlay P-mode, clipping and per-cel
-//!   diagnostics.
+//!   diagnostics,
+//! * the CEL pixel pipeline: source decode with average-magnitude values,
+//!   the PPMPC pixel processor (mask scalar, fractional scale, foreground
+//!   blend, AV signal, PXOR and PMODE), the projector's V/H bit selection
+//!   (PLUTPOS, SWAPHV, B15POS, B0POS) and the read-modify-write of the
+//!   destination through REGCTL2/REGCTL3,
+//! * perspective CELs: per-texel quad rasterisation driven by HDDX/HDDY,
+//!   plus ACW/ACCW backface culling.
 //!
 //! The NTSC picture occupies scanlines 21..261 and is stored in the
 //! framebuffer starting at row 0, matching the visible output window.
 //!
-//! Not implemented (known issue): scaled/rotated/surface-mapped cels,
-//! perspective correction, the PPMPC pixel processor, the full CLUT DMA
-//! path, PAL field timing and hires (4x) frame buffer modes. Unsupported
+//! The processor and projector stages only engage once a CCoB latches a
+//! PPMPC word (see [`Madam::pproc`]); a list that never programs PPMPC keeps
+//! the decoded colour, which preserves the existing boot rendering.
+//!
+//! Not implemented (known issue): the corner engines (`CCB_ACE`, `CCB_LCE`,
+//! `CCB_TWD`, the ENGAFETCH/ENGBFETCH windows), `CCB_MARIA`, the full CLUT
+//! DMA path, PAL field timing and hires (4x) frame buffer modes. Unsupported
 //! CCoBs are counted and skipped.
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +53,18 @@ pub const REG_STATBITS: u32 = 0x028;
 pub const REG_SPRSTRT: u32 = 0x100;
 pub const REG_SPRSTOP: u32 = 0x104;
 pub const REG_CECONTROL: u32 = 0x110;
+pub const REG_REGCTL0: u32 = 0x130;
+pub const REG_REGCTL1: u32 = 0x134;
+pub const REG_REGCTL2: u32 = 0x138;
+pub const REG_REGCTL3: u32 = 0x13C;
+pub const REG_XYPOSH: u32 = 0x140;
+pub const REG_XYPOSL: u32 = 0x144;
+pub const REG_LINEDXYH: u32 = 0x148;
+pub const REG_LINEDXYL: u32 = 0x14C;
+pub const REG_DXYH: u32 = 0x150;
+pub const REG_DXYL: u32 = 0x154;
+pub const REG_DDXYH: u32 = 0x158;
+pub const REG_DDXYL: u32 = 0x15C;
 pub const REG_VDL_HEAD: u32 = 0x580;
 pub const REG_CURRENT_CCB: u32 = 0x5A0;
 pub const REG_NEXT_CCB: u32 = 0x5A4;
@@ -86,15 +109,193 @@ pub const CCB_LDPPMP: u32 = 0x0100_0000;
 pub const CCB_LDPLUT: u32 = 0x0080_0000;
 pub const CCB_CCBPRE: u32 = 0x0040_0000;
 pub const CCB_YOXY: u32 = 0x0020_0000;
+pub const CCB_ACSC: u32 = 0x0010_0000;
+pub const CCB_ALSC: u32 = 0x0008_0000;
+pub const CCB_ACW: u32 = 0x0004_0000;
+pub const CCB_ACCW: u32 = 0x0002_0000;
+pub const CCB_MARIA: u32 = 0x0000_1000;
+pub const CCB_PXOR: u32 = 0x0000_0800;
+pub const CCB_USEAV: u32 = 0x0000_0400;
 pub const CCB_PACKED: u32 = 0x0000_0200;
 pub const CCB_POVER_MASK: u32 = 0x0000_0180;
 pub const CCB_POVER_SHIFT: u32 = 7;
+pub const CCB_PLUTPOS: u32 = 0x0000_0040;
 pub const CCB_BGND: u32 = 0x0000_0020;
+pub const CCB_NOBLK: u32 = 0x0000_0010;
+pub const CCB_PLUTA_MASK: u32 = 0x0000_000F;
+pub const CCB_PLUTA_SHIFT: u32 = 0;
+
+// PPMPC (pixel processor mode) fields of the word latched by CCB_LDPPMP.
+// The word holds two 16-bit PPMPC values; bit 15 of the incoming pixel
+// selects the upper one.
+const PPMPC_1S: u32 = 0x0000_8000;
+const PPMPC_MS_MASK: u32 = 0x0000_6000;
+const PPMPC_MS_SHIFT: u32 = 13;
+const PPMPC_MF_MASK: u32 = 0x0000_1C00;
+const PPMPC_MF_SHIFT: u32 = 10;
+const PPMPC_SF_MASK: u32 = 0x0000_0300;
+const PPMPC_SF_SHIFT: u32 = 8;
+const PPMPC_2S_MASK: u32 = 0x0000_00C0;
+const PPMPC_2S_SHIFT: u32 = 6;
+const PPMPC_AV_MASK: u32 = 0x0000_003E;
+const PPMPC_AV_SHIFT: u32 = 1;
+const PPMPC_2D: u32 = 0x0000_0001;
+
+// AV signal bits (PPMPC bits 1..5).
+const AV_NEG: u32 = 0x01;
+const AV_XTEND: u32 = 0x02;
+const AV_NCLIP: u32 = 0x04;
+const AV_DV3_SHIFT: u32 = 3;
+
+// CECONTROL fields.
+const CECONTROL_B15POS_MASK: u32 = 0xC000_0000;
+const CECONTROL_B0POS_MASK: u32 = 0x3000_0000;
+const CECONTROL_SWAPHV: u32 = 0x0800_0000;
+const CECONTROL_PDCLSB_MASK: u32 = 0x0030_0000;
+const CECONTROL_PDCLSB_SHIFT: u32 = 20;
+const B15POS_KEEP: u32 = 0xC000_0000;
+const B15POS_ZERO: u32 = 0x0000_0000;
+const B15POS_ONE: u32 = 0x4000_0000;
+const B0POS_KEEP: u32 = 0x3000_0000;
+const B0POS_ZERO: u32 = 0x0000_0000;
+const B0POS_ONE: u32 = 0x1000_0000;
+const B0POS_PIXC: u32 = 0x2000_0000;
+
+// CEL preamble (PRE0/PRE1) bits.
+const PRE0_SKIPX_MASK: u32 = 0x0F00_0000;
+const PRE0_SKIPX_SHIFT: u32 = 24;
+const PRE0_VCNT_MASK: u32 = 0x0000_FFC0;
+const PRE0_VCNT_SHIFT: u32 = 6;
+const PRE0_LINEAR: u32 = 0x0000_0010;
+const PRE0_BPP_MASK: u32 = 0x0000_0007;
+const PRE1_WOFFSET8_MASK: u32 = 0xFF00_0000;
+const PRE1_WOFFSET8_SHIFT: u32 = 24;
+const PRE1_WOFFSET10_MASK: u32 = 0x03FF_0000;
+const PRE1_WOFFSET10_SHIFT: u32 = 16;
+const PRE1_TLLSB_MASK: u32 = 0x0000_3000;
+const PRE1_TLLSB_SHIFT: u32 = 12;
+const PRE1_NOSWAP: u32 = 0x0000_4000;
+const PRE1_LRFORM: u32 = 0x0000_0800;
+const PRE1_TLHPCNT_MASK: u32 = 0x0000_07FF;
+
+// Packed CEL control tokens.
+const PACK_EOL: u32 = 0;
+const PACK_LITERAL: u32 = 1;
+const PACK_TRANSPARENT: u32 = 2;
+const PACK_PACKED: u32 = 3;
 
 /// Overlay P-mode values from the CCoB flags.
 pub const PMODE_PDC: u32 = 0 << CCB_POVER_SHIFT;
 pub const PMODE_ZERO: u32 = 2 << CCB_POVER_SHIFT;
 pub const PMODE_ONE: u32 = 3 << CCB_POVER_SHIFT;
+
+/// Value written instead of pure black by the processor unless `CCB_NOBLK`
+/// is set, so a drawn pixel stays distinct from the transparent key.
+const RGB555_NEAR_BLACK: u16 = 1 << 10;
+
+/// Pixel pipeline configuration latched for one CCoB.
+///
+/// Mirrors the hardware stages configured by the CCoB flags, the PPMPC word
+/// and CECONTROL: the decoder's PLUT bank and bit masks, the projector's V/H
+/// bit source and the processor's blend controls.
+#[derive(Debug, Clone, Copy)]
+struct CelPipeline {
+    flags: u32,
+    /// Latched PPMPC word, or `None` while no CCoB of the list has set one.
+    pixc: Option<u32>,
+    pmode_or: u16,
+    pmode_and: u16,
+    /// Per-channel AND applied to colour 1 for the AOP operand.
+    mask1: i32,
+    /// Per-channel AND applied to colour 1 for the BOP operand.
+    mask2: i32,
+    /// V/H bits taken from the CEL origin position.
+    origin_vh: u16,
+    swap_hv: bool,
+    b15pos: u32,
+    b0pos: u32,
+    plutpos: bool,
+}
+
+impl Default for CelPipeline {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            pixc: None,
+            pmode_or: 0,
+            pmode_and: 0xFFFF,
+            mask1: 0xFF,
+            mask2: 0,
+            origin_vh: 0,
+            swap_hv: false,
+            b15pos: B15POS_ZERO,
+            b0pos: B0POS_ZERO,
+            plutpos: false,
+        }
+    }
+}
+
+/// Result of decoding one source texel.
+struct PixDec {
+    /// RGB555 colour after blue-LSB substitution.
+    color: u16,
+    /// Average magnitude value fed to the mask scalar.
+    amv: u16,
+    /// V/H bits carried by the decoded pixel (bit 15 = V, bit 0 = H).
+    raw_vh: u16,
+    /// Whether the pixel is the transparent key.
+    transparent: bool,
+}
+
+/// Fractional shift of mask-scalar input `n`.
+fn pdv(n: u32) -> u32 {
+    ((n.wrapping_sub(1)) & 3) + 1
+}
+
+/// Mask scalar: scale a 5-bit channel by `(mxf + 1) / 2^dv`.
+fn pscalar(mxf: u32, dv: u32, channel: i32) -> i32 {
+    (channel * (mxf as i32 + 1)) >> pdv(dv)
+}
+
+/// Split an RGB555 value into 5-bit channels (red, green, blue).
+fn rgb555_parts(c: u16) -> [i32; 3] {
+    [
+        ((c >> 10) & 31) as i32,
+        ((c >> 5) & 31) as i32,
+        (c & 31) as i32,
+    ]
+}
+
+/// Pack 5-bit channels back into RGB555.
+fn parts_rgb555(p: [i32; 3]) -> u16 {
+    (((p[0] & 31) as u16) << 10) | (((p[1] & 31) as u16) << 5) | ((p[2] & 31) as u16)
+}
+
+/// Average magnitude value of an 8 bpp PLUT pixel.
+fn amv_c8b(raw: u8) -> u16 {
+    let magnitude = (((raw >> 6) & 3) as u16) << 1 | (((raw >> 5) & 1) as u16);
+    magnitude * 73
+}
+
+/// Average magnitude value of a 16 bpp PLUT pixel.
+fn amv_c16b(raw: u16) -> u16 {
+    (((raw >> 11) & 7) << 6) | (((raw >> 8) & 7) << 3) | ((raw >> 5) & 7)
+}
+
+/// Whether a quad of the given winding survives the ACW/ACCW backface test.
+///
+/// A positive determinant is clockwise in the hardware's sense. When both
+/// flags are set (or both are clear) every winding is accepted.
+fn facing_selected(flags: u32, det_positive: bool) -> bool {
+    if flags & (CCB_ACW | CCB_ACCW) == CCB_ACW | CCB_ACCW || flags & (CCB_ACW | CCB_ACCW) == 0 {
+        return true;
+    }
+    if det_positive {
+        flags & CCB_ACW != 0
+    } else {
+        flags & CCB_ACCW != 0
+    }
+}
 
 /// Pixels per line for each frame buffer modulo setting.
 pub const PIXELS_PER_LINE_MODULO: [u32; 8] = [320, 384, 512, 640, 1024, 320, 320, 320];
@@ -112,6 +313,22 @@ pub struct MadamStats {
     pub last_unsupported_ccb: u32,
     pub vdl_lines: u64,
     pub vdl_vints: u64,
+    /// Diagnostics added after the save-state format was frozen; they are
+    /// not serialized so existing states keep decoding.
+    #[serde(skip)]
+    pub cel_packed: u64,
+    #[serde(skip)]
+    pub cel_lrform: u64,
+    #[serde(skip)]
+    pub cel_affine: u64,
+    #[serde(skip)]
+    pub cel_clipped: u64,
+    #[serde(skip)]
+    pub cel_perspective: u64,
+    #[serde(skip)]
+    pub cel_culled: u64,
+    #[serde(skip)]
+    pub cel_ppmpc: u64,
 }
 
 /// VDL walker state for the field currently being rendered.
@@ -297,6 +514,113 @@ impl Madam {
         Self::rgb555_to_argb(color)
     }
 
+    /// Decode a REGCTL0 MOD field into a frame-buffer byte stride.
+    ///
+    /// Each bit selects a pixel-width group, mirroring the reference's
+    /// `DecodeREGCTLMod`. The result feeds [`Self::xy2off`] as the distance
+    /// between two scanline pairs.
+    fn decode_regctl_mod(val: u32) -> u32 {
+        let mut m = 0u32;
+        if val & 0x01 != 0 {
+            m += 32 << 2;
+        }
+        if val & 0x02 != 0 {
+            m += 512 << 2;
+        }
+        if val & 0x04 != 0 {
+            m += 256 << 2;
+        }
+        if val & 0x08 != 0 {
+            m += 1024 << 2;
+        }
+        if val & 0x10 != 0 {
+            m += 64 << 2;
+        }
+        if val & 0x20 != 0 {
+            m += 128 << 2;
+        }
+        if val & 0x40 != 0 {
+            m += 256 << 2;
+        }
+        if val & 0x80 != 0 {
+            m += 1024 << 2;
+        }
+        m
+    }
+
+    /// Byte stride between scanline pairs for CEL destination reads.
+    ///
+    /// REGCTL0 is zero at power-on. Until the guest programs it, use the VDL
+    /// line width so a CEL still lands on distinct rows instead of folding
+    /// every pair onto address 0.
+    pub fn rmod(&self) -> u32 {
+        let m = Self::decode_regctl_mod(self.regs[(REG_REGCTL0 / 4) as usize] & 0xFF);
+        if m != 0 {
+            m
+        } else {
+            self.display_width.max(1) * 4
+        }
+    }
+
+    /// Byte stride between scanline pairs for CEL destination writes.
+    pub fn wmod(&self) -> u32 {
+        let m = Self::decode_regctl_mod((self.regs[(REG_REGCTL0 / 4) as usize] >> 8) & 0xFF);
+        if m != 0 {
+            m
+        } else {
+            self.display_width.max(1) * 4
+        }
+    }
+
+    /// Horizontal clip limit from REGCTL1.
+    pub fn clipx(&self) -> i32 {
+        (self.regs[(REG_REGCTL1 / 4) as usize] & 0x3FF) as i32
+    }
+
+    /// Vertical clip limit from REGCTL1.
+    pub fn clipy(&self) -> i32 {
+        ((self.regs[(REG_REGCTL1 / 4) as usize] >> 16) & 0x3FF) as i32
+    }
+
+    /// Whether a destination pixel is inside the CEL clipping window.
+    ///
+    /// REGCTL1 is zero at power-on; that state is treated as an unconfigured
+    /// window covering the visible frame buffer rather than a 1x1 window.
+    fn pixel_in_clip(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= MAX_WIDTH as i32 || y >= MAX_HEIGHT as i32 {
+            return false;
+        }
+        if self.regs[(REG_REGCTL1 / 4) as usize] == 0 {
+            return true;
+        }
+        x <= self.clipx() && y <= self.clipy()
+    }
+
+    /// Interleaved frame-buffer offset of pixel (x, y).
+    ///
+    /// Two scanlines share each 32-bit word: `x` advances by one word and the
+    /// odd line of a pair is the upper halfword. `mod` is the byte distance
+    /// between scanline pairs (see [`Self::decode_regctl_mod`]).
+    fn xy2off(x: i32, y: i32, m: i32) -> i32 {
+        ((y >> 1) * m) + ((y & 1) << 1) + (x << 2)
+    }
+
+    /// Latch a CCoB X/Y position into the XYPOSH/XYPOSL registers.
+    fn store_xy(&mut self, x: u32, y: u32) {
+        self.regs[(REG_XYPOSH / 4) as usize] = (x & 0xFFFF_0000) | ((y >> 16) & 0xFFFF);
+        self.regs[(REG_XYPOSL / 4) as usize] = ((x & 0xFFFF) << 16) | (y & 0xFFFF);
+    }
+
+    /// Current X/Y position in 16.16 from XYPOSH/XYPOSL.
+    fn load_xy(&self) -> (i32, i32) {
+        let hi = self.regs[(REG_XYPOSH / 4) as usize];
+        let lo = self.regs[(REG_XYPOSL / 4) as usize];
+        (
+            ((hi & 0xFFFF_0000) | ((lo >> 16) & 0xFFFF)) as i32,
+            (((hi & 0xFFFF) << 16) | (lo & 0xFFFF)) as i32,
+        )
+    }
+
     /// Advance the frame-buffer address by one scanline.
     ///
     /// The hardware interleaves pairs of scanlines in 32-bit words: the first
@@ -469,34 +793,51 @@ impl Madam {
     }
 
     fn run_cel_list(&mut self, vram: &mut [u8]) {
-        let mut ccb = self.regs[(REG_SPRSTRT / 4) as usize] & 0x00FF_FFFF;
+        let mut ccb = self.regs[(REG_SPRSTRT / 4) as usize] & 0x00FF_FFFC;
         let mut guard = 0;
+        // PPMPC is a latched register: CCoBs that do not set CCB_LDPPMP reuse
+        // the word loaded earlier in the list.
+        let mut pixc: Option<u32> = None;
         self.stats.cel_lists += 1;
         while ccb != 0 && guard < 4096 {
             guard += 1;
             self.regs[(REG_CURRENT_CCB / 4) as usize] = ccb;
             let flags = Self::vram_read32(vram, ccb);
-            let mut next = Self::vram_read32(vram, ccb + 4) & 0x00FF_FFFF;
+            // Pointer fields are 24-bit VRAM addresses and are word aligned.
+            let mut next = Self::vram_read32(vram, ccb + 4) & 0x00FF_FFFC;
             if flags & CCB_NPABS == 0 {
                 next = next.wrapping_add(ccb + 8);
             }
-            let mut source = Self::vram_read32(vram, ccb + 8) & 0x00FF_FFFF;
+            let mut source = Self::vram_read32(vram, ccb + 8) & 0x00FF_FFFC;
             if flags & CCB_SPABS == 0 {
                 source = source.wrapping_add(ccb + 12);
             }
-            let mut plut_ptr = Self::vram_read32(vram, ccb + 12) & 0x00FF_FFFF;
+            let mut plut_ptr = Self::vram_read32(vram, ccb + 12) & 0x00FF_FFFC;
             if flags & CCB_PPABS == 0 {
                 plut_ptr = plut_ptr.wrapping_add(ccb + 16);
             }
-            let x = Self::vram_read32(vram, ccb + 16) as i32 >> 16;
-            let y = Self::vram_read32(vram, ccb + 20) as i32 >> 16;
+            // YOXY selects between latching this CCoB's X/Y into the position
+            // registers and reusing the position left by an earlier CCoB. A
+            // skipped CCoB does not update the registers.
+            let x_word = Self::vram_read32(vram, ccb + 16);
+            let y_word = Self::vram_read32(vram, ccb + 20);
+            let (xf, yf) = if flags & CCB_SKIP != 0 {
+                (0, 0)
+            } else if flags & CCB_YOXY != 0 {
+                self.store_xy(x_word, y_word);
+                (x_word as i32, y_word as i32)
+            } else {
+                self.load_xy()
+            };
             let mut cursor = ccb + 24;
 
             let mut hdx: i32 = 1 << 16;
             let mut hdy: i32 = 0;
             let mut vdx: i32 = 0;
             let mut vdy: i32 = 1 << 16;
-            let mut pre0 = 0u32;
+            let mut hddx: i32 = 0;
+            let mut hddy: i32 = 0;
+            let pre0;
             let mut pre1 = 0u32;
             if flags & CCB_LDSIZE != 0 {
                 hdx = (Self::vram_read32(vram, cursor) as i32) >> 4;
@@ -506,9 +847,12 @@ impl Madam {
                 cursor += 16;
             }
             if flags & CCB_LDPRS != 0 {
+                hddx = (Self::vram_read32(vram, cursor) as i32) >> 4;
+                hddy = (Self::vram_read32(vram, cursor + 4) as i32) >> 4;
                 cursor += 8;
             }
             if flags & CCB_LDPPMP != 0 {
+                pixc = Some(Self::vram_read32(vram, cursor));
                 cursor += 4;
             }
             if flags & CCB_CCBPRE != 0 {
@@ -538,15 +882,52 @@ impl Madam {
             if flags & CCB_SKIP != 0 {
                 self.stats.cel_skipped += 1;
             } else {
-                self.blit_cel(vram, source, pre0, pre1, flags, x, y, hdx, hdy, vdx, vdy);
+                let cel = self.cel_pipeline(flags, pixc, pre1, xf, yf);
+                if cel.pixc.is_some() {
+                    self.stats.cel_ppmpc += 1;
+                }
+                self.blit_cel(
+                    vram, source, pre0, pre1, &cel, xf, yf, hdx, hdy, vdx, vdy, hddx, hddy,
+                );
             }
 
-            ccb = next;
+            ccb = next & 0x00FF_FFFC;
             if flags & CCB_LAST != 0 {
                 break;
             }
         }
         self.regs[(REG_STATBITS / 4) as usize] &= !0x1;
+    }
+
+    /// Latch the pixel pipeline configuration for one CCoB.
+    ///
+    /// Combines the CCoB flags (PLUT bank, PXOR, PMODE, PLUTPOS), the latched
+    /// PPMPC word and the CECONTROL projector settings. The V/H value derived
+    /// from the CEL origin is the low bit of the 16.16 X and Y positions.
+    fn cel_pipeline(
+        &self,
+        flags: u32,
+        pixc: Option<u32>,
+        pre1: u32,
+        xf: i32,
+        yf: i32,
+    ) -> CelPipeline {
+        let pmode = flags & CCB_POVER_MASK;
+        let cecontrol = self.regs[(REG_CECONTROL / 4) as usize];
+        let pxor = flags & CCB_PXOR != 0;
+        CelPipeline {
+            flags,
+            pixc,
+            pmode_or: if pmode == PMODE_ONE { 0x8000 } else { 0 },
+            pmode_and: if pmode != PMODE_ZERO { 0xFFFF } else { 0x7FFF },
+            mask1: if pxor { 0x00 } else { 0xFF },
+            mask2: if pxor { 0x1F } else { 0x00 },
+            origin_vh: ((xf & 1) as u16) | (((yf & 1) as u16) << 15),
+            swap_hv: cecontrol & CECONTROL_SWAPHV != 0 && pre1 & PRE1_NOSWAP == 0,
+            b15pos: cecontrol & CECONTROL_B15POS_MASK,
+            b0pos: cecontrol & CECONTROL_B0POS_MASK,
+            plutpos: flags & CCB_PLUTPOS != 0,
+        }
     }
 
     /// Number of PLUT entries a CEL loads for its PRE0 bit depth.
@@ -559,6 +940,297 @@ impl Madam {
         }
     }
 
+    /// Source row stride in bytes: a byte offset for sub-8 bpp sources and a
+    /// 10-bit word offset otherwise, plus the hardware's two-word prefetch.
+    fn source_row_bytes(pre1: u32, bpp: u32) -> usize {
+        let offset = if bpp < 8 {
+            (pre1 & PRE1_WOFFSET8_MASK) >> PRE1_WOFFSET8_SHIFT
+        } else {
+            (pre1 & PRE1_WOFFSET10_MASK) >> PRE1_WOFFSET10_SHIFT
+        };
+        ((offset + 2) * 4) as usize
+    }
+
+    /// Bit depth of a CEL source, or `None` for the reserved encoding.
+    fn bpp_width(pre0: u32) -> Option<u32> {
+        match pre0 & PRE0_BPP_MASK {
+            0 | 1 => Some(1),
+            2 => Some(2),
+            3 => Some(4),
+            4 => Some(6),
+            5 => Some(8),
+            6 => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Expand an RGB332 byte into RGB555 (the `PRE0_LINEAR` 8 bpp format).
+    fn map_u8b(v: u8) -> u16 {
+        let b = (v & 3) as u16;
+        let g = ((v >> 2) & 7) as u16;
+        let r = ((v >> 5) & 7) as u16;
+        let b5 = (b << 3) + (b << 1) + (b >> 1);
+        let g5 = (g << 2) + (g >> 1);
+        let r5 = (r << 2) + (r >> 1);
+        (r5 << 10) | (g5 << 5) | b5
+    }
+
+    /// The pixel decoder's blue-LSB substitution (`PRE1_TLLSB`/`PDCLSB`).
+    fn substitute_blue_lsb(pixel: u16, mode: u32) -> u16 {
+        let lsb = match mode & 3 {
+            0 => 0,
+            1 => pixel & 1,
+            2 => (pixel >> 4) & 1,
+            _ => (pixel >> 5) & 1,
+        };
+        (pixel & !1) | lsb
+    }
+
+    /// Decode a source pixel value into an RGB555 color.
+    ///
+    /// The low-bit-depth formats index the PLUT at the CCoB's PLUTA bank;
+    /// 6 bpp carries its p-mode bit in the source; 8 and 16 bpp are either
+    /// direct color (`PRE0_LINEAR`) or PLUT/direct hybrid.
+    /// Returns the decoded color, its average magnitude value, the V/H bits
+    /// carried by the pixel and whether it is the transparent key.
+    /// Transparency is decided before blue-LSB substitution, as in the
+    /// reference pixel decoder.
+    fn pdec(&self, flags: u32, pre0: u32, tllsb_mode: u32, raw: u16) -> PixDec {
+        let bpp = pre0 & PRE0_BPP_MASK;
+        let (pres, amv) = match bpp {
+            0..=3 => {
+                let (pluta_bits, mask) = match bpp {
+                    0 | 1 => ((flags & CCB_PLUTA_MASK) * 4, 1u32),
+                    2 => ((flags & 0xE) * 4, 3),
+                    _ => ((flags & 0x8) * 4, 15),
+                };
+                let index = (pluta_bits + ((raw as u32 & mask) * 2)) >> 1;
+                (self.plut[index as usize], 0x49)
+            }
+            4 => {
+                let index = (raw & 0x1F) as usize;
+                ((self.plut[index] & 0x7FFF) | (((raw >> 5) & 1) << 15), 0x49)
+            }
+            5 => {
+                if pre0 & PRE0_LINEAR != 0 {
+                    (Self::map_u8b(raw as u8), 0x49)
+                } else {
+                    (self.plut[(raw & 0x1F) as usize], amv_c8b(raw as u8))
+                }
+            }
+            _ => {
+                if pre0 & PRE0_LINEAR != 0 {
+                    (raw, 0x49)
+                } else {
+                    (
+                        (self.plut[(raw & 0x1F) as usize] & 0x7FFF) | (raw & 0x8000),
+                        amv_c16b(raw),
+                    )
+                }
+            }
+        };
+        PixDec {
+            color: Self::substitute_blue_lsb(pres, tllsb_mode),
+            amv,
+            raw_vh: pres & 0x8001,
+            transparent: flags & CCB_BGND == 0 && pres & 0x7FFF == 0,
+        }
+    }
+
+    /// Run the PPMPC pixel processor on one decoded texel.
+    ///
+    /// `pixel` is the decoder output, `fpix` the current frame buffer pixel at
+    /// the destination and `amv` the decoder's average magnitude value. The
+    /// processor selects its two inputs (CEL pixel, frame buffer, PPMPC),
+    /// applies the mask scalar and fractional scale, blends them according to
+    /// the AV signal and clamps the result to RGB555.
+    ///
+    /// The processor is bypassed until a CCoB latches a PPMPC word: PIXC
+    /// powers up as zero and a zero PPMPC is not a pass-through (its mask
+    /// scalar divides each channel by 16), so an unconfigured list keeps the
+    /// decoded colour. Overlay P-mode is applied in both cases.
+    fn pproc(cel: &CelPipeline, pixel_in: u16, fpix: u16, amv: u16) -> u16 {
+        let pixel = (pixel_in | cel.pmode_or) & cel.pmode_and;
+        let Some(pixc_word) = cel.pixc else {
+            return pixel;
+        };
+        // The word holds two PPMPC settings; bit 15 of the pixel picks one.
+        let pixc = if pixel & 0x8000 != 0 {
+            pixc_word >> 16
+        } else {
+            pixc_word & 0xFFFF
+        };
+        let ms = (pixc & PPMPC_MS_MASK) >> PPMPC_MS_SHIFT;
+        let mxf = (pixc & PPMPC_MF_MASK) >> PPMPC_MF_SHIFT;
+        let dv1 = (pixc & PPMPC_SF_MASK) >> PPMPC_SF_SHIFT;
+        let s2 = (pixc & PPMPC_2S_MASK) >> PPMPC_2S_SHIFT;
+        let dv2 = pixc & PPMPC_2D;
+        let av = if cel.flags & CCB_USEAV != 0 {
+            (pixc & PPMPC_AV_MASK) >> PPMPC_AV_SHIFT
+        } else {
+            0
+        };
+        let av_neg = (av & AV_NEG) as i32;
+        let av_xtend = av & AV_XTEND != 0;
+        let av_nclip = av & AV_NCLIP != 0;
+        let dv3 = (av >> AV_DV3_SHIFT) & 3;
+
+        // Input 1 is either the CEL pixel or the frame buffer pixel.
+        let input1 = rgb555_parts(if pixc & PPMPC_1S != 0 { fpix } else { pixel });
+
+        // Input 2 (the blend colour).
+        let color2 = match s2 {
+            0 => [0i32; 3],
+            1 => [(av >> dv3) as i32; 3],
+            2 => rgb555_parts(fpix).map(|c| c >> dv3),
+            _ => rgb555_parts(pixel).map(|c| c >> dv3),
+        };
+
+        // Mask scalar selects which magnitude drives each channel.
+        let pixel_parts = rgb555_parts(pixel);
+        let color1: [i32; 3] = std::array::from_fn(|k| match ms {
+            0 => pscalar(mxf, dv1, input1[k]),
+            1 => {
+                let amv_mag = ((amv >> (6 - 3 * k as u32)) & 7) as u32;
+                pscalar(amv_mag, dv1, input1[k])
+            }
+            2 => pscalar(
+                (pixel_parts[k] >> 2) as u32,
+                (pixel_parts[k] & 3) as u32,
+                input1[k],
+            ),
+            _ => pscalar((pixel_parts[k] >> 2) as u32, dv1, input1[k]),
+        });
+
+        let aop: [i32; 3] = std::array::from_fn(|k| color1[k] & cel.mask1);
+        let c1: [i32; 3] = std::array::from_fn(|k| color1[k] & cel.mask2);
+        let mut bop: [i32; 3] = std::array::from_fn(|k| {
+            let v = if av_neg != 0 {
+                color2[k] ^ 0xFF
+            } else {
+                color2[k] ^ c1[k]
+            };
+            v as i8 as i32
+        });
+        if av_xtend {
+            for v in bop.iter_mut() {
+                *v = ((*v << 3) >> 3) as i8 as i32;
+            }
+        }
+        let summed: [i32; 3] = std::array::from_fn(|k| {
+            let v = ((aop[k] + bop[k] + av_neg) >> dv2) as i8 as i32;
+            if av_nclip {
+                v
+            } else {
+                v.clamp(0, 31)
+            }
+        });
+        let mut out = parts_rgb555(summed);
+        // A black result is biased to near black unless CCB_NOBLK is set, so
+        // that the pixel stays distinguishable from the transparent key.
+        if cel.flags & CCB_NOBLK == 0 && out & 0x7FFF == 0 {
+            out = RGB555_NEAR_BLACK;
+        }
+        out
+    }
+
+    /// Project the processor output: choose the V/H bits and merge them in.
+    fn pproj_output(cel: &CelPipeline, pproc_out: u16, raw_vh: u16) -> u16 {
+        if cel.pixc.is_none() {
+            return pproc_out;
+        }
+        let mut vh = if cel.plutpos { raw_vh } else { cel.origin_vh };
+        if cel.swap_hv {
+            vh = (vh >> 15) | ((vh & 1) << 15);
+        }
+        match cel.b15pos {
+            B15POS_ZERO => vh &= !0x8000,
+            B15POS_ONE => vh |= 0x8000,
+            B15POS_KEEP => {}
+            _ => {}
+        }
+        match cel.b0pos {
+            B0POS_ZERO => vh &= !1,
+            B0POS_ONE => vh |= 1,
+            B0POS_PIXC => vh = (vh & !1) | (pproc_out & 1),
+            B0POS_KEEP => {}
+            _ => {}
+        }
+        (pproc_out & 0x7FFE) | vh
+    }
+
+    /// Read one source texel from an unpacked (literal) CEL.
+    #[allow(clippy::too_many_arguments)]
+    fn source_pixel(
+        &self,
+        ram: &[u8],
+        source: u32,
+        row_bytes: usize,
+        bpp: u32,
+        lrform: bool,
+        sx: i64,
+        sy: i64,
+    ) -> u16 {
+        if lrform {
+            // Line-run format stores rows in the interleaved frame-buffer
+            // layout: consecutive bytes of a pixel live in one 32-bit word.
+            let base = source.wrapping_add(Self::xy2off(0, sy as i32, row_bytes as i32) as u32);
+            let first_bit = sx * bpp as i64;
+            let mut value = 0u32;
+            for k in 0..bpp as i64 {
+                let p = first_bit + k;
+                let byte_index = p / 8;
+                let bit_in_byte = 7 - (p % 8);
+                let addr = base + ((byte_index & 1) + ((byte_index >> 1) << 2)) as u32;
+                let byte = ram.get(addr as usize).copied().unwrap_or(0);
+                value = (value << 1) | ((byte >> bit_in_byte) & 1) as u32;
+            }
+            return value as u16;
+        }
+        if bpp == 16 {
+            let a = source as usize + sy as usize * row_bytes + sx as usize * 2;
+            return Self::vram_read16(ram, a as u32);
+        }
+        let bit = sy as usize * row_bytes * 8 + sx as usize * bpp as usize;
+        let byte = source as usize + bit / 8;
+        // Read a 16-bit window so pixels that straddle a byte boundary
+        // (notably 6 bpp) are extracted correctly.
+        let raw = ((ram.get(byte).copied().unwrap_or(0) as u32) << 8)
+            | ram.get(byte + 1).copied().unwrap_or(0) as u32;
+        let shift = 16 - (bit % 8) - bpp as usize;
+        ((raw >> shift) & ((1u32 << bpp) - 1)) as u16
+    }
+
+    /// Write one decoded texel through the pixel pipeline.
+    ///
+    /// The destination pixel is read from REGCTL2, processed by the PPMPC
+    /// pixel processor and the projector, then written to REGCTL3 (and
+    /// mirrored into the ARGB framebuffer). Both accesses use the
+    /// interleaved XY2OFF layout with the read/write modulo strides.
+    fn draw_texel(&mut self, ram: &mut [u8], cel: &CelPipeline, dec: &PixDec, x: i32, y: i32) {
+        if !self.pixel_in_clip(x, y) {
+            self.stats.cel_clipped += 1;
+            return;
+        }
+        let src = self.regs[(REG_REGCTL2 / 4) as usize].wrapping_add(Self::xy2off(
+            x,
+            y,
+            self.rmod() as i32,
+        ) as u32);
+        let fpix = Self::vram_read16(ram, src);
+        let pixel = Self::pproc(cel, dec.color, fpix, dec.amv);
+        let pixel = Self::pproj_output(cel, pixel, dec.raw_vh);
+        let dst = self.regs[(REG_REGCTL3 / 4) as usize].wrapping_add(Self::xy2off(
+            x,
+            y,
+            self.wmod() as i32,
+        ) as u32);
+        Self::vram_write16(ram, dst, pixel);
+        let row = y as usize * MAX_WIDTH + x as usize;
+        self.framebuffer[row] = Self::rgb555_to_argb(pixel);
+        self.stats.cel_pixels += 1;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn blit_cel(
         &mut self,
@@ -566,57 +1238,245 @@ impl Madam {
         source: u32,
         pre0: u32,
         pre1: u32,
-        flags: u32,
-        x: i32,
-        y: i32,
+        cel: &CelPipeline,
+        xf: i32,
+        yf: i32,
         hdx: i32,
         hdy: i32,
         vdx: i32,
         vdy: i32,
+        hddx: i32,
+        hddy: i32,
     ) {
-        let bpp = match pre0 & 7 {
-            0 | 1 => 1u32,
-            2 => 2,
-            3 => 4,
-            4 => 6,
-            5 => 8,
-            6 => 16,
-            _ => {
-                self.stats.cel_unsupported += 1;
-                self.stats.last_unsupported_ccb = pre0;
-                return;
-            }
-        };
-        let src_w = ((pre1 & 0x7FF) + 1) as i64;
-        let src_h = (((pre0 >> 6) & 0x3FF) + 1) as i64;
-        if src_w <= 0 || src_h <= 0 || src_w > 1024 || src_h > 1024 {
-            self.stats.cel_unsupported += 1;
-            return;
-        }
-        // Axis-aligned nearest-neighbour scaling. Rotation/shear needs the
-        // inverse affine transform and is not implemented.
-        if hdy != 0 || vdx != 0 || hdx <= 0 || vdy <= 0 {
+        let Some(bpp) = Self::bpp_width(pre0) else {
             self.stats.cel_unsupported += 1;
             self.stats.last_unsupported_ccb = pre0;
             return;
+        };
+        if cel.flags & CCB_PACKED != 0 {
+            self.stats.cel_packed += 1;
+            self.draw_packed_cel(
+                ram,
+                source,
+                pre0,
+                cel,
+                xf >> 16,
+                yf >> 16,
+                hdx,
+                hdy,
+                vdx,
+                vdy,
+            );
+            return;
         }
-        // Guest-controlled scale factors: clip to the visible area so a
-        // crafted CCoB cannot make the blitter loop for hours.
+
+        let lrform = pre1 & PRE1_LRFORM != 0;
+        if lrform {
+            self.stats.cel_lrform += 1;
+        }
+        let src_w = ((pre1 & PRE1_TLHPCNT_MASK) + 1) as i64;
+        let mut src_h = (((pre0 & PRE0_VCNT_MASK) >> PRE0_VCNT_SHIFT) + 1) as i64;
+        if lrform {
+            src_h *= 2;
+        }
+        if src_w > 1024 || src_h > 1024 {
+            self.stats.cel_unsupported += 1;
+            return;
+        }
+        let skipx = ((pre0 & PRE0_SKIPX_MASK) >> PRE0_SKIPX_SHIFT) as i64;
+        if skipx >= src_w {
+            return;
+        }
+        let src_w = src_w - skipx;
+        let row_bytes = Self::source_row_bytes(pre1, bpp);
+        let tllsb = (pre1 & PRE1_TLLSB_MASK) >> PRE1_TLLSB_SHIFT;
+        self.stats.cel_count += 1;
+
+        // HDDX/HDDY shear the H vector once per source row: the projection is
+        // no longer a single affine matrix, so each texel's quad is filled.
+        if hddx != 0 || hddy != 0 {
+            self.stats.cel_perspective += 1;
+            self.draw_literal_perspective(
+                ram, source, pre0, cel, tllsb, bpp, lrform, src_w, src_h, skipx, row_bytes, xf, yf,
+                hdx, hdy, vdx, vdy, hddx, hddy,
+            );
+            return;
+        }
+
+        let det = hdx as i64 * vdy as i64 - hdy as i64 * vdx as i64;
+        if det == 0 {
+            self.stats.cel_unsupported += 1;
+            return;
+        }
+        // ACW/ACCW select which winding renders; a cel whose quad faces the
+        // disabled way is dropped.
+        if !facing_selected(cel.flags, det > 0) {
+            self.stats.cel_culled += 1;
+            return;
+        }
+        let (x, y) = (xf >> 16, yf >> 16);
+        if hdx > 0 && hdy == 0 && vdx == 0 && vdy > 0 {
+            self.draw_literal_axis_aligned(
+                ram, source, pre0, cel, tllsb, bpp, lrform, src_w, src_h, skipx, row_bytes, x, y,
+                hdx, vdy,
+            );
+        } else {
+            self.stats.cel_affine += 1;
+            self.draw_literal_affine(
+                ram, source, pre0, cel, tllsb, bpp, lrform, src_w, src_h, skipx, row_bytes, x, y,
+                hdx, hdy, vdx, vdy,
+            );
+        }
+    }
+
+    /// Draw a CEL whose H vector changes per source row (HDDX/HDDY), by
+    /// walking the source texels and filling each texel's projected quad.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_literal_perspective(
+        &mut self,
+        ram: &mut [u8],
+        source: u32,
+        pre0: u32,
+        cel: &CelPipeline,
+        tllsb: u32,
+        bpp: u32,
+        lrform: bool,
+        src_w: i64,
+        src_h: i64,
+        skipx: i64,
+        row_bytes: usize,
+        xf: i32,
+        yf: i32,
+        hdx: i32,
+        hdy: i32,
+        vdx: i32,
+        vdy: i32,
+        hddx: i32,
+        hddy: i32,
+    ) {
+        let xvert = xf as i64;
+        let yvert = yf as i64;
+        let mut row_hdx = hdx as i64;
+        let mut row_hdy = hdy as i64;
+        for sy in 0..src_h {
+            let rx = xvert + sy * vdx as i64;
+            let ry = yvert + sy * vdy as i64;
+            let next_hdx = row_hdx + hddx as i64;
+            let next_hdy = row_hdy + hddy as i64;
+            for sx in 0..src_w {
+                let ax = rx + sx * row_hdx;
+                let ay = ry + sx * row_hdy;
+                let a = (ax, ay);
+                let b = (ax + row_hdx, ay + row_hdy);
+                let d = (ax + vdx as i64, ay + vdy as i64);
+                let c = (d.0 + next_hdx, d.1 + next_hdy);
+                let raw = self.source_pixel(ram, source, row_bytes, bpp, lrform, sx + skipx, sy);
+                let dec = self.pdec(cel.flags, pre0, tllsb, raw);
+                if dec.transparent {
+                    continue;
+                }
+                self.fill_texel_quad(ram, cel, &dec, a, b, c, d);
+            }
+            row_hdx = next_hdx;
+            row_hdy = next_hdy;
+        }
+    }
+
+    /// Fill the quad spanned by one texel in 16.16 coordinates.
+    ///
+    /// `a` is the texel origin, `b = a + H`, `d = a + V` and `c = d + H'`
+    /// (the next source row's H vector), so the quad is only a parallelogram
+    /// while H is constant. Pixel centres are tested against the crossings of
+    /// the four edges on each scanline.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_texel_quad(
+        &mut self,
+        ram: &mut [u8],
+        cel: &CelPipeline,
+        dec: &PixDec,
+        a: (i64, i64),
+        b: (i64, i64),
+        c: (i64, i64),
+        d: (i64, i64),
+    ) {
+        let corners = [a, b, c, d];
+        // Backface test from the projected quad's signed area
+        // ((C - A) x (D - B)); a positive area is clockwise to the hardware.
+        let ac = (c.0 - a.0, c.1 - a.1);
+        let bd = (d.0 - b.0, d.1 - b.1);
+        let area = ac.0 as i128 * bd.1 as i128 - ac.1 as i128 * bd.0 as i128;
+        if area == 0 {
+            return;
+        }
+        if !facing_selected(cel.flags, area > 0) {
+            self.stats.cel_culled += 1;
+            return;
+        }
+        let xmin = (corners.iter().map(|p| p.0).min().unwrap() >> 16).max(0);
+        let ymin = (corners.iter().map(|p| p.1).min().unwrap() >> 16).max(0);
+        let mut xmax =
+            ((corners.iter().map(|p| p.0).max().unwrap() + 0xFFFF) >> 16).min(MAX_WIDTH as i64 - 1);
+        let mut ymax = ((corners.iter().map(|p| p.1).max().unwrap() + 0xFFFF) >> 16)
+            .min(MAX_HEIGHT as i64 - 1);
+        if self.regs[(REG_REGCTL1 / 4) as usize] != 0 {
+            xmax = xmax.min(self.clipx() as i64);
+            ymax = ymax.min(self.clipy() as i64);
+        }
+        if xmin > xmax || ymin > ymax {
+            return;
+        }
+        for py in ymin..=ymax {
+            let yc = ((py as i128) << 16) + 0x8000;
+            let mut lo = i128::MAX;
+            let mut hi = i128::MIN;
+            let mut crossings = 0;
+            for i in 0..4 {
+                let p = corners[i];
+                let q = corners[(i + 1) & 3];
+                let ((px, py0), (qx, qy)) =
+                    ((p.0 as i128, p.1 as i128), (q.0 as i128, q.1 as i128));
+                // Half-open crossing rule: an edge counts when the scanline
+                // passes its upper end, so shared vertices are counted once.
+                if (py0 <= yc) != (qy <= yc) {
+                    let x = px + (qx - px) * (yc - py0) / (qy - py0);
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    crossings += 1;
+                }
+            }
+            if crossings < 2 {
+                continue;
+            }
+            // Pixel centres (px << 16) + 0x8000 inside [lo, hi].
+            let first = (-(0x8000 - lo).div_euclid(65536)).max(xmin as i128);
+            let last = ((hi - 0x8000).div_euclid(65536)).min(xmax as i128);
+            for px in first..=last {
+                self.draw_texel(ram, cel, dec, px as i32, py as i32);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_literal_axis_aligned(
+        &mut self,
+        ram: &mut [u8],
+        source: u32,
+        pre0: u32,
+        cel: &CelPipeline,
+        tllsb: u32,
+        bpp: u32,
+        lrform: bool,
+        src_w: i64,
+        src_h: i64,
+        skipx: i64,
+        row_bytes: usize,
+        x: i32,
+        y: i32,
+        hdx: i32,
+        vdy: i32,
+    ) {
         let dst_w = ((src_w * hdx as i64) >> 16).clamp(1, MAX_WIDTH as i64);
         let dst_h = ((src_h * vdy as i64) >> 16).clamp(1, MAX_HEIGHT as i64);
-        let dst_bpp = self.display_bpp.max(1);
-        let dst_width = self.display_width.max(1) as i32;
-        // PRE1 word offset selects the source row stride: a byte offset for
-        // sub-8 bpp sources and a 10-bit word offset otherwise, plus the
-        // hardware's two-word prefetch.
-        let offset = if bpp < 8 {
-            (pre1 >> 24) & 0xFF
-        } else {
-            (pre1 >> 16) & 0x3FF
-        };
-        let src_stride = ((offset + 2) * 4) as usize;
-
-        self.stats.cel_count += 1;
         for dy in 0..dst_h {
             let sy = ((dy << 16) / vdy as i64).min(src_h - 1);
             let dy_abs = y as i64 + dy;
@@ -626,65 +1486,237 @@ impl Madam {
             for dx in 0..dst_w {
                 let sx = ((dx << 16) / hdx as i64).min(src_w - 1);
                 let dx_abs = x as i64 + dx;
-                if dx_abs < 0 || dx_abs >= dst_width as i64 {
+                if dx_abs < 0 || dx_abs >= MAX_WIDTH as i64 {
                     continue;
                 }
-                let color = self.cel_pixel(ram, source, src_stride, bpp, sx, sy);
-                // Black (RGB15 0) is the transparent key unless the CCoB
-                // sets CCB_BGND. The test uses the decoded color before the
-                // projector's overlay P-mode is applied.
-                if flags & CCB_BGND == 0 && color & 0x7FFF == 0 {
+                let raw = self.source_pixel(ram, source, row_bytes, bpp, lrform, sx + skipx, sy);
+                let dec = self.pdec(cel.flags, pre0, tllsb, raw);
+                if dec.transparent {
                     continue;
                 }
-                let color = match flags & CCB_POVER_MASK {
-                    PMODE_ZERO => color & 0x7FFF,
-                    PMODE_ONE => color | 0x8000,
-                    _ => color,
-                };
-                let argb = Madam::rgb555_to_argb(color);
-                let row_off = dy_abs as usize * MAX_WIDTH + dx_abs as usize;
-                self.framebuffer[row_off] = argb;
-                // Write-back base: `display_base` is the last VDL entry's
-                // bitmap override. `vdl.bitmap` is a per-line cursor advanced
-                // at field end, so it is not usable here. The reference uses
-                // MADAM REGCTL3 + XY2OFF; that addressing is KI-033.
-                let base = self.display_base;
-                if dst_bpp == 2 {
-                    let addr = base + dy_abs as u32 * dst_width as u32 * 2 + dx_abs as u32 * 2;
-                    Self::vram_write16(ram, addr, color);
-                } else if dst_bpp == 1 {
-                    let addr = base + dy_abs as u32 * dst_width as u32 + dx_abs as u32;
-                    if let Some(b) = ram.get_mut(addr as usize) {
-                        *b = color as u8;
-                    }
-                }
-                self.stats.cel_pixels += 1;
+                self.draw_texel(ram, cel, &dec, dx_abs as i32, dy_abs as i32);
             }
         }
     }
 
-    fn cel_pixel(
-        &self,
-        ram: &[u8],
+    #[allow(clippy::too_many_arguments)]
+    fn draw_literal_affine(
+        &mut self,
+        ram: &mut [u8],
         source: u32,
-        src_stride: usize,
+        pre0: u32,
+        cel: &CelPipeline,
+        tllsb: u32,
         bpp: u32,
-        sx: i64,
-        sy: i64,
-    ) -> u16 {
-        if bpp == 16 {
-            let a = source as usize + sy as usize * src_stride + sx as usize * 2;
-            return Self::vram_read16(ram, a as u32);
+        lrform: bool,
+        src_w: i64,
+        src_h: i64,
+        skipx: i64,
+        row_bytes: usize,
+        x: i32,
+        y: i32,
+        hdx: i32,
+        hdy: i32,
+        vdx: i32,
+        vdy: i32,
+    ) {
+        let det = hdx as i128 * vdy as i128 - hdy as i128 * vdx as i128;
+        if det == 0 {
+            self.stats.cel_unsupported += 1;
+            return;
         }
-        let bit = sy as usize * src_stride * 8 + sx as usize * bpp as usize;
-        let byte = source as usize + bit / 8;
-        // Read a 16-bit window so pixels that straddle a byte boundary
-        // (notably 6 bpp) are extracted correctly.
-        let raw = ((ram.get(byte).copied().unwrap_or(0) as u32) << 8)
-            | ram.get(byte + 1).copied().unwrap_or(0) as u32;
-        let shift = 16 - (bit % 8) - bpp as usize;
-        let index = (raw >> shift) & ((1u32 << bpp) - 1);
-        self.plut[(index as usize) % PLUT_ENTRIES]
+        let corner = |sx: i64, sy: i64| -> (i64, i64) {
+            (
+                x as i64 + ((sx * hdx as i64 + sy * vdx as i64) >> 16),
+                y as i64 + ((sx * hdy as i64 + sy * vdy as i64) >> 16),
+            )
+        };
+        let corners = [
+            corner(0, 0),
+            corner(src_w, 0),
+            corner(0, src_h),
+            corner(src_w, src_h),
+        ];
+        let mut xmin = corners.iter().map(|p| p.0).min().unwrap();
+        let mut xmax = corners.iter().map(|p| p.0).max().unwrap();
+        let mut ymin = corners.iter().map(|p| p.1).min().unwrap();
+        let mut ymax = corners.iter().map(|p| p.1).max().unwrap();
+        // The quad edges are inclusive; widen by one pixel.
+        xmin = xmin.max(0);
+        ymin = ymin.max(0);
+        xmax = (xmax + 1).min(MAX_WIDTH as i64 - 1);
+        ymax = (ymax + 1).min(MAX_HEIGHT as i64 - 1);
+        if self.regs[(REG_REGCTL1 / 4) as usize] != 0 {
+            xmax = xmax.min(self.clipx() as i64);
+            ymax = ymax.min(self.clipy() as i64);
+        }
+        if xmin > xmax || ymin > ymax {
+            return;
+        }
+        for dy in ymin..=ymax {
+            for dx in xmin..=xmax {
+                let u = dx as i128 - x as i128;
+                let v = dy as i128 - y as i128;
+                let sx = (65536i128 * (vdy as i128 * u - vdx as i128 * v)).div_euclid(det);
+                let sy = (65536i128 * (-(hdy as i128) * u + hdx as i128 * v)).div_euclid(det);
+                if sx < 0 || sy < 0 || sx >= src_w as i128 || sy >= src_h as i128 {
+                    continue;
+                }
+                let raw = self.source_pixel(
+                    ram,
+                    source,
+                    row_bytes,
+                    bpp,
+                    lrform,
+                    sx as i64 + skipx,
+                    sy as i64,
+                );
+                let dec = self.pdec(cel.flags, pre0, tllsb, raw);
+                if dec.transparent {
+                    continue;
+                }
+                self.draw_texel(ram, cel, &dec, dx as i32, dy as i32);
+            }
+        }
+    }
+
+    /// Render a packed CEL: control tokens interleave literal runs,
+    /// transparent runs and repeated (packed) pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_packed_cel(
+        &mut self,
+        ram: &mut [u8],
+        source: u32,
+        pre0: u32,
+        cel: &CelPipeline,
+        x: i32,
+        y: i32,
+        hdx: i32,
+        hdy: i32,
+        vdx: i32,
+        vdy: i32,
+    ) {
+        let Some(bpp) = Self::bpp_width(pre0) else {
+            self.stats.cel_unsupported += 1;
+            self.stats.last_unsupported_ccb = pre0;
+            return;
+        };
+        // Packed rows are consumed sequentially, so only the 1:1 mapping is
+        // supported; scaled/rotated packed CELs need a random-access source.
+        if hdx != 1 << 16 || hdy != 0 || vdx != 0 || vdy != 1 << 16 {
+            self.stats.cel_unsupported += 1;
+            self.stats.last_unsupported_ccb = pre0;
+            return;
+        }
+        self.stats.cel_count += 1;
+        let rows = ((pre0 & PRE0_VCNT_MASK) >> PRE0_VCNT_SHIFT) + 1;
+        let offsetl = if bpp < 8 { 1 } else { 2 };
+        let skipx_total = (pre0 & PRE0_SKIPX_MASK) >> PRE0_SKIPX_SHIFT;
+        let tllsb = (self.regs[(REG_CECONTROL / 4) as usize] & CECONTROL_PDCLSB_MASK)
+            >> CECONTROL_PDCLSB_SHIFT;
+        let mut pdata = source;
+        let mut ycur = y;
+        for _ in 0..rows {
+            let mut reader = VramBitReader {
+                addr: pdata,
+                bit: 0,
+            };
+            let offset = reader.read(ram, offsetl * 8);
+            let lastaddr = pdata.wrapping_add((offset + 2) << 2);
+            let mut xcur = x;
+            let mut skipx = skipx_total;
+            let mut guard = 0;
+            loop {
+                guard += 1;
+                if guard > 1_000_000 {
+                    break;
+                }
+                let mut kind = reader.read(ram, 2);
+                if reader.addr >= lastaddr {
+                    kind = PACK_EOL;
+                }
+                let mut count = reader.read(ram, 6) + 1;
+                if skipx > 0 && kind != PACK_EOL {
+                    let skipped = skipx.min(count);
+                    match kind {
+                        PACK_LITERAL => reader.skip(bpp * skipped),
+                        PACK_PACKED if skipped == count => reader.skip(bpp),
+                        _ => {}
+                    }
+                    skipx -= skipped;
+                    count -= skipped;
+                    if count == 0 {
+                        continue;
+                    }
+                }
+                match kind {
+                    PACK_EOL => break,
+                    PACK_LITERAL => {
+                        for _ in 0..count {
+                            let raw = reader.read(ram, bpp) as u16;
+                            self.draw_packed_texel(ram, cel, pre0, tllsb, raw, &mut xcur, ycur);
+                        }
+                    }
+                    PACK_TRANSPARENT => xcur = xcur.saturating_add(count as i32),
+                    PACK_PACKED => {
+                        let raw = reader.read(ram, bpp) as u16;
+                        for _ in 0..count {
+                            self.draw_packed_texel(ram, cel, pre0, tllsb, raw, &mut xcur, ycur);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pdata = lastaddr;
+            ycur += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_packed_texel(
+        &mut self,
+        ram: &mut [u8],
+        cel: &CelPipeline,
+        pre0: u32,
+        tllsb: u32,
+        raw: u16,
+        xcur: &mut i32,
+        ycur: i32,
+    ) {
+        let dec = self.pdec(cel.flags, pre0, tllsb, raw);
+        if !dec.transparent {
+            self.draw_texel(ram, cel, &dec, *xcur, ycur);
+        }
+        *xcur = xcur.saturating_add(1);
+    }
+}
+
+/// MSB-first bit reader over big-endian VRAM, used by packed CELs.
+#[derive(Clone, Copy)]
+struct VramBitReader {
+    addr: u32,
+    bit: u32,
+}
+
+impl VramBitReader {
+    fn read(&mut self, ram: &[u8], n: u32) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..n.min(32) {
+            let byte = ram.get(self.addr as usize).copied().unwrap_or(0);
+            value = (value << 1) | ((byte >> (7 - self.bit)) & 1) as u32;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.addr += 1;
+            }
+        }
+        value
+    }
+
+    fn skip(&mut self, n: u32) {
+        let total = self.bit + n;
+        self.addr += total / 8;
+        self.bit = total % 8;
     }
 }
 
@@ -926,10 +1958,11 @@ mod tests {
             let a = cursor + i * 4;
             ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
         }
-        // PRE0: 16 bpp, height-1 = 1; PRE1: width-1 = 1.
+        // PRE0: 16 bpp direct color, height-1 = 1; PRE1: width-1 = 1 and
+        // blue-LSB mode 1 (keep the decoded pixel's own LSB).
         let a = cursor + 16;
-        ram[a..a + 4].copy_from_slice(&0x46u32.to_be_bytes());
-        ram[a + 4..a + 8].copy_from_slice(&1u32.to_be_bytes());
+        ram[a..a + 4].copy_from_slice(&(0x46u32 | PRE0_LINEAR).to_be_bytes());
+        ram[a + 4..a + 8].copy_from_slice(&(1u32 | (1 << 12)).to_be_bytes());
 
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
@@ -975,14 +2008,15 @@ mod tests {
         // 1x2 16 bpp: row 0 is red, row 1 is green.
         ram[0x400..0x402].copy_from_slice(&0x7C00u16.to_be_bytes());
         ram[0x410..0x412].copy_from_slice(&0x03E0u16.to_be_bytes());
-        // PRE1 word offset 2 -> (2 + 2) * 4 = 16 byte row stride.
-        let pre0 = 6 | (1 << 6);
+        // PRE1 word offset 2 -> (2 + 2) * 4 = 16 byte row stride. Direct
+        // color 16 bpp and blue-LSB mode 1 keep both source pixels intact.
+        let pre0 = 6 | (1 << 6) | PRE0_LINEAR;
         write_cel(
             &mut ram,
             CCB_LAST | CCB_CCBPRE | CCB_SPABS,
             0x400,
             pre0,
-            2 << 16,
+            (2 << 16) | (1 << 12),
         );
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
@@ -1025,8 +2059,14 @@ mod tests {
         for i in 1..=4u16 {
             m.plut[i as usize] = i;
         }
-        // PRE0: 6 bpp, height-1 = 0; PRE1: width-1 = 3.
-        write_cel(&mut ram, CCB_LAST | CCB_CCBPRE | CCB_SPABS, 0x400, 4, 3);
+        // PRE0: 6 bpp, height-1 = 0; PRE1: width-1 = 3, blue-LSB mode 1.
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            4,
+            3 | (1 << 12),
+        );
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
         assert_eq!(m.stats.cel_pixels, 4);
@@ -1048,8 +2088,14 @@ mod tests {
         // 1,0,1,0 in the high nibble of the source byte.
         ram[0x400] = 0b1010_0000;
         m.plut[1] = 0x001F;
-        // PRE0 bpp field 0, height-1 = 0; PRE1 width-1 = 3.
-        write_cel(&mut ram, CCB_LAST | CCB_CCBPRE | CCB_SPABS, 0x400, 0, 3);
+        // PRE0 bpp field 0, height-1 = 0; PRE1 width-1 = 3, blue-LSB mode 1.
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            0,
+            3 | (1 << 12),
+        );
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
         // Index 0 is the black transparent key, so only the two 1 bits draw.
@@ -1095,8 +2141,8 @@ mod tests {
             &mut ram,
             CCB_LAST | CCB_CCBPRE | CCB_SPABS | PMODE_ONE,
             0x400,
-            6,
-            0,
+            6 | PRE0_LINEAR,
+            1 << 12,
         );
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
@@ -1108,12 +2154,786 @@ mod tests {
             &mut ram,
             CCB_LAST | CCB_CCBPRE | CCB_SPABS | PMODE_ZERO,
             0x400,
-            6,
-            0,
+            6 | PRE0_LINEAR,
+            1 << 12,
         );
         m.poke(REG_SPRSTRT, 0x200);
         m.run_pending_cel(&mut ram);
         // PMODE_ZERO clears it.
         assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x7FFF);
+    }
+
+    fn read_vram16(ram: &[u8], addr: usize) -> u16 {
+        u16::from_be_bytes([ram[addr], ram[addr + 1]])
+    }
+
+    fn write_words(ram: &mut [u8], addr: usize, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            let a = addr + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn regctl_decodes_modulo_and_clip() {
+        let mut m = Madam::new();
+        // MOD bits 0x14 = 256<<2 (bit 2) + 64<<2 (bit 4) = 1280 bytes.
+        m.poke(REG_REGCTL0, 0x0000_0014);
+        assert_eq!(m.rmod(), 1280);
+        m.poke(REG_REGCTL0, 0x0000_1400);
+        assert_eq!(m.wmod(), 1280);
+        m.poke(REG_REGCTL1, (239 << 16) | 319);
+        assert_eq!(m.clipx(), 319);
+        assert_eq!(m.clipy(), 239);
+        // With REGCTL1 untouched the window is the whole frame buffer.
+        let m = Madam::new();
+        assert!(m.pixel_in_clip(319, 239));
+        assert!(!m.pixel_in_clip(MAX_WIDTH as i32, 0));
+    }
+
+    #[test]
+    fn cel_writes_through_regctl3_with_interleaved_layout() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x2000];
+        m.poke(REG_REGCTL0, 0x0000_1400); // wmod = 1280 (320 pixels)
+        m.poke(REG_REGCTL3, 0x800);
+        // 2x2 16 bpp direct color, row stride 16 bytes.
+        let pixels = [0x7C00u16, 0x03E0, 0x001F, 0x7FFF];
+        for (i, p) in pixels.iter().enumerate() {
+            let a = 0x400 + (i / 2) * 16 + (i % 2) * 2;
+            ram[a..a + 2].copy_from_slice(&p.to_be_bytes());
+        }
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6 | PRE0_LINEAR | (1 << 6),
+            1 | (1 << 12) | (2 << 16),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_pixels, 4);
+        // x advances one 32-bit word; the odd line is the upper halfword.
+        assert_eq!(read_vram16(&ram, 0x800), 0x7C00);
+        assert_eq!(read_vram16(&ram, 0x804), 0x03E0);
+        assert_eq!(read_vram16(&ram, 0x802), 0x001F);
+        assert_eq!(read_vram16(&ram, 0x806), 0x7FFF);
+    }
+
+    #[test]
+    fn cel_clips_to_the_regctl1_window() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        m.poke(REG_REGCTL1, 1); // clipx = 1, clipy = 0
+        for (i, p) in [0x7C00u16, 0x03E0, 0x001F, 0x7FFF].iter().enumerate() {
+            let a = 0x400 + i * 2;
+            ram[a..a + 2].copy_from_slice(&p.to_be_bytes());
+        }
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6 | PRE0_LINEAR,
+            3 | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x03E0));
+        assert_eq!(m.framebuffer[2], m.background_color);
+        assert_eq!(m.framebuffer[3], m.background_color);
+        assert_eq!(m.stats.cel_clipped, 2);
+    }
+
+    #[test]
+    fn cel_pluta_selects_the_plut_bank() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400] = 0b0100_0000; // 1 bpp: pixels 0, 1
+        m.plut[4] = 0x7C00;
+        m.plut[5] = 0x03E0;
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS | (2 << CCB_PLUTA_SHIFT),
+            0x400,
+            0,
+            1 | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x03E0));
+    }
+
+    #[test]
+    fn cel_linear_8bpp_expands_rgb332() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400] = 0xE3; // rrr ggg bb = 111 000 11
+        ram[0x401] = 0x1C; // 000 111 00
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            5 | PRE0_LINEAR,
+            1 | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C1F));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x03E0));
+    }
+
+    #[test]
+    fn cel_linear_16bpp_passes_direct_color() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x7C1Fu16.to_be_bytes());
+        ram[0x402..0x404].copy_from_slice(&0x83E0u16.to_be_bytes());
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6 | PRE0_LINEAR,
+            1 | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C1F));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x83E0));
+    }
+
+    #[test]
+    fn cel_16bpp_plut_preserves_the_pmode_bit() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        m.plut[31] = 0x03E0;
+        ram[0x400..0x402].copy_from_slice(&0x801Fu16.to_be_bytes());
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x83E0));
+    }
+
+    #[test]
+    fn cel_6bpp_uses_plut_and_the_pmode_bit() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // 6-bit pixel value 0x25: PLUT index 5, p-mode bit 1.
+        ram[0x400] = 0x94;
+        m.plut[5] = 0x7C00;
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            4,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0xFC00));
+    }
+
+    #[test]
+    fn cel_lrform_reads_the_interleaved_row_pair() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // Row pair 0: even line at +0/+4, odd line at +2/+6.
+        ram[0x400..0x402].copy_from_slice(&0x7C00u16.to_be_bytes());
+        ram[0x404..0x406].copy_from_slice(&0x03E0u16.to_be_bytes());
+        ram[0x402..0x404].copy_from_slice(&0x001Fu16.to_be_bytes());
+        ram[0x406..0x408].copy_from_slice(&0x7FFFu16.to_be_bytes());
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6 | PRE0_LINEAR,
+            1 | PRE1_LRFORM | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_lrform, 1);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x03E0));
+        assert_eq!(m.framebuffer[MAX_WIDTH], Madam::rgb555_to_argb(0x001F));
+        assert_eq!(m.framebuffer[MAX_WIDTH + 1], Madam::rgb555_to_argb(0x7FFF));
+    }
+
+    /// One-row packed 16 bpp CEL whose stream starts at 0x400.
+    fn run_packed(m: &mut Madam, ram: &mut [u8]) {
+        write_cel(
+            ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_PACKED,
+            0x400,
+            6 | PRE0_LINEAR,
+            0,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(ram);
+    }
+
+    #[test]
+    fn cel_packed_literal_run_draws_pixels() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // Offset 2 -> row ends at 0x410. Token: literal, 2 pixels.
+        ram[0x400..0x408].copy_from_slice(&[0x00, 0x02, 0x41, 0x7C, 0x00, 0x03, 0xE0, 0x00]);
+        run_packed(&mut m, &mut ram);
+        assert_eq!(m.stats.cel_packed, 1);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x03E0));
+    }
+
+    #[test]
+    fn cel_packed_transparent_run_skips_pixels() {
+        let mut m = Madam::new();
+        m.poke(REG_CECONTROL, 1 << 20); // blue-LSB mode 1
+        let mut ram = vec![0u8; 0x1000];
+        // Transparent run of 2, then one literal pixel.
+        ram[0x400..0x407].copy_from_slice(&[0x00, 0x02, 0x81, 0x40, 0x00, 0x1F, 0x00]);
+        run_packed(&mut m, &mut ram);
+        assert_eq!(m.framebuffer[0], m.background_color);
+        assert_eq!(m.framebuffer[1], m.background_color);
+        assert_eq!(m.framebuffer[2], Madam::rgb555_to_argb(0x001F));
+    }
+
+    #[test]
+    fn cel_packed_run_repeats_one_pixel() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // Packed run of 3 copies of red.
+        ram[0x400..0x406].copy_from_slice(&[0x00, 0x02, 0xC2, 0x7C, 0x00, 0x00]);
+        run_packed(&mut m, &mut ram);
+        for pixel in m.framebuffer.iter().take(3) {
+            assert_eq!(*pixel, Madam::rgb555_to_argb(0x7C00));
+        }
+    }
+
+    #[test]
+    fn cel_packed_runs_through_the_pixel_pipeline() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        // The projector forces the V bit on both packed pixels.
+        m.poke(REG_CECONTROL, B15POS_ONE | B0POS_KEEP);
+        // Offset 2 -> row ends at 0x410. Token: literal, 2 pixels.
+        ram[0x400..0x408].copy_from_slice(&[0x00, 0x02, 0x41, 0x7C, 0x00, 0x03, 0xE0, 0x00]);
+        write_words(
+            &mut ram,
+            0x200,
+            &[
+                CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_PACKED | CCB_LDPPMP,
+                0,
+                0x400,
+                0,
+                0,
+                0,
+                PPMPC_IDENTITY,
+                6 | PRE0_LINEAR,
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(read_vram16(&ram, 0), 0xFC00);
+        assert_eq!(read_vram16(&ram, 4), 0x83E0);
+    }
+
+    #[test]
+    fn cel_affine_rotation_maps_source_pixels() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x7C00u16.to_be_bytes());
+        ram[0x402..0x404].copy_from_slice(&0x03E0u16.to_be_bytes());
+        let flags = CCB_LAST | CCB_CCBPRE | CCB_LDSIZE | CCB_SPABS | CCB_YOXY;
+        write_words(&mut ram, 0x200, &[flags, 0, 0x400, 0, 10 << 16, 10 << 16]);
+        // HDX=0, HDY=1.0, VDX=-1.0, VDY=0: a quarter turn.
+        write_words(
+            &mut ram,
+            0x218,
+            &[
+                0,
+                1 << 20,
+                (-(1i32 << 16)) as u32,
+                0,
+                6 | PRE0_LINEAR,
+                1 | (1 << 12),
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_affine, 1);
+        assert_eq!(
+            m.framebuffer[10 * MAX_WIDTH + 10],
+            Madam::rgb555_to_argb(0x7C00)
+        );
+        assert_eq!(
+            m.framebuffer[11 * MAX_WIDTH + 10],
+            Madam::rgb555_to_argb(0x03E0)
+        );
+    }
+
+    #[test]
+    fn cel_skipx_drops_leading_source_pixels() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400] = 0b0100_0000;
+        m.plut[1] = 0x7C00;
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            1 << PRE0_SKIPX_SHIFT,
+            1 | (1 << 12),
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], m.background_color);
+    }
+
+    #[test]
+    fn cel_list_draws_in_order() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x7C00u16.to_be_bytes());
+        ram[0x420..0x422].copy_from_slice(&0x03E0u16.to_be_bytes());
+        // First CCoB continues at 0x300, second is LAST.
+        write_words(
+            &mut ram,
+            0x200,
+            &[
+                CCB_NPABS | CCB_CCBPRE | CCB_SPABS,
+                0x300,
+                0x400,
+                0,
+                0,
+                0,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            ],
+        );
+        write_words(
+            &mut ram,
+            0x300,
+            &[
+                CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+                0,
+                0x420,
+                0,
+                0,
+                0,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_count, 2);
+        // The later CCoB wins at the same destination pixel.
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x03E0));
+    }
+
+    #[test]
+    fn cel_next_pointer_is_word_aligned() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        write_words(
+            &mut ram,
+            0x200,
+            &[CCB_NPABS | CCB_CCBPRE | CCB_SKIP, 0x303, 0, 0, 0, 0, 0, 0],
+        );
+        write_words(
+            &mut ram,
+            0x300,
+            &[CCB_LAST | CCB_CCBPRE | CCB_SKIP, 0, 0, 0, 0, 0, 0, 0],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_skipped, 2);
+        // The low pointer bits are ignored, not used as an address.
+        assert_eq!(m.peek(REG_CURRENT_CCB), 0x300);
+    }
+
+    #[test]
+    fn cel_yoxy_latches_and_reuses_the_position() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x7C00u16.to_be_bytes());
+        ram[0x420..0x422].copy_from_slice(&0x03E0u16.to_be_bytes());
+        write_words(
+            &mut ram,
+            0x200,
+            &[
+                CCB_NPABS | CCB_CCBPRE | CCB_SPABS | CCB_YOXY,
+                0x300,
+                0x400,
+                0,
+                5 << 16,
+                6 << 16,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            ],
+        );
+        // No YOXY: reuse the latched position (the X/Y words are ignored).
+        write_words(
+            &mut ram,
+            0x300,
+            &[
+                CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+                0,
+                0x420,
+                0,
+                0,
+                0,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.peek(REG_XYPOSH), (5 << 16) | 6);
+        assert_eq!(m.peek(REG_XYPOSL), 0);
+        assert_eq!(
+            m.framebuffer[6 * MAX_WIDTH + 5],
+            Madam::rgb555_to_argb(0x03E0)
+        );
+    }
+
+    /// PPMPC setting that leaves 5-bit channels unchanged: mask scalar
+    /// `x * 8 / 8`, foreground from the CEL pixel, no blend colour.
+    const PPMPC_IDENTITY: u32 = (7 << 10) | (3 << 8);
+
+    /// Write a CCoB at 0x200 that loads a PPMPC word and its preamble.
+    fn write_ppmpc_cel(ram: &mut [u8], flags: u32, source: u32, ppmpc: u32, pre0: u32, pre1: u32) {
+        write_words(
+            ram,
+            0x200,
+            &[
+                flags | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDPPMP,
+                0,
+                source,
+                0,
+                0,
+                0,
+                ppmpc,
+                pre0,
+                pre1,
+            ],
+        );
+    }
+
+    /// One 16 bpp direct-colour texel at 0x400 with blue-LSB mode 1.
+    fn one_texel(ram: &mut [u8], pixel: u16) {
+        ram[0x400..0x402].copy_from_slice(&pixel.to_be_bytes());
+    }
+
+    #[test]
+    fn amv_maps_and_mask_scalar_match_hardware() {
+        // The mask scalar multiplies by (mxf + 1) and shifts by PDV(dv):
+        // dv 1..3 shift by 1..3, dv 0 shifts by 4.
+        assert_eq!(pscalar(7, 3, 31), 31);
+        assert_eq!(pscalar(0, 0, 31), 1);
+        assert_eq!(pscalar(1, 2, 31), 15);
+        assert_eq!([pdv(0), pdv(1), pdv(2), pdv(3)], [4, 1, 2, 3]);
+        // 8 bpp AMV: magnitude 3 (m = 1, mpw = 1) scaled by 73.
+        assert_eq!(amv_c8b(0b0110_0000), 219);
+        assert_eq!(amv_c8b(0), 0);
+        // 16 bpp AMV packs the 3-bit magnitudes as mr:mg:mb.
+        assert_eq!(amv_c16b(0b0000_1001_0010_0000), (1 << 6) | (1 << 3) | 1);
+    }
+
+    #[test]
+    fn cel_ppmpc_bypass_until_a_word_is_latched() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        // No PPMPC word: the decoded colour reaches the frame buffer.
+        write_cel(
+            &mut ram,
+            CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+            0x400,
+            6 | PRE0_LINEAR,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+
+        // A latched zero PPMPC engages the processor: its mask scalar
+        // divides each channel by 16, so red 31 becomes 1.
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        write_ppmpc_cel(&mut ram, 0, 0x400, 0, 6 | PRE0_LINEAR, 1 << 12);
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_ppmpc, 1);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x0400));
+    }
+
+    #[test]
+    fn cel_ppmpc_mask_scalar_multiplies_channels() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        // mxf = 1, dv = 2: 31 * 2 >> 2 = 15.
+        write_ppmpc_cel(
+            &mut ram,
+            0,
+            0x400,
+            (1 << 10) | (2 << 8),
+            6 | PRE0_LINEAR,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(15 << 10));
+    }
+
+    #[test]
+    fn cel_ppmpc_av_blend_adds_colour() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        // AV = 0b01000: dv3 = 1 so the blend colour is 8 >> 1 = 4 on every
+        // channel; the CEL pixel is red (31, 0, 0).
+        let av = 8u32;
+        let ppmpc = PPMPC_IDENTITY | (1 << 6) | (av << 1);
+        write_ppmpc_cel(&mut ram, CCB_USEAV, 0x400, ppmpc, 6 | PRE0_LINEAR, 1 << 12);
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // (31, 0, 0) + (4, 4, 4), clamped: (31, 4, 4).
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C84));
+
+        // With AV nCLIP set the sum is not clamped and wraps into 5 bits:
+        // (31 + 6) & 31 = 5, giving (5, 6, 6).
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        write_ppmpc_cel(
+            &mut ram,
+            CCB_USEAV,
+            0x400,
+            PPMPC_IDENTITY | (1 << 6) | (12 << 1),
+            6 | PRE0_LINEAR,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x14C6));
+    }
+
+    #[test]
+    fn cel_ppmpc_reads_the_destination_pixel() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        m.poke(REG_REGCTL2, 0x800);
+        m.poke(REG_REGCTL3, 0x800);
+        // Destination already holds green.
+        ram[0x800..0x802].copy_from_slice(&0x03E0u16.to_be_bytes());
+        // 1S selects the frame buffer as input 1 and the identity scalar.
+        write_ppmpc_cel(
+            &mut ram,
+            0,
+            0x400,
+            PPMPC_IDENTITY | PPMPC_1S,
+            6 | PRE0_LINEAR,
+            1 << 12,
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        // The CEL pixel is red, but the processor copied the destination.
+        assert_eq!(read_vram16(&ram, 0x800), 0x03E0);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x03E0));
+    }
+
+    #[test]
+    fn cel_ppmpc_selects_the_word_by_pmode_bit() {
+        // PMODE is applied to the pixel before it selects between the two
+        // 16-bit PPMPC settings: PMODE_ONE forces bit 15, so the upper
+        // (zero) word takes over.
+        let run = |pmode: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x7C00);
+            write_ppmpc_cel(
+                &mut ram,
+                pmode,
+                0x400,
+                PPMPC_IDENTITY,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            read_vram16(&ram, 0)
+        };
+        // Lower word: the identity scalar keeps red.
+        assert_eq!(run(PMODE_PDC), 0x7C00);
+        // Upper word is zero: its mask scalar divides by 16, so 31 becomes 1.
+        assert_eq!(run(PMODE_ONE), 0x0400);
+    }
+
+    #[test]
+    fn cel_projector_b15pos_b0pos_select_vh_bits() {
+        let run = |cecontrol: u32, pre1: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x001F);
+            m.poke(REG_CECONTROL, cecontrol);
+            write_ppmpc_cel(&mut ram, 0, 0x400, PPMPC_IDENTITY, 6 | PRE0_LINEAR, pre1);
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            read_vram16(&ram, 0)
+        };
+        // The decoder clears the blue LSB (TLLSB mode 0); the projector then
+        // forces V high and H low.
+        assert_eq!(run(B15POS_ONE | B0POS_ZERO, 0), 0x801E);
+        // TLLSB mode 1 keeps the pixel's own LSB, so B0POS decides it.
+        assert_eq!(run(B15POS_KEEP | B0POS_ZERO, 1 << 12), 0x001E);
+        assert_eq!(run(B15POS_KEEP | B0POS_ONE, 1 << 12), 0x001F);
+        assert_eq!(run(B15POS_KEEP | B0POS_PIXC, 1 << 12), 0x001F);
+    }
+
+    #[test]
+    fn cel_plutpos_selects_pixel_or_origin_vh() {
+        // X = 1.0001 in 16.16: destination pixel 1 and an odd origin, so the
+        // origin's H bit is 1.
+        let run = |plutpos: bool| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x7C00);
+            m.poke(REG_CECONTROL, B15POS_KEEP | B0POS_KEEP);
+            let flags = if plutpos { CCB_PLUTPOS } else { 0 } | CCB_YOXY;
+            write_words(
+                &mut ram,
+                0x200,
+                &[
+                    flags | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDPPMP,
+                    0,
+                    0x400,
+                    0,
+                    (1 << 16) | 1,
+                    0,
+                    PPMPC_IDENTITY,
+                    6 | PRE0_LINEAR,
+                    0,
+                ],
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            read_vram16(&ram, 4)
+        };
+        // The origin's H bit reaches the output when PLUTPOS is clear; with
+        // PLUTPOS the V/H bits come from the decoded pixel (both zero).
+        assert_eq!(run(false), 0x7C01);
+        assert_eq!(run(true), 0x7C00);
+    }
+
+    #[test]
+    fn cel_swap_hv_exchanges_vh_bits() {
+        let run = |pre1: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x7C00);
+            m.poke(REG_CECONTROL, CECONTROL_SWAPHV | B15POS_KEEP | B0POS_KEEP);
+            write_words(
+                &mut ram,
+                0x200,
+                &[
+                    CCB_YOXY | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDPPMP,
+                    0,
+                    0x400,
+                    0,
+                    (1 << 16) | 1,
+                    0,
+                    PPMPC_IDENTITY,
+                    6 | PRE0_LINEAR,
+                    pre1,
+                ],
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            read_vram16(&ram, 4)
+        };
+        // The origin H bit (bit 0) moves to the V position.
+        assert_eq!(run(0), 0xFC00);
+        // PRE1_NOSWAP keeps the bits in place.
+        assert_eq!(run(PRE1_NOSWAP), 0x7C01);
+    }
+
+    #[test]
+    fn cel_perspective_shear_draws_texel_quads() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        one_texel(&mut ram, 0x7C00);
+        // H = (1, 0), V = (0, 1) and HDDX = 2: the H vector grows by two
+        // pixels per source row, so the single texel projects to a trapezoid
+        // two pixels wide on its second half.
+        let flags = CCB_YOXY | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDSIZE | CCB_LDPRS;
+        write_words(
+            &mut ram,
+            0x200,
+            &[
+                flags,
+                0,
+                0x400,
+                0,
+                0,
+                0,
+                (1 << 16) << 4,
+                0,
+                0,
+                1 << 16,
+                (2 << 16) << 4,
+                0,
+                6 | PRE0_LINEAR,
+                0,
+            ],
+        );
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert_eq!(m.stats.cel_perspective, 1);
+        assert_eq!(m.stats.cel_unsupported, 0);
+        assert_eq!(m.stats.cel_culled, 0);
+        assert_eq!(m.stats.cel_pixels, 2);
+        assert_eq!(m.framebuffer[0], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[1], Madam::rgb555_to_argb(0x7C00));
+        assert_eq!(m.framebuffer[2], m.background_color);
+    }
+
+    #[test]
+    fn cel_winding_culls_backfaces() {
+        let run = |flags: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x7C00);
+            write_cel(
+                &mut ram,
+                flags | CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+                0x400,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            (m.framebuffer[0], m.stats.cel_culled, m.background_color)
+        };
+        // H = (1, 0), V = (0, 1) is the ACW winding.
+        assert_eq!(
+            run(CCB_ACW),
+            (Madam::rgb555_to_argb(0x7C00), 0, 0xFF00_0000)
+        );
+        assert_eq!(run(CCB_ACCW), (0xFF00_0000, 1, 0xFF00_0000));
+        assert_eq!(
+            run(CCB_ACW | CCB_ACCW),
+            (Madam::rgb555_to_argb(0x7C00), 0, 0xFF00_0000)
+        );
     }
 }

@@ -50,15 +50,43 @@ pub const IMEM_WORDS: usize = 1024;
 /// Number of 16-bit data memory words.
 pub const DMEM_WORDS: usize = 2048;
 /// Address mask used by the DSP core.
+///
+/// Tags carry 10-bit addresses, so the DSP's own address space is 1024 words;
+/// the audio register file is overlaid at the top of it (see
+/// `REG_AUDIO_STATUS`). The backing array is [`DMEM_WORDS`] because the ARM
+/// memory window addresses it with an 11-bit index.
 pub const DMEM_MASK: u16 = 0x3FF;
 /// Output sample rate of the 3DO audio DAC.
 pub const SAMPLE_RATE: u32 = 44100;
-/// System clock ticks per output sample (25 MHz domain, see KI-019).
-pub const SYSTEM_TICKS_PER_SAMPLE: u32 = 568;
+/// Clock of the `ticks` passed to [`Dsp::tick`], in Hz.
+///
+/// The machine advances the DSP with ARM CPU cycles (12.5 MHz), so the DAC
+/// cadence is defined against this clock. Which clock the DSP itself runs from
+/// is still an open hardware question (HW-DSP-001); if it is later shown to be
+/// the 25 MHz system clock, the doubling belongs at the caller that supplies
+/// the ticks, not in this cadence.
+pub const TICK_CLOCK_HZ: u32 = 12_500_000;
+/// Exact sample period as the fraction `125000/441` of a [`TICK_CLOCK_HZ`]
+/// tick: `12_500_000 / 44_100 = 283.4467...` reduced by 100.
+const SAMPLE_PERIOD_TICKS_NUM: u64 = 125_000;
+const SAMPLE_PERIOD_TICKS_DEN: u64 = 441;
 /// Maximum number of tags executed per `tick` quantum to bound work.
 pub const MAX_TAGS_PER_QUANTUM: u32 = 64;
 /// Maximum number of samples buffered before the oldest are dropped.
 pub const AUDIO_FIFO_CAPACITY: usize = SAMPLE_RATE as usize;
+
+/// Audio register file addresses, in the same 10-bit word space as data
+/// memory. The ARM reaches the same registers through CLIO at 0x3EB-0x3EF.
+///
+/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`): the layout comes from the
+/// reference DSP's `dsp_read`/`dsp_write` decode, not from an in-repo hardware
+/// document. The DAC registers are the ones a DSP program must write to make
+/// any sound.
+const REG_AUDIO_STATUS: u16 = 0x3EB;
+const REG_DSP_INT: u16 = 0x3EE;
+const REG_PROGRAM_COUNT: u16 = 0x3EF;
+const REG_DAC_LEFT: u16 = 0x3FE;
+const REG_DAC_RIGHT: u16 = 0x3FF;
 
 /// DSP ALU flags.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -96,6 +124,8 @@ pub struct Dsp {
     pub audio_status: u16,
     pub program_count: i16,
     pub program_reload: i16,
+    /// Sample phase in units of `1 / SAMPLE_PERIOD_TICKS_NUM` tick; always
+    /// below `SAMPLE_PERIOD_TICKS_NUM`.
     pub tick_accumulator: u32,
     /// Accumulator (Y) carried between ALU instructions.
     pub accumulator: i32,
@@ -186,19 +216,43 @@ impl Dsp {
         self.imem[i] = value;
     }
 
+    /// Raw data-memory read, as the ARM sees it through the DSP memory window.
     pub fn dmem_read(&self, addr: u16) -> u16 {
         self.dmem[(addr as usize) % DMEM_WORDS]
     }
 
+    /// Raw data-memory write, as the ARM sees it through the DSP memory window.
+    ///
+    /// The audio register file is *not* decoded here: on hardware it is the DSP
+    /// that addresses those registers, and the ARM window is plain memory.
     pub fn dmem_write(&mut self, addr: u16, value: u16) {
         let i = (addr as usize) % DMEM_WORDS;
-        match i {
-            0x7FC => self.dac_left = value as i16,
-            0x7FD => self.dac_right = value as i16,
-            0x7D6 => self.audio_status = value,
-            0x7DA => self.int = value,
-            0x7DE => self.program_count = value as i16,
-            _ => self.dmem[i] = value,
+        self.dmem[i] = value;
+    }
+
+    /// DSP-side read of the 10-bit address space: data memory with the audio
+    /// register file overlaid at the top (mirroring the reference `dsp_read`).
+    fn dsp_read(&self, addr: u16) -> u16 {
+        match addr & DMEM_MASK {
+            REG_AUDIO_STATUS => self.audio_status,
+            REG_DSP_INT => self.int,
+            REG_PROGRAM_COUNT => self.program_count as u16,
+            REG_DAC_LEFT => self.dac_left as u16,
+            REG_DAC_RIGHT => self.dac_right as u16,
+            _ => self.dmem[(addr as usize) % DMEM_WORDS],
+        }
+    }
+
+    /// DSP-side write of the 10-bit address space (mirroring the reference
+    /// `dsp_write`). This is the only path that latches the DAC registers.
+    fn dsp_write(&mut self, addr: u16, value: u16) {
+        match addr & DMEM_MASK {
+            REG_AUDIO_STATUS => self.audio_status = value,
+            REG_DSP_INT => self.int = value,
+            REG_PROGRAM_COUNT => self.program_count = value as i16,
+            REG_DAC_LEFT => self.dac_left = value as i16,
+            REG_DAC_RIGHT => self.dac_right = value as i16,
+            _ => self.dmem[(addr as usize) % DMEM_WORDS] = value,
         }
     }
 
@@ -234,19 +288,26 @@ impl Dsp {
         out.extend(self.audio_fifo.drain(..n));
     }
 
-    /// Advance the DSP by `ticks` system clock ticks.
+    /// Advance the DSP by `ticks` cycles of [`TICK_CLOCK_HZ`].
+    ///
+    /// The phase accumulator keeps the exact `125000/441` sample period, so a
+    /// frame of 208,333 ARM cycles produces 734-735 samples (735 per
+    /// 44,100 Hz second) instead of the 367 a 25 MHz-derived period gives.
     pub fn tick(&mut self, ticks: u32) {
-        self.tick_accumulator = self.tick_accumulator.saturating_add(ticks);
-        while self.tick_accumulator >= SYSTEM_TICKS_PER_SAMPLE {
-            self.tick_accumulator -= SYSTEM_TICKS_PER_SAMPLE;
-            self.push_sample();
+        let mut acc = self.tick_accumulator as u64 + ticks as u64 * SAMPLE_PERIOD_TICKS_DEN;
+        while acc >= SAMPLE_PERIOD_TICKS_NUM {
+            acc -= SAMPLE_PERIOD_TICKS_NUM;
             for _ in 0..MAX_TAGS_PER_QUANTUM {
                 if !self.running {
                     break;
                 }
                 self.execute_one();
             }
+            // The DAC is latched after the program has run for this period,
+            // as in the reference (the sample is read after `opera_dsp_loop`).
+            self.push_sample();
         }
+        self.tick_accumulator = acc as u32;
     }
 
     fn fetch_tag(&mut self) -> u16 {
@@ -267,15 +328,18 @@ impl Dsp {
         match tag >> 13 {
             4 => {
                 let addr = tag & DMEM_MASK;
-                let mut value = self.dmem_read(addr);
+                let mut value = self.dsp_read(addr);
                 if tag & 0x400 != 0 {
-                    value = self.dmem_read(value);
+                    value = self.dsp_read(value);
                 }
                 let writeback = if tag & 0x800 != 0 { Some(addr) } else { None };
                 (value, writeback)
             }
             6 | 7 => {
-                let immediate = (tag & 0x1FFF) as i16 as i32;
+                // 13-bit signed immediate, sign-extended from bit 12 like the
+                // reference `int32_t IMMEDIATE:13` bitfield, then left-justified
+                // by JUSTIFY.
+                let immediate = (((tag & 0x1FFF) << 3) as i16 >> 3) as i32;
                 let justify = (tag >> 13) & 1;
                 (((immediate << justify) & 0xFFFF) as u16, None)
             }
@@ -326,7 +390,7 @@ impl Dsp {
             32..=63 => {
                 let operand = self.fetch_tag();
                 let (value, _) = self.operand(operand);
-                self.dmem_write(addr, value);
+                self.dsp_write(addr, value);
             }
             _ => {
                 self.stats.unsupported += 1;
@@ -386,7 +450,7 @@ impl Dsp {
         let selector = shift_operand.unwrap_or(bs | ((alu & 8) << 1));
         self.accumulator = self.barrel_shift(selector, result);
         if let Some(addr) = writeback {
-            self.dmem_write(addr, (self.accumulator >> 16) as u16);
+            self.dsp_write(addr, (self.accumulator >> 16) as u16);
         }
     }
 
@@ -723,20 +787,84 @@ mod tests {
     }
 
     #[test]
-    fn dac_registers_and_sample_timing() {
+    fn dac_registers_are_dsp_side_registers_not_arm_window_memory() {
         let mut dsp = Dsp::new();
-        dsp.running = true;
-        dsp.dmem_write(0x7FC, 0x1234);
-        dsp.dmem_write(0x7FD, 0xFF00);
+        // The ARM memory window is plain data memory: it must not latch the
+        // DAC, or guest data writes at 0x3FE/0x3FF would be mistaken for audio.
+        dsp.dmem_write(REG_DAC_LEFT, 0x1111);
+        dsp.dmem_write(REG_DAC_RIGHT, 0x2222);
+        assert_eq!((dsp.dac_left, dsp.dac_right), (0, 0));
+        assert_eq!(dsp.dmem_read(REG_DAC_LEFT), 0x1111);
+        // The DSP-side decode latches them.
+        dsp.dsp_write(REG_DAC_LEFT, 0x1234);
+        dsp.dsp_write(REG_DAC_RIGHT, 0xFF00);
         assert_eq!(dsp.dac_left, 0x1234);
         assert_eq!(dsp.dac_right, -256);
-        // Avoid executing garbage program memory for this timing check.
-        dsp.running = false;
-        dsp.tick(SYSTEM_TICKS_PER_SAMPLE);
-        assert_eq!(dsp.stats.samples, 1);
+        assert_eq!(dsp.dsp_read(REG_DAC_LEFT), 0x1234);
+        assert_eq!(dsp.dsp_read(REG_DAC_RIGHT), 0xFF00);
+    }
+
+    #[test]
+    fn dsp_program_writes_reach_the_dac_and_the_audio_fifo() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        // move imm 0x0123 -> DAC left, move imm 0x0456 -> DAC right, sleep.
+        dsp.dmem_write(0, 0x8000 | (32 << 7) | REG_DAC_LEFT);
+        dsp.dmem_write(1, imm(0x0123));
+        dsp.dmem_write(2, 0x8000 | (32 << 7) | REG_DAC_RIGHT);
+        dsp.dmem_write(3, imm(0x0456));
+        dsp.dmem_write(4, 0x8000 | (7 << 7)); // sleep
+
+        // Just over one sample period (125000/441 = 283.45 ticks).
+        dsp.tick(284);
+        assert_eq!((dsp.dac_left, dsp.dac_right), (0x0123, 0x0456));
         let mut out = Vec::new();
         dsp.drain_samples(&mut out, 8);
-        assert_eq!(out, vec![0x1234, -256]);
+        assert_eq!(out, vec![0x0123, 0x0456]);
+    }
+
+    #[test]
+    fn dac_is_latched_after_the_program_runs_for_the_period() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0, 0x8000 | (32 << 7) | REG_DAC_LEFT);
+        dsp.dmem_write(1, imm(0x0123));
+        dsp.dmem_write(2, 0x8000 | (7 << 7)); // sleep
+        dsp.dsp_write(REG_DAC_LEFT, 0x0100);
+        dsp.tick(284);
+        let mut out = Vec::new();
+        dsp.drain_samples(&mut out, 8);
+        assert_eq!(
+            out,
+            vec![0x0123, 0],
+            "the sample latched for this period must include this period's DAC write"
+        );
+    }
+
+    #[test]
+    fn sample_cadence_is_44100_hz_in_the_arm_clock_domain() {
+        let mut dsp = Dsp::new();
+        dsp.tick(TICK_CLOCK_HZ);
+        assert_eq!(dsp.stats.samples, SAMPLE_RATE as u64);
+
+        // One NTSC frame is 12,500,000 / 60 = 208,333 ARM cycles, so the
+        // exact phase gives 734 then 735 samples: 44,100/60 = 735 expected.
+        // The old 568-tick (25 MHz) period gave 208,333 / 568 = 366.8.
+        let mut dsp = Dsp::new();
+        let frame = TICK_CLOCK_HZ / 60;
+        dsp.tick(frame);
+        let first = dsp.stats.samples;
+        dsp.tick(frame);
+        let second = dsp.stats.samples - first;
+        assert_eq!((first, second), (734, 735));
+    }
+
+    #[test]
+    fn immediate_operands_sign_extend_from_bit_12() {
+        let mut dsp = Dsp::new();
+        assert_eq!(dsp.operand((6 << 13) | 0x1FFF), (0xFFFF, None), "-1");
+        assert_eq!(dsp.operand((7 << 13) | 0x1FFF), (0xFFFE, None), "-1 << 1");
+        assert_eq!(dsp.operand((6 << 13) | 0x0800), (0x0800, None), "+2048");
     }
 
     #[test]
