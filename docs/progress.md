@@ -1,6 +1,24 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 21 B)
+Updated: 2026-12-23 (round 21 C integration)
+
+## Round 21 C integrated validation (in progress)
+
+Branch `mao2009/r21-c-integrated-validation`, start `8fd6bde`. Integrated
+heads: #8 `53c799b` (quality), #9 `02b779f` (analysis), #10 `276f0fe`
+(gameplay/Operator), #11 `8fd6bde` (round 20 C).
+
+| Item | Result |
+|---|---|
+| Merge conflicts | Docs only for #8 (sections kept, D's section renumbered 16.12); progress for #9; `debugger.rs` for #10. The SWI conflict was resolved by keeping B's frame model (ids, depth, discard classification) and folding in A's return-address search; A's same-mode mismatch test was updated to the integrated "never silently pair" behaviour (documented in the test). |
+| CD pacing | Implemented a cycle-paced sector supply (83,333 cycles/sector at 2x, from 75 sectors/s and the 12.5 MHz ARM clock). First sector immediate, later sectors paced; pacing phase is `serde(skip)` so save-state layout is unchanged. |
+| AudioFIQ | The DSP writing its INT register (0x3EE) now sets a request; CLIO raises INT0 bit 11 exactly once and clears it. No periodic injection. |
+| 24-bit READ count | Compared: (1) one-byte count = boots to OS/FileSystem; (2) pacing only = same; (3) pacing + 24-bit = Boot ROM deadlock at the label read (it polls POLL_RESPONSE while 65536 sectors stay active); (4) DMA variant not attempted. One-byte count retained, contract question documented. |
+| Operator | Operamath module entry `0x36500`/`0x38230` does fire (frame 337). SWI `0x10025` still returns through a task switch instead of to its caller, and `0xD13D1014` appears at frame 929. Root cause open. |
+| Game boot | Not reached. No GAMEPLAY_VERIFIED or BOOT_SIGNIFICANTLY_ADVANCED claim. |
+| Agents | 3 launches: 1 failed at launch (deprecated model), 2 completed (scout, delegate); maximum 2 concurrent. |
+| Tests | `cargo test --workspace`: 501 passed, 0 failed. |
+| Status | Condition D `PARTIAL / CHECKPOINT`; not condition C (no external blocker). |
 
 ## Round 21 B results
 
