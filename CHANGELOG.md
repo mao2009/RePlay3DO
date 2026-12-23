@@ -2,6 +2,24 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 17
+
+### Fixed
+
+* XBUS interrupt request is device-level again (the MMIO window only selects
+  the register view); the controller queue is part of the same line.
+* `POLL_RESET` clears every CD condition bit, FIFOs, a half packet, pending
+  sectors and controller state, not just the error bit.
+* Save-state durability is explicit: a directory-sync failure after the atomic
+  rename reports `DurabilityUnknown` instead of implying the old state.
+
+### Added
+
+* `scripts/license_gate.py` with report/gate/baseline/diff modes, JSON
+  validation and a recorded baseline.
+* `fuzz/` cargo-fuzz target for save-state decoding.
+* `cpu_undefined`/`cpu_coprocessor` diagnostics (round 16 follow-up).
+
 ## [Unreleased] - Round 16
 
 ### Fixed

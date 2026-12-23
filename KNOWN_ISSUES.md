@@ -76,3 +76,10 @@ summary (`--json`) and log lines.
 | KI-031 | READ_ID is implemented with the observed persona payload; the provenance question (observed, not specified) remains open. |
 | KI-035 | High | Operator | Folio startup fails after FileSystem init with err `0xD13D1014` for Operamath/graphics/audio and no shell task. The modules are present in RAM (including at the reference address `$040F00`), so the failure is in folio registration/task startup, not disc loading. Not yet diagnosed. |
 | KI-036 | Low | Reference BIOS | The oss-3do-bios worktree is shared with another session and rebuilt concurrently; pin a commit and sha256 for every emulator result. |
+
+## Round 17 update (2026-12-23)
+
+| ID | New state |
+|---|---|
+| KI-035 | Investigated further: the error `0xD13D1014` is an OS-defined constant of the `0xD13D10xx` family (present in the loaded Operator/FileSystem code), not garbage. The operamath module is byte-correct at `0x040F00` (disc LBA 306-308), its private folio node matches 5DO's, and a shell task object exists; the module entry is never started. Still open. |
+| KI-037 | Low | Fuzzing | A `cargo-fuzz` target for save-state decoding exists, but only that target has been run; the other targets listed in the round-17 plan (CD packets, XBUS, CUE/BIN, ZMD, MCP, ARM, DSP) are not covered yet. |

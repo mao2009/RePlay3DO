@@ -1,0 +1,225 @@
+{
+  "schema": "replay3do-license-baseline/1",
+  "entries": [
+    {
+      "key": "LIC012:Cargo.toml",
+      "id": "LIC012",
+      "severity": "MINOR",
+      "disposition": "FOLLOW_UP",
+      "subject": "Cargo.toml",
+      "message": "No package.license or workspace.package.license was found in the root manifest.",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC016:53 files",
+      "id": "LIC016",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "53 files",
+      "message": "53 of 53 source files have no SPDX-License-Identifier header",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:bitflags: 1.3.2, 2.13.2",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "bitflags: 1.3.2, 2.13.2",
+      "message": "bitflags is resolved at 2 versions: 1.3.2, 2.13.2",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:block-buffer: 0.10.4, 0.12.3",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "block-buffer: 0.10.4, 0.12.3",
+      "message": "block-buffer is resolved at 2 versions: 0.10.4, 0.12.3",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:cpufeatures: 0.2.17, 0.3.2",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "cpufeatures: 0.2.17, 0.3.2",
+      "message": "cpufeatures is resolved at 2 versions: 0.2.17, 0.3.2",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:crypto-common: 0.1.7, 0.2.2",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "crypto-common: 0.1.7, 0.2.2",
+      "message": "crypto-common is resolved at 2 versions: 0.1.7, 0.2.2",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:digest: 0.10.7, 0.11.3",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "digest: 0.10.7, 0.11.3",
+      "message": "digest is resolved at 2 versions: 0.10.7, 0.11.3",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:embedded-io: 0.4.0, 0.6.1",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "embedded-io: 0.4.0, 0.6.1",
+      "message": "embedded-io is resolved at 2 versions: 0.4.0, 0.6.1",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:syn: 2.0.119, 3.0.10",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "syn: 2.0.119, 3.0.10",
+      "message": "syn is resolved at 2 versions: 2.0.119, 3.0.10",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:windows-link: 0.101.0, 0.2.1",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "windows-link: 0.101.0, 0.2.1",
+      "message": "windows-link is resolved at 2 versions: 0.101.0, 0.2.1",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC023:windows-sys: 0.101.0, 0.61.2",
+      "id": "LIC023",
+      "severity": "INFO",
+      "disposition": "OPTIONAL",
+      "subject": "windows-sys: 0.101.0, 0.61.2",
+      "message": "windows-sys is resolved at 2 versions: 0.101.0, 0.61.2",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-cli@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MEDIUM",
+      "disposition": "FOLLOW_UP",
+      "subject": "replay3do-cli@0.1.0-alpha.1",
+      "message": "replay3do-cli 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-clio@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-clio@0.1.0-alpha.1",
+      "message": "replay3do-clio 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-core@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-core@0.1.0-alpha.1",
+      "message": "replay3do-core 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-cpu@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-cpu@0.1.0-alpha.1",
+      "message": "replay3do-cpu 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-dsp@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-dsp@0.1.0-alpha.1",
+      "message": "replay3do-dsp 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-gui@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MEDIUM",
+      "disposition": "FOLLOW_UP",
+      "subject": "replay3do-gui@0.1.0-alpha.1",
+      "message": "replay3do-gui 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-libretro@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MEDIUM",
+      "disposition": "FOLLOW_UP",
+      "subject": "replay3do-libretro@0.1.0-alpha.1",
+      "message": "replay3do-libretro 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-madam@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-madam@0.1.0-alpha.1",
+      "message": "replay3do-madam 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-mcp@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-mcp@0.1.0-alpha.1",
+      "message": "replay3do-mcp 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-media@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MAJOR",
+      "disposition": "MERGE_BLOCKER",
+      "subject": "replay3do-media@0.1.0-alpha.1",
+      "message": "replay3do-media 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    },
+    {
+      "key": "LIC024:replay3do-test@0.1.0-alpha.1",
+      "id": "LIC024",
+      "severity": "MEDIUM",
+      "disposition": "FOLLOW_UP",
+      "subject": "replay3do-test@0.1.0-alpha.1",
+      "message": "replay3do-test 0.1.0-alpha.1 declares neither license nor license-file",
+      "reason": "Triage pending",
+      "approval": "pending"
+    }
+  ]
+}

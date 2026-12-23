@@ -781,3 +781,33 @@ Owner decision.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The analyzer adds
 evidence, not a license decision.
+
+## 16.9 Round 17: pinned analyzer, quality gate and baseline
+
+| Item | Value |
+|---|---|
+| Released tool | `license-analyzer` v0.1.0, commit `df9dc1bf510349d46a1d29ec596c6a9ec7075fa3` |
+| Development build used | `403e9e0` (Draft PR `mao2009/license-analyzer-rs#6`; unreleased) |
+| Binary | `--version` prints version, commit, dirty flag and profile; the runner also prints the binary SHA-256 |
+| Report schema | `schema_version` 1, validated by `scripts/license_gate.py` |
+| Runner | `scripts/license-analyze.sh [--mode report\|gate\|baseline\|diff]` |
+| Baseline | `docs/license-analysis/baseline.json` (recorded findings, approvals `pending`) |
+
+The JSON is parsed, not grepped: the gate checks required fields, the pinned
+`tool_version`, the schema version, `status == COMPLETE` for v0.1.0, and that
+`summary` counts agree with the diagnostics list.
+
+Round-17 result at `mao2009/bullhead-r17` with the development build:
+
+| Metric | Value |
+|---|---|
+| Findings | 22 (LIC012 x1, LIC016 x1, LIC023 x9, LIC024 x11) |
+| Blocking | 7, all LIC024 MAJOR: first-party crates with no `license` field |
+| Third-party license violations | 0 |
+| `gate` | FAILED (7 unapproved blockers) - correct while the Owner decision is open |
+| `diff` vs baseline | 0 added, 0 resolved |
+| LIC010 on the analyzer runner | No longer reported (fixed upstream as a general file-kind rule, not an exclusion) |
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Recording a
+finding in the baseline is not an exemption; only an Owner approval clears a
+blocker in `gate` mode.

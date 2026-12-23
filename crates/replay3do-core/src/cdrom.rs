@@ -471,17 +471,18 @@ impl Cdrom {
     /// assertions are re-evaluated every step and are deliberately not
     /// counted, which would otherwise inflate the counter per instruction.
     pub fn take_interrupt(&mut self) -> bool {
+        // The interrupt request is a device-level line, not an MMIO window
+        // view: the XBUS selection only chooses which register bank a load
+        // or store addresses. A pending drive or controller condition keeps
+        // requesting the FIQ while the guest scans other slots, which is why
+        // the OS handler walks every device. `poll_value` remains windowed.
+        //
         // The controller path queues its READ_ID response in `ctrl_status`,
-        // not `response`. `poll_value` already reports it as POLL_RESPONSE;
-        // the interrupt line must see the same source or the guest would
-        // poll a condition that never becomes an FIQ.
-        let status_ready = if self.controller_selected() {
-            !self.ctrl_status.is_empty()
-        } else {
-            self.drive_selected() && !self.response.is_empty() && !self.transfer_active()
-        };
-        let data_ready = self.drive_selected() && self.data_available();
-        let media_changed = self.drive_selected() && self.status & STATUS_MEDIA_CHANGED != 0;
+        // not `response`, and must be part of the same line.
+        let status_ready =
+            (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active();
+        let data_ready = self.data_available();
+        let media_changed = self.status & STATUS_MEDIA_CHANGED != 0;
         let level = (status_ready && self.poll & POLL_ENABLE_STATUS != 0)
             || (data_ready && self.poll & POLL_ENABLE_DATA != 0)
             || (media_changed && self.poll & POLL_ENABLE_MEDIA != 0);
@@ -493,15 +494,21 @@ impl Cdrom {
         level
     }
 
+    /// Physical drive data availability (FIFO bytes or sectors still to
+    /// fetch). This is device state, not a window view: the XBUS DMA uses it
+    /// regardless of which slot is selected.
     pub fn has_data(&self) -> bool {
         !self.out.is_empty() || self.pending_sectors > 0
     }
 
+    /// Status bytes readable through the selected MMIO window (`0x580`):
+    /// the controller queue at `0x0F`, the drive response at device 0, and
+    /// nothing for an unpopulated slot (which reads as open bus).
     pub fn has_status(&self) -> bool {
         if self.controller_selected() {
             return !self.ctrl_status.is_empty();
         }
-        !self.response.is_empty()
+        self.drive_selected() && !self.response.is_empty()
     }
 
     /// Number of bytes waiting in the data FIFO (diagnostics/tests).
@@ -575,7 +582,9 @@ impl Cdrom {
 
     /// XBUS device address currently selected by the guest (low four bits of
     /// CLIO `0x500`). Devices other than the CD-ROM and the controller are
-    /// not modelled, so their window reads return zero and writes are ignored.
+    /// not modelled: their window reads the open bus (condition bits high in
+    /// the poll register, `0xFF` from the status/data registers) and writes
+    /// are discarded.
     pub fn selected_device(&self) -> u32 {
         self.selected & 0x0F
     }
@@ -632,12 +641,18 @@ impl Cdrom {
         // transfer and the latched error. The bit is also kept in the latch
         // (the reference reads it back), unlike a one-shot-only model.
         if value & POLL_RESET != 0 {
+            // Invariant after a poll reset: no FIFO holds a byte, no packet
+            // is half assembled, no transfer is pending and no condition is
+            // latched. `status` is cleared as a whole rather than only the
+            // error bit: BUSY/DATA_AVAILABLE/MESSAGE describe the transfer
+            // that was just discarded, and the media-change bit is cleared
+            // below by the normal poll-write path.
             self.out.clear();
             self.response.clear();
             self.packet.clear();
             self.pending_sectors = 0;
             self.last_read_error = false;
-            self.status &= !STATUS_ERROR;
+            self.status = 0;
             self.last_status = None;
             self.interrupt_pending = false;
             self.ctrl_status.clear();
@@ -1709,6 +1724,67 @@ mod tests {
         assert_eq!(
             XBUS_CONTROLLER_STATUS,
             cd.drive_status() & !DRIVE_STATUS_DOUBLE_SPEED
+        );
+    }
+
+    #[test]
+    fn interrupt_line_is_device_level_not_window_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write(0x540, POLL_ENABLE_STATUS, &mut media);
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        // The drive has a pending response, but the guest has selected the
+        // controller: the controller's poll window is empty while the line
+        // still asks. (An unpopulated slot floats high, so it cannot show
+        // this.)
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        assert_eq!(cd.read(0x540, &mut media) & POLL_RESPONSE, 0);
+        assert!(cd.take_interrupt(), "the drive still requests the FIQ");
+        // The controller queue is part of the same line.
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        assert!(cd.take_interrupt());
+    }
+
+    #[test]
+    fn status_apis_distinguish_window_from_device_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0, 0, 0, 1]);
+        assert!(cd.has_status(), "drive response is readable at slot 0");
+        assert!(cd.has_data(), "one sector is pending");
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        assert!(!cd.has_status(), "the controller has queued nothing");
+        // Data availability is physical device state, independent of the
+        // selected window (the DMA path uses it).
+        assert!(cd.has_data());
+        assert_eq!(cd.queued_status(), 2);
+    }
+
+    #[test]
+    fn poll_reset_clears_every_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 30, 0, 0, 0, 2]);
+        cd.status |= STATUS_ERROR | STATUS_DATA_AVAILABLE | STATUS_BUSY | STATUS_MESSAGE;
+        cd.interrupt_pending = true;
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        cd.write(0x540, POLL_RESET, &mut media);
+        assert_eq!(cd.queued_status(), 0);
+        assert_eq!(cd.queued_bytes(), 0);
+        assert_eq!(cd.status, 0);
+        assert!(!cd.interrupt_pending);
+        assert!(
+            cd.validate_state().is_ok(),
+            "reset state is an invariant state"
         );
     }
 

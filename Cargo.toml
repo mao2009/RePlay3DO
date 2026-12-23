@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# cargo-fuzz target crate (separate manifest, built with nightly).
+exclude = ["fuzz"]
 members = [
   "crates/replay3do-cpu",
   "crates/replay3do-media",

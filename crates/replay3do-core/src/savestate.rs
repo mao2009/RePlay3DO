@@ -33,6 +33,11 @@ pub enum StateError {
     Io(#[from] std::io::Error),
     #[error("media referenced by the save state is unavailable: {0}")]
     Media(String),
+    /// The rename already installed the new state, but syncing the directory
+    /// entry failed: the file is visible yet its durability is unknown. The
+    /// previous state is *not* guaranteed to exist any more.
+    #[error("state file was replaced but its durability is unknown: {0}")]
+    DurabilityUnknown(std::io::Error),
 }
 
 /// Serializable snapshot of the machine.
@@ -247,6 +252,10 @@ impl SaveState {
         // References into the saved media list must resolve; the loader
         // reopens these paths through the allowed root, so an out-of-range
         // index would otherwise be reinterpreted or ignored.
+        // An index must address a saved path; this also rejects an index
+        // when no media were saved. An ejected state may still carry an index
+        // and a selection (the tray is reopened on restore), so ejection
+        // alone is not an inconsistency.
         if let Some(index) = self.media_index {
             if index >= self.media_paths.len() {
                 return Err(StateError::Corrupt(format!(
@@ -294,11 +303,18 @@ pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), Stat
     // Flush the payload before it becomes visible under the final name: a
     // crash must leave either the complete old state or the complete new one.
     tmp.as_file().sync_all()?;
+    // Commit point: after this rename the new state is the visible file.
+    // A failure here leaves the old state in place (the temp guard removes
+    // the new data).
     tmp.persist(path).map_err(|e| StateError::Io(e.error))?;
-    // Persist the directory entry as well (no equivalent on Windows).
+    // Persist the directory entry as well (no equivalent on Windows, where
+    // the rename is the durability boundary the platform offers). A failure
+    // here is *after* the commit: the new state is visible but may not
+    // survive a crash, so it is reported distinctly instead of pretending
+    // the old state is still there.
     #[cfg(unix)]
     if let Ok(dir_file) = std::fs::File::open(dir) {
-        let _ = dir_file.sync_all();
+        dir_file.sync_all().map_err(StateError::DurabilityUnknown)?;
     }
     Ok(())
 }
@@ -517,6 +533,21 @@ mod tests {
         media_index.media_paths = vec![PathBuf::from("disc.cue")];
         media_index.media_index = Some(1);
         assert!(rejected(&media_index));
+
+        // An index without any saved media cannot be restored.
+        let mut no_paths = base.clone();
+        no_paths.media_paths.clear();
+        no_paths.media_index = Some(0);
+        assert!(rejected(&no_paths));
+
+        // An ejected tray with a saved index and selection is legitimate:
+        // the media is reopened and ejected again on restore.
+        let mut ejected = base.clone();
+        ejected.media_paths = vec![PathBuf::from("disc.cue")];
+        ejected.media_index = Some(0);
+        ejected.media_ejected = true;
+        ejected.media_selection = 1;
+        assert!(SaveState::decode(&ejected.encode()).is_ok());
 
         let mut input = base.clone();
         input.input_selected = 2;

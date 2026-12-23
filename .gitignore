@@ -26,3 +26,13 @@ rustc-ice-*.txt
 # Emulator run logs (not source)
 d-a.out
 pd-diag.out
+
+# Python bytecode from local tooling
+__pycache__/
+*.pyc
+
+# cargo-fuzz output
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/target/
+fuzz/coverage/

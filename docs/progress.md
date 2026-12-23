@@ -7,6 +7,25 @@ Updated: 2026-12-23 (round 16)
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
 
+## Round 17 results
+
+Round 17 starts from `883f64b` (PR #4, `mao2009/bullhead-r16`) on
+`mao2009/bullhead-r17`. Baseline: 381 tests pass.
+
+| Item | Result |
+|---|---|
+| Operator folio failure | **Not resolved.** `0xD13D1014` is a compile-time constant of the OS error family `0xD13D10xx` (found in the Operator/FileSystem code, not garbage). The operamath module is loaded correctly from disc LBA 306-308 at RAM `0x040F00` (bytes match the image), the private folio node is byte-identical to 5DO's, and a `$tasks/shell` task object exists. The module entry still never runs, so `OpenFolio("Operamath")` fails and the shell task is not found. Next blocker: why the loaded modules are not started. |
+| XBUS interrupt (R16-CR02) | The interrupt request is device-level again, not gated by the MMIO window: `take_interrupt` sees drive and controller conditions while another slot is selected. `poll_value` stays windowed. Tested. |
+| XBUS status API (R16-CR03) | `has_status` is documented and tested as the selected-window view; `has_data` as physical device state used by DMA; peeks are side-effect free. |
+| Poll reset (R16-CR04) | A `POLL_RESET` write clears every condition bit (not only ERROR), the FIFOs, a half packet, pending sectors, the interrupt latch and controller state; the resulting state passes `validate_state`. Tested. |
+| Media selection (R16-CR01) | `media_index` must address a saved path (this also rejects an index with no paths); an ejected tray with index and selection stays valid because it is reopened then ejected on restore. Tested. |
+| Save durability (R16-CR08) | The rename is the commit point. A directory-sync failure after it returns the new `DurabilityUnknown` error instead of pretending the old state is intact; no equivalent on Windows, documented. |
+| XBUS comments (R16-CR09) | Open-bus behaviour documented where the old text said reads return zero. |
+| license-analyzer-rs | Issue #4 fixed (missing ledger is `NotFound`, not `Escape`), LIC010 false positive fixed (program extensions are not license carriers), build provenance (`--version`) added. Draft PR #6 at `403e9e0`. |
+| License quality gate (R16-CR05..07) | `scripts/license_gate.py` validates the JSON (schema, tool version, status, summary consistency) and implements report/gate/baseline/diff. Baseline recorded, gate correctly fails on the 7 unapproved first-party blockers, diff is 0 added / 0 resolved. No exemption is approved. |
+| Fuzzing | `cargo +nightly fuzz` target `savestate_decode` added. See the final report for the measured runs; no crash was found. |
+| Tests | `cargo test --workspace`: 384 passed, 0 failed. |
+
 ## Round 16 results
 
 Round 16 starts from the merged `mao2009/bullhead-r15` (`3788d68`) and
