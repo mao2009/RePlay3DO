@@ -31,6 +31,7 @@ def diagnostic(**overrides):
         "location": {"path": "pkg"},
         "detected": "pkg@1.0.0",
         "rationale": "A missing license field is not a pass.",
+        "identity": "sha256:" + "b" * 64,
         "fingerprint": "sha256:" + "a" * 64,
         "evidence": [
             "package:pkg@1.0.0",
@@ -69,6 +70,7 @@ def report(kind="dependencies", diagnostics=None, session=None, **overrides):
         "status": "COMPLETE",
         "analysis": {
             "kind": kind,
+            "fingerprint_version": 2,
             "repository": "https://example.com/repo",
             "source_head": HEAD,
             "source_prefix": "",
@@ -152,6 +154,7 @@ class GateTest(unittest.TestCase):
 
     def default_metadata(self):
         return {
+            "fingerprint_version": 2,
             "tool": {
                 "name": "license-analyzer",
                 "version": "0.1.0",
@@ -272,6 +275,39 @@ class GateTest(unittest.TestCase):
         self.assertIn("absence of a contract is not a compliance pass", out)
         self.assertNotIn("PASS", out.splitlines()[-1])
 
+    def test_fingerprint_version_mismatch_is_rejected(self):
+        doc = report()
+        doc["analysis"]["fingerprint_version"] = 1
+        path = write_json(self.dir, "old-version.json", doc)
+        with self.assertRaises(SystemExit):
+            gate.load_report(path, "dependencies")
+
+    def test_relocated_finding_keeps_identity_but_not_approval(self):
+        old = diagnostic(location={"path": "pkg", "line": 3})
+        finding = gate.finding_from("dependencies", old)
+        entry = gate.entry_from_finding(finding, approval="approved")
+        self.write_baseline([entry])
+        moved = diagnostic(
+            location={"path": "pkg", "line": 9}, fingerprint="sha256:" + "c" * 64
+        )
+        deps = write_json(self.dir, "moved.json", report(diagnostics=[moved]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("RELOCATED", out)
+        self.assertIn("approval is NOT carried over", out)
+
+    def test_changed_finding_is_not_reported_as_relocated(self):
+        old = diagnostic()
+        finding = gate.finding_from("dependencies", old)
+        entry = gate.entry_from_finding(finding, approval="approved")
+        self.write_baseline([entry])
+        changed = diagnostic(message="different", fingerprint="sha256:" + "c" * 64)
+        deps = write_json(self.dir, "changed.json", report(diagnostics=[changed]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("CHANGED", out)
+        self.assertNotIn("RELOCATED", out)
+
     def test_baseline_mode_creates_a_missing_baseline(self):
         self.assertFalse(os.path.exists(self.baseline_path))
         code, _ = self.run_mode("baseline", self.load())
@@ -293,7 +329,7 @@ class GateTest(unittest.TestCase):
             "approval": "approved",
         }
         with open(self.baseline_path, "w", encoding="utf-8") as handle:
-            json.dump({"schema": gate.LEGACY_BASELINE_SCHEMA, "entries": [legacy]}, handle)
+            json.dump({"schema": "replay3do-license-baseline/1", "entries": [legacy]}, handle)
         code, out = self.run_mode("baseline", self.load())
         self.assertEqual(code, 0)
         with open(self.baseline_path, encoding="utf-8") as handle:

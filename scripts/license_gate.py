@@ -29,8 +29,12 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 
-BASELINE_SCHEMA = "replay3do-license-baseline/2"
-LEGACY_BASELINE_SCHEMA = "replay3do-license-baseline/1"
+BASELINE_SCHEMA = "replay3do-license-baseline/3"
+LEGACY_BASELINE_SCHEMAS = {
+    "replay3do-license-baseline/1",
+    "replay3do-license-baseline/2",
+}
+PINNED_FINGERPRINT_VERSION = 2
 
 SEVERITIES = ["INFO", "MINOR", "MEDIUM", "MAJOR", "CRITICAL"]
 DISPOSITIONS = ["MERGE_BLOCKER", "FOLLOW_UP", "OPTIONAL"]
@@ -77,6 +81,7 @@ DIAGNOSTIC_REQUIRED = [
     "location",
     "detected",
     "rationale",
+    "identity",
     "fingerprint",
 ]
 DIAGNOSTIC_OPTIONAL = [
@@ -197,12 +202,13 @@ def validate_diagnostic(path, index, diagnostic):
         f"{where}: unknown disposition {diagnostic['disposition']!r} "
         f"(known: {DISPOSITIONS})",
     )
-    for key in ("title", "message", "detected", "rationale", "fingerprint"):
+    for key in ("title", "message", "detected", "rationale", "identity", "fingerprint"):
         expect(is_str(diagnostic[key]), f"{where}: {key} is not a string")
-    expect(
-        FINGERPRINT.fullmatch(diagnostic["fingerprint"]),
-        f"{where}: fingerprint {diagnostic['fingerprint']!r} is not sha256:<64 hex>",
-    )
+    for key in ("identity", "fingerprint"):
+        expect(
+            FINGERPRINT.fullmatch(diagnostic[key]),
+            f"{where}: {key} {diagnostic[key]!r} is not sha256:<64 hex>",
+        )
     validate_location(where, diagnostic["location"])
     for key in DIAGNOSTIC_OPTIONAL:
         if key in diagnostic:
@@ -337,6 +343,7 @@ def validate_analysis(path, analysis, expected_kind):
         "source_prefix",
         "config_digest",
         "input_digest",
+        "fingerprint_version",
         "tool_build",
         "session",
     }
@@ -358,6 +365,11 @@ def validate_analysis(path, analysis, expected_kind):
     expect(
         is_str(analysis.get("session")) and FINGERPRINT.fullmatch(analysis["session"]),
         f"{path}: analysis.session is not a sha256 digest",
+    )
+    expect(
+        analysis.get("fingerprint_version") == PINNED_FINGERPRINT_VERSION,
+        f"{path}: fingerprint_version {analysis.get('fingerprint_version')!r} is not the "
+        f"pinned {PINNED_FINGERPRINT_VERSION}",
     )
     for key in ("repository", "source_head", "source_prefix", "config_digest", "input_digest"):
         if key in analysis:
@@ -455,6 +467,7 @@ def license_expression(diagnostic):
 class Finding:
     report: str
     id: str
+    identity: str
     fingerprint: str
     severity: str
     disposition: str
@@ -482,6 +495,7 @@ def finding_from(report_kind, diagnostic):
     return Finding(
         report=report_kind,
         id=diagnostic["id"],
+        identity=diagnostic["identity"],
         fingerprint=diagnostic["fingerprint"],
         severity=diagnostic["severity"],
         disposition=diagnostic["disposition"],
@@ -518,6 +532,7 @@ ENTRY_REQUIRED = [
     "key",
     "report",
     "id",
+    "identity",
     "fingerprint",
     "severity",
     "disposition",
@@ -539,6 +554,7 @@ def entry_from_finding(finding, reason="Triage pending", approval="pending"):
         "key": finding.key,
         "report": finding.report,
         "id": finding.id,
+        "identity": finding.identity,
         "fingerprint": finding.fingerprint,
         "severity": finding.severity,
         "disposition": finding.disposition,
@@ -579,6 +595,10 @@ def validate_baseline_entry(path, entry):
     expect(is_str(entry["key"]) and entry["key"], f"{path}: entry key is empty")
     expect(entry["report"] in KINDS, f"{path}: entry {entry['key']} has unknown report kind")
     expect(is_str(entry["id"]), f"{path}: entry {entry['key']} has no id")
+    expect(
+        is_str(entry["identity"]) and FINGERPRINT.fullmatch(entry["identity"]),
+        f"{path}: entry {entry['key']} has an invalid identity",
+    )
     expect(
         is_str(entry["fingerprint"]) and FINGERPRINT.fullmatch(entry["fingerprint"]),
         f"{path}: entry {entry['key']} has an invalid fingerprint",
@@ -622,7 +642,7 @@ def load_baseline(path):
         return empty_baseline()
     expect(isinstance(doc, dict), f"{path}: baseline is not an object")
     schema = doc.get("schema")
-    if schema == LEGACY_BASELINE_SCHEMA:
+    if schema in LEGACY_BASELINE_SCHEMAS:
         entries = doc.get("entries")
         expect(isinstance(entries, list), f"{path}: entries is not a list")
         legacy = []
@@ -636,10 +656,15 @@ def load_baseline(path):
                 f"{path}: entry {entry.get('key')} has an invalid approval state",
             )
             legacy.append(entry)
-        return {"schema": LEGACY_BASELINE_SCHEMA, "metadata": None, "entries": legacy}
+        return {"schema": schema, "metadata": None, "entries": legacy}
     expect(schema == BASELINE_SCHEMA, f"{path}: unsupported baseline schema {schema!r}")
     metadata = doc.get("metadata")
     expect(isinstance(metadata, dict), f"{path}: baseline metadata is missing")
+    expect(
+        metadata.get("fingerprint_version") == PINNED_FINGERPRINT_VERSION,
+        f"{path}: baseline fingerprint_version {metadata.get('fingerprint_version')!r} is not "
+        f"the pinned {PINNED_FINGERPRINT_VERSION}",
+    )
     for key in ("tool", "source"):
         expect(isinstance(metadata.get(key), dict), f"{path}: metadata.{key} is missing")
     expect(
@@ -791,6 +816,7 @@ def normalize_repository(repo):
 
 def metadata(identity, tool, reports):
     return {
+        "fingerprint_version": PINNED_FINGERPRINT_VERSION,
         "tool": {
             "name": "license-analyzer",
             "version": reports[0].doc["tool_version"],
@@ -851,6 +877,11 @@ def check_metadata(baseline_path, recorded, current, args, require):
         if old != new:
             problems.append(f"{label}: baseline {old!r} != current {new!r}")
 
+    compare(
+        "fingerprint_version",
+        recorded.get("fingerprint_version"),
+        current["fingerprint_version"],
+    )
     tool = recorded.get("tool", {})
     compare("tool.version", tool.get("version"), current["tool"]["version"])
     compare("tool.schema_version", tool.get("schema_version"), current["tool"]["schema_version"])
@@ -887,6 +918,32 @@ def print_findings(found):
         f"license-gate: {len(found)} findings, {len(blocking)} blocking "
         f"({', '.join(f'{key}x{value}' for key, value in sorted(by_id.items()))})"
     )
+
+
+def content_without_position(entry):
+    """Entry content with the line numbers removed, for relocation detection."""
+    content = {
+        key: value for key, value in entry.items() if key not in ("key", "fingerprint")
+    }
+    location = dict(content.get("location") or {})
+    location.pop("line", None)
+    location.pop("end_line", None)
+    content["location"] = location
+    return content
+
+
+def is_relocation(entry, finding):
+    """Same logical finding, same content, only the line numbers moved."""
+    expected = entry_from_finding(
+        finding, entry.get("reason", ""), entry.get("approval", "")
+    )
+    old_location = entry.get("location") or {}
+    new_location = json.loads(finding.location)
+    moved = (old_location.get("line"), old_location.get("end_line")) != (
+        new_location.get("line"),
+        new_location.get("end_line"),
+    )
+    return moved and content_without_position(entry) == content_without_position(expected)
 
 
 def run(args, reports):
@@ -942,22 +999,46 @@ def run(args, reports):
         return 0
 
     if args.mode == "diff":
-        current_by_key = {finding.key: finding for finding in found}
-        added = [finding for finding in found if finding.key not in known]
-        resolved = [entry for entry in baseline["entries"] if entry["key"] not in current_by_key]
-        changed = []
-        by_subject = {(entry.get("report"), entry.get("id"), entry.get("subject")): entry
-                      for entry in baseline["entries"]}
-        for finding in found:
-            old = by_subject.get((finding.report, finding.id, finding.subject))
-            if old is not None and old["key"] != finding.key:
-                changed.append((old, finding))
-        for finding in added:
+        if baseline["metadata"] is None:
             print(
-                f"ADDED    {finding.severity:8} {finding.key}  {finding.message}"
+                "NOTE     legacy baseline without identity/fingerprint version; "
+                "run --mode baseline to migrate (approvals are not carried over)"
             )
+        by_identity = {
+            (entry.get("report"), entry.get("identity")): entry
+            for entry in baseline["entries"]
+        }
+        current_identities = {(finding.report, finding.identity) for finding in found}
+        added = []
+        changed = []
+        relocated = []
+        unchanged = 0
+        for finding in found:
+            old = by_identity.get((finding.report, finding.identity))
+            if old is None:
+                added.append(finding)
+            elif old.get("fingerprint") == finding.fingerprint:
+                unchanged += 1
+            elif is_relocation(old, finding):
+                relocated.append((old, finding))
+            else:
+                changed.append((old, finding))
+        resolved = [
+            entry
+            for entry in baseline["entries"]
+            if (entry.get("report"), entry.get("identity")) not in current_identities
+        ]
+        for finding in added:
+            print(f"ADDED    {finding.severity:8} {finding.key}  {finding.message}")
         for entry in resolved:
             print(f"RESOLVED {entry.get('severity', '?'):8} {entry['key']}")
+        for old, new in relocated:
+            print(
+                f"RELOCATED {new.key}: line {(old.get('location') or {}).get('line')} -> "
+                f"{json.loads(new.location).get('line')}"
+            )
+            if old.get("approval") == "approved":
+                print("         approval is NOT carried over to the relocated finding")
         for old, new in changed:
             print(
                 f"CHANGED  {new.key}: {old.get('severity')}/{old.get('disposition')} "
@@ -968,7 +1049,7 @@ def run(args, reports):
         check_metadata(args.baseline, baseline["metadata"], current_metadata, args, require=False)
         print(
             f"license-gate: {len(added)} added, {len(resolved)} resolved, "
-            f"{len(changed)} changed"
+            f"{len(changed)} changed, {len(relocated)} relocated, {unchanged} unchanged"
         )
         return 0
 
