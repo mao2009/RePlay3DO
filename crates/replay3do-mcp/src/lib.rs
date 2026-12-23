@@ -75,6 +75,33 @@ impl From<std::io::Error> for ToolError {
     }
 }
 
+/// Read at most `limit` bytes and reject anything larger instead of silently
+/// truncating it (a truncated state must never be treated as valid input).
+fn read_bounded(reader: &mut impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut taken = std::io::Read::take(reader, limit + 1);
+    std::io::Read::read_to_end(&mut taken, &mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("input exceeds the {limit} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The path a file descriptor actually refers to, where the platform exposes it.
+#[cfg(target_os = "linux")]
+fn fd_target(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fd_target(_file: &std::fs::File) -> Option<PathBuf> {
+    None
+}
+
 /// One MCP server instance bound to one emulated machine.
 pub struct McpServer {
     pub machine: Machine,
@@ -131,6 +158,47 @@ impl McpServer {
             )));
         }
         Ok(canon)
+    }
+
+    /// Re-resolve an already opened file descriptor and require it to still be
+    /// inside the allowed root. On Linux `/proc/self/fd/N` names the inode the
+    /// descriptor actually refers to, so a symlink swap between the path check
+    /// and the open is detected after the fact (the descriptor, not the path,
+    /// is authoritative). Other platforms fall back to the canonical path
+    /// check and therefore keep a wider race window; this is documented, not
+    /// claimed as equivalent.
+    fn verify_open(&self, path: &Path, file: &std::fs::File) -> Result<(), ToolError> {
+        if let Some(target) = fd_target(file) {
+            if !target.starts_with(&self.allowed_root) {
+                return Err(ToolError::new(format!(
+                    "opened file {} resolves outside allowed root {}",
+                    target.display(),
+                    self.allowed_root.display()
+                )));
+            }
+            return Ok(());
+        }
+        if !path.starts_with(&self.allowed_root) {
+            return Err(ToolError::new(format!(
+                "path outside allowed root {}",
+                self.allowed_root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Read a file inside the allowed root through one descriptor, bounded by
+    /// the save-state limit.
+    fn read_state_bytes(&self, p: &str) -> Result<(PathBuf, Vec<u8>), ToolError> {
+        use std::io::Read;
+        let path = self.check_path(p)?;
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| ToolError::new(format!("cannot open {}: {e}", path.display())))?;
+        self.verify_open(&path, &file)?;
+        let limit = replay3do_core::savestate::MAX_STATE_BYTES + 9;
+        let bytes = read_bounded(&mut file, limit)
+            .map_err(|e| ToolError::new(format!("cannot read {}: {e}", path.display())))?;
+        Ok((path, bytes))
     }
 
     /// Handle one JSON-RPC message. Returns the response, or `None` for
@@ -508,8 +576,8 @@ impl McpServer {
                     .get("path")
                     .and_then(|p| p.as_str())
                     .ok_or_else(|| ToolError::new("load_state requires 'path'"))?;
-                let path = self.check_path(path)?;
-                self.machine.load_state(&path)?;
+                let (path, bytes) = self.read_state_bytes(path)?;
+                self.machine.load_state_bytes(&bytes)?;
                 Ok(text_content(json!({"loaded": path})))
             }
             "read_memory" => {
@@ -1442,6 +1510,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("allowed root"));
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversize_instead_of_truncating() {
+        let mut small = std::io::Cursor::new(vec![7u8; 10]);
+        assert_eq!(read_bounded(&mut small, 10).unwrap(), vec![7u8; 10]);
+        let mut large = std::io::Cursor::new(vec![7u8; 11]);
+        let err = read_bounded(&mut large, 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn save_and_load_state_round_trip_inside_the_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "replay3do-mcp-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(MachineConfig::default()).unwrap();
+        let mut s = McpServer::new(machine, dir.clone(), false);
+        let call = |s: &mut McpServer, name: &str| {
+            s.handle_message(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{"path":"state.bin"}}}))
+                .unwrap()
+        };
+        let saved = call(&mut s, "save_state");
+        assert!(saved.get("result").is_some(), "{saved}");
+        let loaded = call(&mut s, "load_state");
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@ Generated evidence for the license-analyzer-rs runs recorded in
 
 | File | Content |
 |---|---|
-| `baseline.json` | Baseline schema v2: the pinned tool/run metadata plus one entry per known finding with its stable fingerprint and approval state. |
+| `baseline.json` | Baseline schema v3: the pinned tool/run metadata (including `fingerprint_version`) plus one entry per known finding with its logical identity, content fingerprint, package/evidence record and approval state. |
 | `round16-summary.json` | Machine-readable summary of the round-16 `scan` and `dependencies` runs (tool version, commit, counts, blocking diagnostics). Historical. |
 
 Reproduce with `scripts/license-analyze.sh` and the pinned tool described in
@@ -17,11 +17,12 @@ Reproduce with `scripts/license-analyze.sh` and the pinned tool described in
 # report: never fails on findings
 scripts/license-analyze.sh --mode report
 
-# gate: requires the pinned tool/HEAD values and fails on unapproved blockers
+# gate: requires the pinned tool/HEAD values and a verified build manifest
 LICENSE_ANALYZER_EXPECT_HEAD=$(git rev-parse HEAD) \
 LICENSE_ANALYZER_EXPECT_COMMIT=<full analyzer commit> \
 LICENSE_ANALYZER_EXPECT_SHA256=<analyzer binary sha256> \
 LICENSE_ANALYZER_EXPECT_PROFILE=release \
+LICENSE_ANALYZER_MANIFEST=<path>/build-manifest.json \
 scripts/license-analyze.sh --mode gate
 
 # refresh the baseline / show what changed
@@ -43,6 +44,8 @@ keys, approval invalidation, stale metadata, legacy approval migration).
   execution session.
 * The analyzer binary is pinned by version, full git commit, binary SHA-256 and
   build profile; a dirty build is rejected in gate mode.
+* The analyzer binary must match the build-provenance manifest (full commit,
+  clean HEAD before/after, profile, artifact SHA-256 and build stamp).
 * An approval is bound to the finding's fingerprint *and* all recorded content
   (id, severity, disposition, subject, message, detected, location, package
   name/version/origin, license expression, evidence). A changed finding is a

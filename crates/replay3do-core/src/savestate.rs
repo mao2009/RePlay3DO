@@ -446,6 +446,43 @@ mod tests {
             StateError::Corrupt(message) => assert!(message.contains("version 4")),
             other => panic!("unexpected {other}"),
         }
+    fn header_decisions_are_miri_friendly() {
+        // Small, allocation-free inputs: this is the subset that runs under Miri
+        // (the full state tests decode 2 MiB of RAM and are impractical there).
+        assert!(matches!(SaveState::decode(&[]), Err(StateError::BadMagic)));
+        assert!(matches!(
+            SaveState::decode(STATE_MAGIC),
+            Err(StateError::BadMagic)
+        ));
+        let mut bad_version = STATE_MAGIC.to_vec();
+        bad_version.extend_from_slice(&(STATE_VERSION + 1).to_le_bytes());
+        assert!(matches!(
+            SaveState::decode(&bad_version),
+            Err(StateError::BadVersion(_))
+        ));
+        let mut empty_payload = STATE_MAGIC.to_vec();
+        empty_payload.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        assert!(SaveState::decode(&empty_payload).is_err());
+    }
+
+    #[test]
+    fn invalid_magic_is_rejected() {
+        let mut bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        bytes[0] ^= 0xFF;
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::BadMagic), "{err}");
+    }
+
+    #[test]
+    fn unsupported_header_version_is_rejected() {
+        let mut bytes = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        bytes[5..9].copy_from_slice(&(STATE_VERSION + 1).to_le_bytes());
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::BadVersion(_)), "{err}");
     }
 
     #[test]

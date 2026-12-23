@@ -31,6 +31,7 @@ def diagnostic(**overrides):
         "location": {"path": "pkg"},
         "detected": "pkg@1.0.0",
         "rationale": "A missing license field is not a pass.",
+        "identity": "sha256:" + "b" * 64,
         "fingerprint": "sha256:" + "a" * 64,
         "evidence": [
             "package:pkg@1.0.0",
@@ -69,6 +70,7 @@ def report(kind="dependencies", diagnostics=None, session=None, **overrides):
         "status": "COMPLETE",
         "analysis": {
             "kind": kind,
+            "fingerprint_version": 2,
             "repository": "https://example.com/repo",
             "source_head": HEAD,
             "source_prefix": "",
@@ -102,6 +104,12 @@ def write_json(directory, name, doc):
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(doc, handle)
     return path
+
+
+def report_json_with_duplicate_severity():
+    doc = report()
+    text = json.dumps(doc)
+    return text.replace('"severity": "MAJOR"', '"severity": "MAJOR", "severity": "INFO"', 1)
 
 
 def args(mode, baseline, check=None, **overrides):
@@ -152,6 +160,7 @@ class GateTest(unittest.TestCase):
 
     def default_metadata(self):
         return {
+            "fingerprint_version": 2,
             "tool": {
                 "name": "license-analyzer",
                 "version": "0.1.0",
@@ -272,6 +281,135 @@ class GateTest(unittest.TestCase):
         self.assertIn("absence of a contract is not a compliance pass", out)
         self.assertNotIn("PASS", out.splitlines()[-1])
 
+    def build_manifest(self, **overrides):
+        manifest = {
+            "schema_version": "1",
+            "repository": "https://example.com/repo",
+            "git": {
+                "commit": TOOL_COMMIT,
+                "head_before": TOOL_COMMIT,
+                "head_after": TOOL_COMMIT,
+                "dirty_after": False,
+            },
+            "source": {"input_digest": "sha256:" + "d" * 64},
+            "build": {"profile": "release"},
+            "artifact": {
+                "sha256": SHA,
+                "version_stamp": (
+                    f"license-analyzer 0.1.0 (commit {TOOL_COMMIT}, dirty false, "
+                    "profile release)"
+                ),
+            },
+        }
+        for path, value in overrides.items():
+            node = manifest
+            parts = path.split(".")
+            for part in parts[:-1]:
+                node = node[part]
+            node[parts[-1]] = value
+        return write_json(self.dir, "build-manifest.json", manifest)
+
+    def test_build_manifest_is_required_and_validated_in_gate_mode(self):
+        path = self.build_manifest()
+        gate.validate_build_manifest(path, args("gate", self.baseline_path))
+        for bad in (
+            {"artifact.sha256": "sha256:" + "0" * 64},
+            {"git.commit": "e" * 40},
+            {"git.dirty_after": True},
+            {"build.profile": "debug"},
+        ):
+            with self.assertRaises(SystemExit):
+                gate.validate_build_manifest(self.build_manifest(**bad), args("gate", self.baseline_path))
+
+    def test_reports_must_agree_on_identity(self):
+        for field, value in (
+            ("source_head", "f" * 40),
+            ("repository", "https://example.com/other"),
+            ("config_digest", "sha256:" + "e" * 64),
+            ("source_prefix", "sub"),
+            (
+                "tool_build",
+                f"0.1.0 (commit {'e' * 40}, dirty false, profile release)",
+            ),
+        ):
+            doc = report()
+            doc["analysis"][field] = value
+            deps = write_json(self.dir, f"mismatch-{field}.json", doc)
+            with self.assertRaises(SystemExit):
+                self.run_mode("diff", self.load(deps=deps))
+
+    def test_two_reports_cannot_share_a_session(self):
+        doc = report()
+        doc["analysis"]["session"] = "sha256:" + hashlib.sha256(b"scan").hexdigest()
+        deps = write_json(self.dir, "shared-session.json", doc)
+        with self.assertRaises(SystemExit):
+            self.run_mode("diff", self.load(deps=deps))
+
+    def test_report_tool_build_must_match_the_binary(self):
+        with self.assertRaises(SystemExit):
+            self.run_mode(
+                "diff", self.load(), tool_commit="e" * 40
+            )
+
+    def test_duplicate_json_keys_are_rejected_at_any_depth(self):
+        for name, raw in (
+            ("top", '{"a": 1, "a": 2}'),
+            ("nested", '{"outer": {"x": 1, "x": 1}}'),
+            ("severity", report_json_with_duplicate_severity()),
+        ):
+            path = os.path.join(self.dir, f"duplicate-{name}.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(raw)
+            with self.assertRaises(SystemExit):
+                gate.load_json(path)
+
+    def test_identity_with_several_baseline_entries(self):
+        first = diagnostic(location={"path": "pkg", "line": 3})
+        second = diagnostic(location={"path": "pkg", "line": 9}, fingerprint="sha256:" + "c" * 64)
+        entries = [
+            gate.entry_from_finding(gate.finding_from("dependencies", d))
+            for d in (first, second)
+        ]
+        self.write_baseline(entries)
+        deps = write_json(self.dir, "one.json", report(diagnostics=[first]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("RESOLVED", out)
+        self.assertIn("1 resolved", out)
+
+    def test_fingerprint_version_mismatch_is_rejected(self):
+        doc = report()
+        doc["analysis"]["fingerprint_version"] = 1
+        path = write_json(self.dir, "old-version.json", doc)
+        with self.assertRaises(SystemExit):
+            gate.load_report(path, "dependencies")
+
+    def test_relocated_finding_keeps_identity_but_not_approval(self):
+        old = diagnostic(location={"path": "pkg", "line": 3})
+        finding = gate.finding_from("dependencies", old)
+        entry = gate.entry_from_finding(finding, approval="approved")
+        self.write_baseline([entry])
+        moved = diagnostic(
+            location={"path": "pkg", "line": 9}, fingerprint="sha256:" + "c" * 64
+        )
+        deps = write_json(self.dir, "moved.json", report(diagnostics=[moved]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("RELOCATED", out)
+        self.assertIn("approval is NOT carried over", out)
+
+    def test_changed_finding_is_not_reported_as_relocated(self):
+        old = diagnostic()
+        finding = gate.finding_from("dependencies", old)
+        entry = gate.entry_from_finding(finding, approval="approved")
+        self.write_baseline([entry])
+        changed = diagnostic(message="different", fingerprint="sha256:" + "c" * 64)
+        deps = write_json(self.dir, "changed.json", report(diagnostics=[changed]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("CHANGED", out)
+        self.assertNotIn("RELOCATED", out)
+
     def test_baseline_mode_creates_a_missing_baseline(self):
         self.assertFalse(os.path.exists(self.baseline_path))
         code, _ = self.run_mode("baseline", self.load())
@@ -293,7 +431,7 @@ class GateTest(unittest.TestCase):
             "approval": "approved",
         }
         with open(self.baseline_path, "w", encoding="utf-8") as handle:
-            json.dump({"schema": gate.LEGACY_BASELINE_SCHEMA, "entries": [legacy]}, handle)
+            json.dump({"schema": "replay3do-license-baseline/1", "entries": [legacy]}, handle)
         code, out = self.run_mode("baseline", self.load())
         self.assertEqual(code, 0)
         with open(self.baseline_path, encoding="utf-8") as handle:

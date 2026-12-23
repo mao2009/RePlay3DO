@@ -950,6 +950,16 @@ broke early BIOS boot and was rejected. The root cause is still open.
 | `0x82`, `0x83`, `0x8D`, `0x85`, READ_ID persona | unchanged observed data, `LEGAL_REVIEW_PENDING` |
 | CLIO `0x308` mirror | reference-observed hardware behaviour, implemented |
 
+License-analyzer pin (D lane):
+
+| Item | State |
+|---|---|
+| Analyzer | `license-analyzer` 0.1.0, commit `b8ee92c6e52854597c7bc102888edabd04d00bcf` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `3d9855ce611232c7411936cb6e50f5688a1ff1958ee32509576f08ddd4289c32` (release profile, clean tree) |
+| Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
+| Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
+| Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
+
 ### 16.11.7 Round summary
 
 * Agents: 2 investigations launched in parallel (maximum 2 concurrent); 1
@@ -999,5 +1009,47 @@ legal decision.
 
 Independent review of this branch's delta is pending. The C lane status is
 `PARTIAL / CHECKPOINT`; no game boot is claimed.
+
+* The gate validates the report JSON strictly and rejects unknown
+  severity/disposition as a format error.
+* Reports are bound to their command kind, repository, source HEAD/prefix,
+  configuration digest, tool build and session; mixing reports is rejected.
+* The tool is pinned by full commit, binary SHA-256 and profile; a dirty build
+  is rejected in gate mode.
+* Approvals are bound to the finding fingerprint and all recorded content;
+  changed findings lose the approval.
+* The contract check runs when a contract exists, and its absence is a gate
+  failure, not a pass.
+* Upstream, build provenance is rebuilt on HEAD changes, license carriers are
+  classified as documents (structured license documents included, explicit
+  `license-file` honored), and ledger error classes are preserved.
+
+Fuzzing: `savestate_decode` ran 220,549,487 executions in 901 s without a
+crash (peak RSS 587 MB, 29 edges covered). Coverage is limited by the
+magic/version header; corpus seeding is follow-up work.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** No blocker was
+exempted, no license was changed, and no approval was granted.
+
+## 16.11 Round 20: fingerprint identity, build provenance and gate hardening
+
+Round 20 continues from PR #8 with the analyzer pinned at
+`b8ee92c6e52854597c7bc102888edabd04d00bcf` (release, binary SHA-256
+`3d9855ce611232c7411936cb6e50f5688a1ff1958ee32509576f08ddd4289c32`).
+
+- Fingerprint encoding v2 is domain-separated and length-prefixed; diagnostics
+  expose `identity` separately from the content `fingerprint`, and
+  `analysis.fingerprint_version` is part of the report identity. Baseline
+  schema v3 binds approvals to the full content record; legacy approvals are
+  never migrated.
+- The formal gate requires a build-provenance manifest (commit, clean
+  HEAD before/after, source and Cargo.lock digests, toolchain, target triple,
+  profile/features/command, artifact SHA-256, build stamp).
+- The gate diff classifies added / resolved / changed / relocated / unchanged
+  and reports invalidated approvals.
+- Measured state is unchanged: 22 findings, 7 blocking LIC024, **FAILED (8)**
+  (including the missing contract check), 0 added / 0 resolved / 0 changed /
+  0 relocated, no exemptions. `cargo deny check licenses` still fails on the
+  same first-party crates.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**

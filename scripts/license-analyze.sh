@@ -18,6 +18,7 @@
 #   LICENSE_ANALYZER_EXPECT_SHA256   sha256 of the analyzer binary
 #   LICENSE_ANALYZER_EXPECT_PROFILE  build profile (e.g. release)
 #   LICENSE_ANALYZER_EXPECT_HEAD     full git SHA of this repository
+#   LICENSE_ANALYZER_MANIFEST       build-provenance manifest of the binary
 #
 # Usage: scripts/license-analyze.sh [--mode report|gate|baseline|diff] [outdir]
 set -euo pipefail
@@ -117,6 +118,7 @@ GATE_ARGS=(
   --expect-tool-commit "${LICENSE_ANALYZER_EXPECT_COMMIT:-}"
   --expect-tool-sha256 "${LICENSE_ANALYZER_EXPECT_SHA256:-}"
   --expect-tool-profile "${LICENSE_ANALYZER_EXPECT_PROFILE:-}"
+  --build-manifest "${LICENSE_ANALYZER_MANIFEST:-}"
 )
 python3 scripts/license_gate.py "${GATE_ARGS[@]}" ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}
 

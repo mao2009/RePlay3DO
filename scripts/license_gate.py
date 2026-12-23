@@ -29,8 +29,12 @@ import sys
 from collections import Counter
 from dataclasses import dataclass
 
-BASELINE_SCHEMA = "replay3do-license-baseline/2"
-LEGACY_BASELINE_SCHEMA = "replay3do-license-baseline/1"
+BASELINE_SCHEMA = "replay3do-license-baseline/3"
+LEGACY_BASELINE_SCHEMAS = {
+    "replay3do-license-baseline/1",
+    "replay3do-license-baseline/2",
+}
+PINNED_FINGERPRINT_VERSION = 2
 
 SEVERITIES = ["INFO", "MINOR", "MEDIUM", "MAJOR", "CRITICAL"]
 DISPOSITIONS = ["MERGE_BLOCKER", "FOLLOW_UP", "OPTIONAL"]
@@ -77,6 +81,7 @@ DIAGNOSTIC_REQUIRED = [
     "location",
     "detected",
     "rationale",
+    "identity",
     "fingerprint",
 ]
 DIAGNOSTIC_OPTIONAL = [
@@ -141,6 +146,17 @@ def is_str_list(value):
     return isinstance(value, list) and all(is_str(item) for item in value)
 
 
+def _reject_duplicate_keys(pairs):
+    """object_pairs_hook: a duplicate key is an ambiguous document, not a
+    last-one-wins value. This applies to every nested object."""
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            die(f"duplicate JSON key {key!r}")
+        seen[key] = value
+    return seen
+
+
 def load_json(path, missing_ok=False):
     try:
         with open(path, "rb") as handle:
@@ -152,9 +168,11 @@ def load_json(path, missing_ok=False):
     except OSError as exc:
         die(f"{path}: cannot be read: {exc}")
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
         die(f"{path}: not valid JSON: {exc}")
+    except UnicodeDecodeError as exc:
+        die(f"{path}: not valid UTF-8 JSON: {exc}")
 
 
 # --------------------------------------------------------------------------
@@ -197,12 +215,13 @@ def validate_diagnostic(path, index, diagnostic):
         f"{where}: unknown disposition {diagnostic['disposition']!r} "
         f"(known: {DISPOSITIONS})",
     )
-    for key in ("title", "message", "detected", "rationale", "fingerprint"):
+    for key in ("title", "message", "detected", "rationale", "identity", "fingerprint"):
         expect(is_str(diagnostic[key]), f"{where}: {key} is not a string")
-    expect(
-        FINGERPRINT.fullmatch(diagnostic["fingerprint"]),
-        f"{where}: fingerprint {diagnostic['fingerprint']!r} is not sha256:<64 hex>",
-    )
+    for key in ("identity", "fingerprint"):
+        expect(
+            FINGERPRINT.fullmatch(diagnostic[key]),
+            f"{where}: {key} {diagnostic[key]!r} is not sha256:<64 hex>",
+        )
     validate_location(where, diagnostic["location"])
     for key in DIAGNOSTIC_OPTIONAL:
         if key in diagnostic:
@@ -337,6 +356,7 @@ def validate_analysis(path, analysis, expected_kind):
         "source_prefix",
         "config_digest",
         "input_digest",
+        "fingerprint_version",
         "tool_build",
         "session",
     }
@@ -359,9 +379,74 @@ def validate_analysis(path, analysis, expected_kind):
         is_str(analysis.get("session")) and FINGERPRINT.fullmatch(analysis["session"]),
         f"{path}: analysis.session is not a sha256 digest",
     )
+    expect(
+        analysis.get("fingerprint_version") == PINNED_FINGERPRINT_VERSION,
+        f"{path}: fingerprint_version {analysis.get('fingerprint_version')!r} is not the "
+        f"pinned {PINNED_FINGERPRINT_VERSION}",
+    )
     for key in ("repository", "source_head", "source_prefix", "config_digest", "input_digest"):
         if key in analysis:
             expect(is_str(analysis[key]), f"{path}: analysis.{key} is not a string")
+
+
+def validate_build_manifest(path, args):
+    """The formal gate accepts only an artifact with a verified provenance
+    manifest (see license-analyzer-rs scripts/build-provenance.py)."""
+    doc = load_json(path)
+    expect(isinstance(doc, dict), f"{path}: build manifest is not an object")
+    expect(
+        doc.get("schema_version") == "1",
+        f"{path}: unsupported build manifest schema {doc.get('schema_version')!r}",
+    )
+    git = doc.get("git")
+    source = doc.get("source")
+    build = doc.get("build")
+    artifact = doc.get("artifact")
+    for name, value in (("git", git), ("source", source), ("build", build), ("artifact", artifact)):
+        expect(isinstance(value, dict), f"{path}: build manifest has no {name} object")
+    commit = git.get("commit")
+    expect(
+        is_str(commit) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit),
+        f"{path}: build manifest commit is not a full SHA",
+    )
+    expect(
+        git.get("head_before", "").lower() == commit.lower()
+        and git.get("head_after", "").lower() == commit.lower(),
+        f"{path}: HEAD moved during the recorded build",
+    )
+    expect(git.get("dirty_after") is False, f"{path}: the recorded build was dirty")
+    stamp = artifact.get("version_stamp")
+    expect(is_str(stamp), f"{path}: the artifact has no build stamp")
+    match = TOOL_STAMP.search(stamp)
+    expect(match is not None, f"{path}: unreadable artifact build stamp {stamp!r}")
+    expect(
+        match.group("commit").lower() == commit.lower(),
+        f"{path}: the artifact stamp commit is not the manifest commit",
+    )
+    expect(match.group("dirty") == "false", f"{path}: the artifact stamp is dirty")
+    if args.tool_commit:
+        expect(
+            commit.lower() == args.tool_commit.lower(),
+            f"{path}: manifest commit {commit} is not the binary commit {args.tool_commit}",
+        )
+    if args.tool_profile:
+        expect(
+            build.get("profile") == args.tool_profile,
+            f"{path}: manifest profile {build.get('profile')!r} is not {args.tool_profile!r}",
+        )
+        expect(
+            match.group("profile") == args.tool_profile,
+            f"{path}: artifact profile is not {args.tool_profile!r}",
+        )
+    if args.tool_sha256:
+        expect(
+            artifact.get("sha256", "").removeprefix("sha256:").lower()
+            == args.tool_sha256.removeprefix("sha256:").lower(),
+            f"{path}: manifest artifact SHA-256 is not the binary's",
+        )
+    # The manifest repository is the analyzer's own source repository, not the
+    # analyzed project; it is recorded in the manifest but not compared here.
+    return doc
 
 
 @dataclass(frozen=True)
@@ -455,6 +540,7 @@ def license_expression(diagnostic):
 class Finding:
     report: str
     id: str
+    identity: str
     fingerprint: str
     severity: str
     disposition: str
@@ -482,6 +568,7 @@ def finding_from(report_kind, diagnostic):
     return Finding(
         report=report_kind,
         id=diagnostic["id"],
+        identity=diagnostic["identity"],
         fingerprint=diagnostic["fingerprint"],
         severity=diagnostic["severity"],
         disposition=diagnostic["disposition"],
@@ -518,6 +605,7 @@ ENTRY_REQUIRED = [
     "key",
     "report",
     "id",
+    "identity",
     "fingerprint",
     "severity",
     "disposition",
@@ -539,6 +627,7 @@ def entry_from_finding(finding, reason="Triage pending", approval="pending"):
         "key": finding.key,
         "report": finding.report,
         "id": finding.id,
+        "identity": finding.identity,
         "fingerprint": finding.fingerprint,
         "severity": finding.severity,
         "disposition": finding.disposition,
@@ -579,6 +668,10 @@ def validate_baseline_entry(path, entry):
     expect(is_str(entry["key"]) and entry["key"], f"{path}: entry key is empty")
     expect(entry["report"] in KINDS, f"{path}: entry {entry['key']} has unknown report kind")
     expect(is_str(entry["id"]), f"{path}: entry {entry['key']} has no id")
+    expect(
+        is_str(entry["identity"]) and FINGERPRINT.fullmatch(entry["identity"]),
+        f"{path}: entry {entry['key']} has an invalid identity",
+    )
     expect(
         is_str(entry["fingerprint"]) and FINGERPRINT.fullmatch(entry["fingerprint"]),
         f"{path}: entry {entry['key']} has an invalid fingerprint",
@@ -622,7 +715,7 @@ def load_baseline(path):
         return empty_baseline()
     expect(isinstance(doc, dict), f"{path}: baseline is not an object")
     schema = doc.get("schema")
-    if schema == LEGACY_BASELINE_SCHEMA:
+    if schema in LEGACY_BASELINE_SCHEMAS:
         entries = doc.get("entries")
         expect(isinstance(entries, list), f"{path}: entries is not a list")
         legacy = []
@@ -636,10 +729,15 @@ def load_baseline(path):
                 f"{path}: entry {entry.get('key')} has an invalid approval state",
             )
             legacy.append(entry)
-        return {"schema": LEGACY_BASELINE_SCHEMA, "metadata": None, "entries": legacy}
+        return {"schema": schema, "metadata": None, "entries": legacy}
     expect(schema == BASELINE_SCHEMA, f"{path}: unsupported baseline schema {schema!r}")
     metadata = doc.get("metadata")
     expect(isinstance(metadata, dict), f"{path}: baseline metadata is missing")
+    expect(
+        metadata.get("fingerprint_version") == PINNED_FINGERPRINT_VERSION,
+        f"{path}: baseline fingerprint_version {metadata.get('fingerprint_version')!r} is not "
+        f"the pinned {PINNED_FINGERPRINT_VERSION}",
+    )
     for key in ("tool", "source"):
         expect(isinstance(metadata.get(key), dict), f"{path}: metadata.{key} is missing")
     expect(
@@ -686,6 +784,11 @@ def tool_identity(reports, args):
             f"found {len(entries)}",
         )
         version = entries[0].get("version") or ""
+        expect(
+            report.analysis.get("tool_build") == version,
+            f"{report.path}: analysis.tool_build {report.analysis.get('tool_build')!r} does not "
+            f"match the tool evidence {version!r}",
+        )
         match = TOOL_STAMP.search(version)
         expect(match, f"{report.path}: tool build stamp is unreadable: {version!r}")
         stamps.append(
@@ -791,6 +894,7 @@ def normalize_repository(repo):
 
 def metadata(identity, tool, reports):
     return {
+        "fingerprint_version": PINNED_FINGERPRINT_VERSION,
         "tool": {
             "name": "license-analyzer",
             "version": reports[0].doc["tool_version"],
@@ -851,6 +955,11 @@ def check_metadata(baseline_path, recorded, current, args, require):
         if old != new:
             problems.append(f"{label}: baseline {old!r} != current {new!r}")
 
+    compare(
+        "fingerprint_version",
+        recorded.get("fingerprint_version"),
+        current["fingerprint_version"],
+    )
     tool = recorded.get("tool", {})
     compare("tool.version", tool.get("version"), current["tool"]["version"])
     compare("tool.schema_version", tool.get("schema_version"), current["tool"]["schema_version"])
@@ -887,6 +996,32 @@ def print_findings(found):
         f"license-gate: {len(found)} findings, {len(blocking)} blocking "
         f"({', '.join(f'{key}x{value}' for key, value in sorted(by_id.items()))})"
     )
+
+
+def content_without_position(entry):
+    """Entry content with the line numbers removed, for relocation detection."""
+    content = {
+        key: value for key, value in entry.items() if key not in ("key", "fingerprint")
+    }
+    location = dict(content.get("location") or {})
+    location.pop("line", None)
+    location.pop("end_line", None)
+    content["location"] = location
+    return content
+
+
+def is_relocation(entry, finding):
+    """Same logical finding, same content, only the line numbers moved."""
+    expected = entry_from_finding(
+        finding, entry.get("reason", ""), entry.get("approval", "")
+    )
+    old_location = entry.get("location") or {}
+    new_location = json.loads(finding.location)
+    moved = (old_location.get("line"), old_location.get("end_line")) != (
+        new_location.get("line"),
+        new_location.get("end_line"),
+    )
+    return moved and content_without_position(entry) == content_without_position(expected)
 
 
 def run(args, reports):
@@ -942,22 +1077,60 @@ def run(args, reports):
         return 0
 
     if args.mode == "diff":
-        current_by_key = {finding.key: finding for finding in found}
-        added = [finding for finding in found if finding.key not in known]
-        resolved = [entry for entry in baseline["entries"] if entry["key"] not in current_by_key]
-        changed = []
-        by_subject = {(entry.get("report"), entry.get("id"), entry.get("subject")): entry
-                      for entry in baseline["entries"]}
-        for finding in found:
-            old = by_subject.get((finding.report, finding.id, finding.subject))
-            if old is not None and old["key"] != finding.key:
-                changed.append((old, finding))
-        for finding in added:
+        if baseline["metadata"] is None:
             print(
-                f"ADDED    {finding.severity:8} {finding.key}  {finding.message}"
+                "NOTE     legacy baseline without identity/fingerprint version; "
+                "run --mode baseline to migrate (approvals are not carried over)"
             )
+        # An identity may legitimately have several entries (same rule and
+        # subject at different lines). Match exact fingerprints first, then
+        # relocation candidates; every entry is consumed at most once.
+        by_identity = {}
+        for entry in baseline["entries"]:
+            by_identity.setdefault(
+                (entry.get("report"), entry.get("identity")), []
+            ).append(entry)
+        consumed = set()
+        added = []
+        changed = []
+        relocated = []
+        unchanged = 0
+        for finding in found:
+            candidates = [
+                entry
+                for entry in by_identity.get((finding.report, finding.identity), [])
+                if entry["key"] not in consumed
+            ]
+            exact = next(
+                (e for e in candidates if e.get("fingerprint") == finding.fingerprint),
+                None,
+            )
+            if exact is not None:
+                consumed.add(exact["key"])
+                unchanged += 1
+                continue
+            candidate = next((e for e in candidates if is_relocation(e, finding)), None)
+            if candidate is not None:
+                consumed.add(candidate["key"])
+                relocated.append((candidate, finding))
+                continue
+            if candidates:
+                consumed.add(candidates[0]["key"])
+                changed.append((candidates[0], finding))
+            else:
+                added.append(finding)
+        resolved = [entry for entry in baseline["entries"] if entry["key"] not in consumed]
+        for finding in added:
+            print(f"ADDED    {finding.severity:8} {finding.key}  {finding.message}")
         for entry in resolved:
             print(f"RESOLVED {entry.get('severity', '?'):8} {entry['key']}")
+        for old, new in relocated:
+            print(
+                f"RELOCATED {new.key}: line {(old.get('location') or {}).get('line')} -> "
+                f"{json.loads(new.location).get('line')}"
+            )
+            if old.get("approval") == "approved":
+                print("         approval is NOT carried over to the relocated finding")
         for old, new in changed:
             print(
                 f"CHANGED  {new.key}: {old.get('severity')}/{old.get('disposition')} "
@@ -968,7 +1141,7 @@ def run(args, reports):
         check_metadata(args.baseline, baseline["metadata"], current_metadata, args, require=False)
         print(
             f"license-gate: {len(added)} added, {len(resolved)} resolved, "
-            f"{len(changed)} changed"
+            f"{len(changed)} changed, {len(relocated)} relocated, {unchanged} unchanged"
         )
         return 0
 
@@ -1042,6 +1215,7 @@ def main():
     parser.add_argument("--tool-dirty")
     parser.add_argument("--tool-profile")
     parser.add_argument("--tool-sha256")
+    parser.add_argument("--build-manifest")
     parser.add_argument("--expect-head")
     parser.add_argument("--expect-tool-commit")
     parser.add_argument("--expect-tool-sha256")
@@ -1067,6 +1241,7 @@ def main():
                 ("--tool-sha256", args.tool_sha256),
                 ("--tool-profile", args.tool_profile),
                 ("--head", args.head),
+                ("--build-manifest", args.build_manifest),
             )
             if not value
         ]
@@ -1091,6 +1266,8 @@ def main():
             args.tool_dirty == "false",
             f"the analyzing binary was built from a dirty tree ({args.tool_dirty})",
         )
+    if args.build_manifest:
+        validate_build_manifest(args.build_manifest, args)
     return run(args, reports)
 
 
