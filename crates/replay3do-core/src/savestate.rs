@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 5;
+pub const STATE_VERSION: u32 = 6;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 

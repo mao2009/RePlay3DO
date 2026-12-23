@@ -402,13 +402,11 @@ pub struct Cdrom {
     /// Last interrupt cause observed, to avoid logging an unchanged level.
     #[serde(skip)]
     last_interrupt_cause: u32,
-    /// CPU cycles since power-on, advanced by the bus. Runtime only: the
-    /// pacing phase is not part of a save state (it restarts on load).
-    #[serde(skip)]
+    /// CPU cycles since power-on, advanced by the bus. Persisted since v6 so
+    /// a restored CD keeps its sector pacing phase.
     pub clock: u64,
     /// CPU cycle at which the next sector of the active READ may be loaded.
-    /// Runtime only, like `clock`.
-    #[serde(skip)]
+    /// Persisted since v6, like `clock`.
     next_sector_cycle: u64,
 }
 
@@ -521,6 +519,15 @@ impl Cdrom {
         }
         if self.status & !0x1F != 0 {
             return Err(format!("status {:#04x} has undefined bits", self.status));
+        }
+        // v6 persists the pacing phase. A valid deadline is never more than
+        // one sector period ahead of the clock (the fetch rule takes the max
+        // of the old deadline and the clock before adding one period).
+        if self.next_sector_cycle > self.clock.saturating_add(SECTOR_CYCLES_2X) {
+            return Err(format!(
+                "pacing deadline {} is more than one sector period ahead of clock {}",
+                self.next_sector_cycle, self.clock
+            ));
         }
         Ok(())
     }
@@ -2049,6 +2056,35 @@ mod tests {
         assert!(!cd.has_data(), "idle time must not bank a second credit");
         cd.tick(SECTOR_CYCLES_2X as u32);
         assert!(cd.has_data());
+    }
+
+    #[test]
+    fn pacing_phase_survives_a_state_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 100));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 4]);
+        cd.tick(SECTOR_CYCLES_2X as u32 * 3);
+        let _ = cd.read_data_byte(&mut media);
+        assert_eq!(cd.validate_state(), Ok(()));
+        let encoded = postcard::to_allocvec(&cd).unwrap();
+        let restored: Cdrom = postcard::from_bytes(&encoded).unwrap();
+        assert_eq!(restored.clock, cd.clock, "CD clock is part of v6");
+        assert_eq!(
+            restored.next_sector_cycle, cd.next_sector_cycle,
+            "pacing deadline is part of v6"
+        );
+        assert_eq!(restored.pending_sectors, cd.pending_sectors);
+    }
+
+    #[test]
+    fn an_impossible_pacing_deadline_is_rejected() {
+        let mut cd = Cdrom::new();
+        cd.clock = 10;
+        cd.next_sector_cycle = 10 + SECTOR_CYCLES_2X + 1;
+        assert!(cd.validate_state().is_err());
+        cd.next_sector_cycle = 10 + SECTOR_CYCLES_2X;
+        assert_eq!(cd.validate_state(), Ok(()));
     }
 
     #[test]

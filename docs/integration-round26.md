@@ -66,8 +66,10 @@ not deleted or skipped.
 | `cargo fmt --all -- --check` | pass |
 | `cargo check --workspace` | pass |
 | `cargo clippy --workspace --all-targets` | pass (warnings only, all pre-existing) |
-| `cargo test --workspace` | **540 passed, 0 failed** |
+| `cargo test --workspace` | **540 passed, 0 failed** (before the v6 change); `cargo test -p replay3do-core` 203 passed after it |
 | `cargo build --release -p replay3do-cli` | pass |
+| `cargo deny check` | advisories/bans/sources ok; **licenses FAILED** (first-party crates, unchanged; `MIT_ADOPTION_PENDING_LEGAL_REVIEW`) |
+| MCP smoke | `initialize` + `tools/list` over stdio returned valid JSON-RPC results |
 
 Previous lane results (e.g. 527 PASS) were not reused.
 
@@ -123,7 +125,9 @@ as evidence, not as a fix.
 
 - Root cause of the `r1` difference before `0x32824` (task/message state).
 - VCNT timing model at the wrap boundary.
-- SaveState v6 contract (CD pacing phase, DMA progress, interrupt/FIQ state).
+- SaveState v6 contract (CD pacing phase, DMA progress, interrupt/FIQ state):
+  contract written in `docs/savestate-v6.md`; CD pacing phase is persisted
+  (`STATE_VERSION = 6`), AudioFIQ pending is rejected rather than saved.
 - `main` history reconciliation (Owner decision).
 - Performance regression versus `8fd6bde` (kept as backlog; not a merge
   blocker for this round).
