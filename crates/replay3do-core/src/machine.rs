@@ -93,6 +93,10 @@ pub struct Performance {
     pub cpu_undefined: u64,
     /// Coprocessor instructions (the ARM60 has no coprocessors).
     pub cpu_coprocessor: u64,
+    /// Exception deliveries since reset (SWI/IRQ/FIQ diagnostics).
+    pub cpu_swi: u64,
+    pub cpu_irq: u64,
+    pub cpu_fiq: u64,
     pub arm_clock_hz: u64,
     pub cycles_per_frame: u64,
     pub dsp_instructions: u64,
@@ -468,6 +472,9 @@ impl Machine {
             cpu_instructions: self.cpu.stats.instructions,
             cpu_undefined: self.cpu.stats.undefined,
             cpu_coprocessor: self.cpu.stats.coprocessor,
+            cpu_swi: self.cpu.exceptions.swi,
+            cpu_irq: self.cpu.exceptions.irq,
+            cpu_fiq: self.cpu.exceptions.fiq,
             arm_clock_hz: ARM_CLOCK_HZ,
             cycles_per_frame: CYCLES_PER_FRAME,
             dsp_instructions: self.bus.clio.dsp.stats.instructions,

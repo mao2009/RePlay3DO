@@ -115,6 +115,19 @@ pub struct CpuStats {
     pub branch_exchanges: u64,
 }
 
+/// Exception deliveries since reset. Diagnostics only: the counters are not
+/// part of the save state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExceptionCounts {
+    pub reset: u64,
+    pub undefined: u64,
+    pub swi: u64,
+    pub prefetch_abort: u64,
+    pub data_abort: u64,
+    pub irq: u64,
+    pub fiq: u64,
+}
+
 /// Result of a single [`Arm60::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepResult {
@@ -140,6 +153,8 @@ pub struct Arm60 {
     pub fiq_line: bool,
     pub stats: CpuStats,
     #[serde(skip)]
+    pub exceptions: ExceptionCounts,
+    #[serde(skip)]
     branched: bool,
     #[serde(skip)]
     pub last_pc: u32,
@@ -162,6 +177,7 @@ impl Default for Arm60 {
             irq_line: false,
             fiq_line: false,
             stats: CpuStats::default(),
+            exceptions: ExceptionCounts::default(),
             branched: false,
             last_pc: 0,
         };
@@ -192,6 +208,8 @@ impl Arm60 {
         self.irq_line = false;
         self.fiq_line = false;
         self.stats = CpuStats::default();
+        self.exceptions = ExceptionCounts::default();
+        self.exceptions.reset = 1;
         self.branched = false;
         self.last_pc = 0;
     }
@@ -398,6 +416,7 @@ impl Arm60 {
     /// instruction with `SUBS PC, LR, #4`. The ARM60 has no fault address
     /// register, so the handler recovers the address from the instruction.
     pub fn take_prefetch_abort(&mut self) {
+        self.exceptions.prefetch_abort += 1;
         self.enter_exception(VECTOR_PREFETCH_ABORT, Mode::Abort, 4);
     }
 
@@ -408,6 +427,7 @@ impl Arm60 {
     /// next instruction in the pipeline), so a handler that retries the access
     /// returns with `SUBS PC, LR, #8`.
     pub fn take_data_abort(&mut self) {
+        self.exceptions.data_abort += 1;
         self.enter_exception(VECTOR_DATA_ABORT, Mode::Abort, 8);
     }
 
@@ -415,6 +435,7 @@ impl Arm60 {
     fn take_undefined(&mut self, insn: u32) {
         self.stats.undefined += 1;
         self.stats.last_undefined = insn;
+        self.exceptions.undefined += 1;
         self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4);
     }
 
@@ -424,12 +445,14 @@ impl Arm60 {
             return StepResult::Halted;
         }
         if self.fiq_line && !self.flag(FLAG_F) {
+            self.exceptions.fiq += 1;
             self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4);
             self.cycles += 4;
             bus.tick(4);
             return StepResult::Executed;
         }
         if self.irq_line && !self.flag(FLAG_I) {
+            self.exceptions.irq += 1;
             self.enter_exception(VECTOR_IRQ, Mode::Irq, 4);
             self.cycles += 4;
             bus.tick(4);
@@ -530,6 +553,7 @@ impl Arm60 {
             }
             _ => {
                 if insn & 0x0F00_0000 == 0x0F00_0000 {
+                    self.exceptions.swi += 1;
                     self.enter_exception(VECTOR_SWI, Mode::Supervisor, 4);
                 } else {
                     // Coprocessor space: CDP, MCR, MRC, LDC and STC. The ARM60
