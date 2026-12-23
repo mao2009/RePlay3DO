@@ -562,6 +562,13 @@ impl Cdrom {
             };
         }
         if !self.selected_window_active(offset) {
+            // Unpopulated XBUS slots float the poll condition bits high in
+            // the reference model (legacy no-device behaviour): status and
+            // data valid read as set.  Portfolio probes a slot by waiting
+            // for the status bit, so returning zero here stalls the scan.
+            if (0x540..0x580).contains(&offset) {
+                return POLL_RESPONSE | POLL_DATA;
+            }
             return 0;
         }
         match offset {
@@ -792,6 +799,26 @@ impl Cdrom {
                 let last = self.last_status.unwrap_or_else(|| self.drive_status());
                 self.push_response(&[0x82, last]);
             }
+            0x02 => {
+                // SPIN_UP: the reference sets SPIN_UP and READY and answers
+                // with a tagged status without payload (`[0x02, status]`).
+                // The drive status already carries SPIN_UP while a disc is
+                // present.
+                self.command_name = "SPIN_UP".into();
+                if self.disc_present {
+                    self.push_response(&[0x02, self.drive_status()]);
+                } else {
+                    self.status |= STATUS_ERROR;
+                    self.push_response(&[0x02, self.drive_status()]);
+                }
+            }
+            0x09 => {
+                // MODE_SET: the reference validates a mode page first.  This
+                // core has no speed/sector-size model, so it acknowledges the
+                // command without applying parameters.
+                self.command_name = "MODE_SET".into();
+                self.push_response(&[0x09, self.drive_status()]);
+            }
             0x10 => {
                 self.command_name = "READ".into();
                 let lba = msf_to_lba(packet[1], packet[2], packet[3]);
@@ -840,6 +867,21 @@ impl Cdrom {
                 self.command_name = "GET_LAST_STATUS".into();
                 let last = self.last_status.unwrap_or_else(|| self.drive_status());
                 self.push_response(&[0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, last]);
+            }
+            0x85 => {
+                // READ_CAPACITY: [0x85, 0, total M, S, F, 0, 0, status].
+                self.command_name = "READ_CAPACITY".into();
+                if self.tray_open || !self.disc_present {
+                    self.status |= STATUS_ERROR;
+                    self.push_response(&[0x85, self.drive_status()]);
+                } else {
+                    let total = self.disc_leadout.saturating_add(150);
+                    let m = (total / 4500) as u8;
+                    let s = ((total % 4500) / 75) as u8;
+                    let f = (total % 75) as u8;
+                    self.push_response(&[0x85, 0, m, s, f, 0, 0,
+                                         self.drive_status()]);
+                }
             }
             0x83 => {
                 // READ_ID (`0x83`): command packet is the 7-byte envelope
@@ -914,9 +956,13 @@ impl Cdrom {
                 ]);
             }
             other => {
+                // The reference answers unsupported commands with a tagged
+                // error status instead of silence; a silent FIFO makes the
+                // guest wait forever for the response-ready condition.
                 self.command_name = format!("UNKNOWN {other:#04x}");
                 self.stats.unsupported_commands += 1;
                 self.status |= STATUS_ERROR;
+                self.push_response(&[other, self.drive_status()]);
             }
         }
         // Record this command's outcome for the `0x82` query. The two query
@@ -1038,6 +1084,32 @@ mod tests {
     }
 
     #[test]
+    fn spin_up_replies_with_tagged_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x02, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.read_status_byte(), 0x02);
+        assert_eq!(cd.read_status_byte(), RESPONSE_END as u32);
+    }
+
+    #[test]
+    fn read_capacity_reports_the_disc_msf() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        while cd.read(0x540, &mut media) & POLL_RESPONSE != 0 {
+            let _ = cd.read(0x580, &mut media);
+        }
+        send(&mut cd, &mut media, [0x85, 0, 0, 0, 0, 0, 0]);
+        let reply: Vec<u32> = (0..8).map(|_| cd.read(0x580, &mut media)).collect();
+        assert_eq!(reply[0], 0x85);
+        assert_eq!(reply[1], 0);
+        assert_eq!(reply[7], cd.drive_status() as u32);
+    }
+
+    #[test]
     fn read_packet_returns_the_addressed_sector() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
@@ -1081,13 +1153,17 @@ mod tests {
     }
 
     #[test]
-    fn unknown_command_is_counted_not_answered() {
+    fn unknown_command_is_counted_and_answered_with_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso(dir.path()));
         let mut cd = Cdrom::new();
         send(&mut cd, &mut media, [0x7F, 0, 0, 0, 0, 0, 0]);
         assert_eq!(cd.stats.unsupported_commands, 1);
-        assert_eq!(cd.queued_status(), 0);
+        // The reference answers with a tagged error status so the guest does
+        // not wait forever for the response-ready condition.
+        assert_eq!(cd.queued_status(), 2);
+        assert_eq!(cd.read_status_byte(), 0x7F);
+        assert!(cd.read_status_byte() & DRIVE_STATUS_ERROR as u32 != 0);
         assert!(cd.status & STATUS_ERROR != 0);
     }
 
