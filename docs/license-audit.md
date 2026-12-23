@@ -653,3 +653,51 @@ numbers in earlier sections are historical and are not renumbered here.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** MIT legal
 eligibility is not resolved by this round.
+
+## 16.7 Round 15 re-verification and remediation
+
+Round 15 works from `c4c1e2b` (round-14 end `5d26942` plus the ZMD and PC-trace
+fixes) on branch `mao2009/bullhead-r15`. Facts below were measured in this
+round; the earlier sections are kept unchanged.
+
+### 16.7.1 Dependency and advisory state (measured)
+
+| Item | Before | After | Evidence |
+|---|---|---|---|
+| `zmd-core` | 0.1.0 | 0.2.0 (crates.io, MIT, MSRV 1.88) | `Cargo.lock`; `cargo tree -p zmd-core` |
+| `zip` (via zmd-core) | 2.6.1 | 9.7.3 | `cargo tree -i zip` |
+| `RUSTSEC-2026-0548` (zip stream/local-header mismatch) | applicable | no longer in the tree (`zip 9.7.3` is outside the affected range) | `cargo deny check advisories` |
+| Save-state codec | `bincode` 1.3.3 | `postcard` 1.2.0 (MIT OR Apache-2.0) | `crates/replay3do-core/src/savestate.rs` |
+| `RUSTSEC-2025-0141` (bincode unmaintained) | applicable | no longer in the tree | `cargo tree -i bincode` fails; `cargo deny check advisories` |
+
+`STATE_VERSION` is now 4 because the save-state payload encoding changed.
+`cargo deny check` at this round reports `advisories ok, bans ok, sources ok`;
+`licenses` still fails only for the eleven first-party crates that have no
+`license` field, which is the Owner decision LA-01, not a third-party license
+conflict. The ZMD MODE1/2048 cooked-sector offset remains covered by a unit
+test against `zmd-core` 0.2.0, and a new two-media test covers archive disc
+selection.
+
+### 16.7.2 Re-derivation work (measured)
+
+These changes reduce reference-derived *expression*; they are not a legal
+clean-room claim and do not by themselves change the verdict.
+
+| Item | Change | What remains observed / interoperability data |
+|---|---|---|
+| DSP shifter | Selector decoded by rule (low nibble selects the op, bit 4 only changes right-shift fill) instead of a case-for-case table | Numeric shift amounts per selector position |
+| DSP CLIP | Saturation direction derived from two's-complement overflow; `CLIP_POSITIVE` built from `i16::MAX` plus a documented guard | Guard nibble `0xF000` |
+| DSP feedback | Composed from high-bit mask, sign relocation and guard nibble | Bit-16 / guard-nibble layout |
+| DSP ALU | Codes decoded into an `AluOp` with shared add/sub flag helpers | Code-to-operation assignment, MUX selection, operand order |
+| CLIO CSTAT | Fields applied one rule at a time (write-0-to-clear status, hardware-owned watchdog, command bits, DIPIR latch) instead of one mask expression | The field rules themselves (observed register behaviour) |
+| MADAM line-width table | Re-derived from the modulo display geometry | Values that the derivation does not determine |
+
+The DSP and CLIO changes are behaviour-preserving against the existing tests
+(363 workspace tests pass; the CLIO change was additionally checked against the
+old expression for all 65,536 old/written byte pairs).
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Legal eligibility
+is not resolved by this round; the remaining technical items are the DSP
+tag/MUX/multiplier encodings, the CLIP guard and feedback layout, the ROM wait
+figure, the CD fixed response bytes, the READ_ID persona and the MADAM table
+entries that could not be derived.
