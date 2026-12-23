@@ -318,8 +318,53 @@ fn facing_selected(flags: u32, det_positive: bool) -> bool {
     }
 }
 
+/// Native frame-buffer line width in pixels: the visible NTSC picture is
+/// 320x240 and [`Madam::display_width`] resets to this value.
+const NATIVE_LINE_PIXELS: u32 = 320;
+
+/// Line widths selected by FBA-increment-modulo codes 1..4.
+///
+/// INTEROPERABILITY_REQUIRED_VALUE: these are the 3DO's wider display modes.
+/// No document in this repository specifies the width set, so they cannot be
+/// derived from the native geometry; they are kept so software that programs
+/// these modes keeps the same line stride.
+const MODULO_WIDE_LINE_PIXELS: [u32; 4] = [384, 512, 640, 1024];
+
+/// Decode the 3-bit FBA-increment-modulo field into a line width in pixels.
+///
+/// The value is a pixel count: [`Madam::render_line`] reads that many pixels
+/// and [`Madam::fba_tick`] advances the bitmap by `width * 4` bytes per pair
+/// of scanlines, which is exactly two interleaved 16 bpp lines.
+///
+/// * Code 0 selects the native 320-pixel width (derived: the visible window is
+///   320x240 and `display_width` resets to 320).
+/// * Codes 1..4 select [`MODULO_WIDE_LINE_PIXELS`] (interoperability data).
+/// * Codes 5..7 are outside the defined set and keep the native width
+///   (interoperability data for the reserved encoding).
+const fn modulo_line_width(modulo: u32) -> u32 {
+    match modulo {
+        1 => MODULO_WIDE_LINE_PIXELS[0],
+        2 => MODULO_WIDE_LINE_PIXELS[1],
+        3 => MODULO_WIDE_LINE_PIXELS[2],
+        4 => MODULO_WIDE_LINE_PIXELS[3],
+        _ => NATIVE_LINE_PIXELS,
+    }
+}
+
 /// Pixels per line for each frame buffer modulo setting.
-pub const PIXELS_PER_LINE_MODULO: [u32; 8] = [320, 384, 512, 640, 1024, 320, 320, 320];
+///
+/// Kept as a public table for compatibility; entries come from
+/// [`modulo_line_width`], which the VDL walker uses directly.
+pub const PIXELS_PER_LINE_MODULO: [u32; 8] = [
+    modulo_line_width(0),
+    modulo_line_width(1),
+    modulo_line_width(2),
+    modulo_line_width(3),
+    modulo_line_width(4),
+    modulo_line_width(5),
+    modulo_line_width(6),
+    modulo_line_width(7),
+];
 
 /// MADAM diagnostics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -754,8 +799,8 @@ impl Madam {
         }
         let ctrl_words = (cdw >> CDW_CTRL_WORDS_SHIFT) & CDW_CTRL_WORDS_MASK;
         let persist = (cdw & CDW_PERSIST_MASK) as i32;
-        let width = PIXELS_PER_LINE_MODULO
-            [((cdw >> CDW_FBA_INCR_MODULO_SHIFT) & CDW_FBA_INCR_MODULO_MASK) as usize];
+        let width =
+            modulo_line_width((cdw >> CDW_FBA_INCR_MODULO_SHIFT) & CDW_FBA_INCR_MODULO_MASK);
 
         // Optional control words: CLUT entries, display control and
         // background color. Once a display control word sets COLORS_ONLY,
@@ -3124,11 +3169,82 @@ mod tests {
     }
 
     #[test]
-    fn vdl_line_table_matches_hardware() {
+    fn vdl_modulo_table_covers_the_three_bit_field() {
+        // The field is three bits wide, so every encoding has an entry.
+        assert_eq!(
+            PIXELS_PER_LINE_MODULO.len(),
+            CDW_FBA_INCR_MODULO_MASK as usize + 1
+        );
+        for (modulo, &width) in PIXELS_PER_LINE_MODULO.iter().enumerate() {
+            // Every entry is a usable line width inside the frame buffer;
+            // render_line clips to MAX_WIDTH.
+            assert!(width > 0 && width <= MAX_WIDTH as u32, "modulo {modulo}");
+            // Two interleaved 16 bpp scanlines occupy width * 4 bytes.
+            let base = 0x1000;
+            let after_pair = Madam::fba_tick(Madam::fba_tick(base, width), width);
+            assert_eq!(after_pair, base + width * 4, "modulo {modulo}");
+        }
+        // Code 0 is the native width the display resets to.
+        assert_eq!(PIXELS_PER_LINE_MODULO[0], Madam::new().display_width);
+    }
+
+    #[test]
+    fn vdl_modulo_interoperability_widths_are_stable() {
+        // Not hardware-derived: the wide-mode widths and the reserved-code
+        // fallback are compatibility data (see modulo_line_width).
         assert_eq!(
             PIXELS_PER_LINE_MODULO,
             [320, 384, 512, 640, 1024, 320, 320, 320]
         );
+    }
+
+    #[test]
+    fn vdl_modulo_path_renders_the_selected_line_width() {
+        for (modulo, &width) in PIXELS_PER_LINE_MODULO.iter().enumerate() {
+            let mut m = Madam::new();
+            enable_video(&mut m);
+            m.clut_bypass = true;
+            let bitmap = 0x100u32;
+            let mut vram = vec![0u8; 0x4000];
+            // Entry A covers scanlines 5..20; entry B starts on the first
+            // visible scanline so the bitmap base is fresh for row 0.
+            write_visible_vdl(
+                &mut vram,
+                200 | CDW_CURR_FBA_OVERRIDE
+                    | CDW_ENVIDDMA
+                    | ((modulo as u32) << CDW_FBA_INCR_MODULO_SHIFT),
+            );
+            // Rows 0 and 1 share the same 32-bit words; row 2 starts
+            // width * 4 bytes after row 0.
+            let b = bitmap as usize;
+            vram[b..b + 2].copy_from_slice(&0xFC00u16.to_be_bytes());
+            vram[b + 2..b + 4].copy_from_slice(&0x83E0u16.to_be_bytes());
+            let row2 = b + width as usize * 4;
+            vram[row2..row2 + 2].copy_from_slice(&0x801Fu16.to_be_bytes());
+
+            m.poke(REG_VDL_HEAD, 0x40);
+            m.render_frame(&vram);
+
+            assert_eq!(m.display_width, width, "modulo {modulo}");
+            assert_eq!(
+                m.framebuffer[0],
+                Madam::rgb555_to_argb(0x7C00),
+                "modulo {modulo}"
+            );
+            assert_eq!(
+                m.framebuffer[MAX_WIDTH],
+                Madam::rgb555_to_argb(0x03E0),
+                "modulo {modulo}"
+            );
+            assert_eq!(
+                m.framebuffer[2 * MAX_WIDTH],
+                Madam::rgb555_to_argb(0x001F),
+                "modulo {modulo}"
+            );
+            if width < MAX_WIDTH as u32 {
+                assert_eq!(m.framebuffer[width as usize], m.background_color);
+            }
+        }
     }
 
     #[test]
