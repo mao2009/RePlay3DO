@@ -1,104 +1,6 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 22 B)
-
-## Round 22 B results
-
-Branch `mao2009/r19-b-debugger`, start `02b779f`. Subagents were still unavailable
-in the working request (the tool only appears on a later request), so the lanes ran
-sequentially in one agent. No independent review is claimed.
-
-| Item | Result |
-|---|---|
-| CR21B-01 partial-frame save | `frame_progress` is part of save state v5. Version-4 states are still read and restored at a frame boundary (logged, not silent). Invalid progress is rejected. Mid-frame save/restore, repeated save/restore and mixed APIs are deterministic against a plain run. |
-| CR21B-02 module overlap | A same-base replacement is validated against every *other* region before the atomic swap; a rejected replacement keeps the old module. Tests cover expand/shrink, neighbour overlap, boundaries, order, overflow and invalid entries. Passive RAM overwrite is not claimed to be detected. |
-| CR21B-03 CD request IDs | Packet, accepted, READ, completion IDs are separate; the active READ keeps its ID across later commands. Interrupt/reset/media generations are recorded. |
-| CR21B-05 CD interrupts | Interrupt events are emitted only on a cause change or a delivery, with the cause bits; unchanged level checks produce nothing. Poll-mask changes are events. |
-| CR21B-06 CD units | Sector count, sector size (2048), queued bytes, remaining sectors and LBA are separate fields in the device event, the rich trace and the portable projection. |
-| CR21B-04 A/B SWI | Common frame model: task identity hook (Portfolio-specific discovery stays outside the emulator), session id, non-LIFO matching, superseded-frame discard, and `EXACT_MATCH`/`AMBIGUOUS`/`UNMATCHED`/`DISCARDED`/`SESSION_BOUNDARY` counters. A-lane PR #10 was not merged, so its CR20A findings are not claimed as integrated. |
-| CR21B-07 module entry | `module_entry` (reached) and `module_entry_executed` (retired) are separate. Real-ROM operamath: reached twice, executed twice, executed event once, `entry_executed=true`; the AIF branch target, RAM region and executed PC agree. |
-| CR21B-08 TraceBuffer | `drain()` now moves the events out, so a forgotten iterator cannot corrupt accounting. Tests include `mem::forget`, partial drain, clear/shrink/push and byte budgets. |
-| CR21B-09 execution APIs | Documented contract: only `run_frame` owns frame progress and `end_frame`; `run_cycles`/`step_instruction` never complete a frame. Mixed use is tested not to double count. |
-| SWI re-measurement | 158 calls, 152 paired, 23 ambiguous returns, 2 unmatched, 5 superseded frames, 1 frame left open, 0 task mismatches (no task identity supplied). |
-| Operator | Not fixed. No guest-visible emulation path was changed in this round, so the previously recorded `0xD13D1014` busy-flag evidence stands; it was not re-acquired at this HEAD. |
-| A/B/C/D integration | Not performed (branches not merged; no approved integration). |
-| Tests | `cargo test --workspace`: see the final report. |
-
-Updated: 2026-12-23 (round 22 B)
-
-## Round 21 B results
-
-Branch `mao2009/r19-b-debugger`, start `c6d5fda`. Subagents were still unavailable in
-the working request (the tool only appears on a later request), so the lanes ran
-sequentially in one agent; this is recorded, not reported as parallel work.
-
-| Item | Result |
-|---|---|
-| CR20B-01 stepping | Observation (module entry, value watches) is separated from stopping. Breakpoints are checked while stepping, with a one-shot ignore for the breakpoint a step starts on. Priority is documented: step budget > breakpoint > value watch. Tests cover 0/1/many steps, module observation, value watch and budget preservation. |
-| CR20B-02 frame timing | A debugger stop keeps `(start, target, instructions)`; resuming continues the same frame budget. `end_frame` runs exactly once. A reset restarts the budget. Save states are unchanged and start a new frame on load. A stop/resume run is bit-identical to a normal run (registers, RAM, cycles, instructions, frames, VCNT, CD stats). |
-| CR20B-03 memory budget | `TraceBuffer::drain` resets `retained_bytes` (full, partial and dropped iterators); tests cover drain/push/clear/shrink/limit/oversized. Instruction records get their own byte budget. Event and instruction budgets are logical retained bytes; RSS is reported separately. |
-| CR20B-04 module lifecycle | Modules have ids and generations, replace on the same base, reject overlaps, can be unloaded, and are cleared with `module_unload` events on reset and state restore. `verified` distinguishes DMA-loaded/registered from passive scans. |
-| CR20B-05 CD semantics | `CdEvent` is recorded at device points (command byte, packet complete, accepted, read begin, sector ready, read error, interrupt, reset, disc change) with a request id, then exported as `cd_trace`. Raw MMIO events remain separate; the old MMIO-to-command synthesis was removed. |
-| CR20B-06 instruction trace | `last_insn_valid` prevents a stale instruction word from being paired with a new PC after IRQ/FIQ delivery. SWI discards are classified (`retry`, `context_switch`, `mismatched_return`). |
-| CR20B-07 frame counts | Only completed frames increment the frame count; the GUI no longer counts a paused frame, and CLI reports attempts versus completed frames. |
-| CR20B-08/10/11 file parsing | `disasm`/`aif` read only the requested range with `seek`/`read_exact`, `--offset` is separate from `--address`, and invalid counts are errors instead of a silent default. |
-| CR20B-09 reset events | Reset events carry `synthetic: true`; the CD reset is also reported by the device itself (`cd_trace`). The machine reset is one synchronous operation whose per-scope events are derived. |
-| SWI re-verification | 158 calls, 146 paired returns, 12 discarded, all `mismatched_return` (no retry or context-switch cases in this run), 0 unmatched. |
-| 61,274 match | Re-verified at the new HEAD with the typed diff (PARTIAL_MATCH because 5DO has no per-instruction registers). |
-| operamath | Registered as a verified DMA module (base `0x36500`, entry `0x38230`); `module_entry` fires twice at frame 337. The entry is the AIF branch target and disassembles as valid ARM code. |
-| Operator `0xD13D1014` | Re-confirmed at the new HEAD: r0 at `0x321d8`, frame 929, `[r6+0x58]=0x40000000`, `[r6+0x5c]=0xD13D1014`. The busy bit is set at frame 629 and cleared at 930. Root cause not proven or fixed. |
-| Tests | `cargo test --workspace`: 487 passed, 0 failed (476 baseline + 11). |
-| Independent review | Not performed in this request. |
-
-Updated: 2026-12-23 (round 21 B)
-
-## Round 20 B results
-
-Branch `mao2009/r19-b-debugger`, start `2057d27` (round 19 B). The round
-hardens the analysis platform, then uses it on the Operator failure.
-
-| Item | Result |
-|---|---|
-| CR19B-01 I/O errors | `diff_readers` returns a typed `DiffError` (`Io`, `LineTooLong`, `InvalidUtf8`, `InvalidOptions`); EOF is distinct; the CLI prints `INPUT_ERROR` JSON and exits non-zero. Tests cover start/mid-stream/one-sided failures, invalid UTF-8, truncated traces and normal EOF. |
-| CR19B-02 typed fields | `CanonicalValue` (integer, float, string, boolean, null, array, object) replaces numeric flattening. Mode, exception, module name, media, CD state, flags and event attributes are compared. Numeric strings normalize only for the portable `address` and `registers` fields. |
-| CR19B-03 match classes | `MatchStatus` (`STRICT_MATCH`, `PARTIAL_MATCH`, `DIVERGED`, `UNCOMPARABLE`, `INCOMPLETE`, `INPUT_ERROR`), `--strict` versus heterogeneous mode, and counters for comparable/one-sided fields, missing records and unparsable lines. 5DO lines without registers are partial, never strict. |
-| CR19B-04 SWI frames | Frames carry id, depth, caller mode, call/return PC, LR, CPSR/SPSR. A return pairs only when caller mode and return address match; IRQ/FIQ returns never pop; mismatches and resets are reported as `swi_discarded`. Re-verification of the previously reported 158 pairs: 158 calls, **146 strict pairs, 12 discarded as ambiguous, 0 unmatched**. The old 158/158 claim was wrong. |
-| CR19B-05 AIF scan | Checked arithmetic, DRAM bounds, word alignment, max scan count, full-header window, structural validation, overlap and duplicate rejection. u32::MAX, huge length, truncated header and overlap tests added. |
-| CR19B-06 disassembly | Whole-range validation in the core API (alignment, 32-bit overflow, address-space limit, 1..=256 count) and the same checks in CLI and MCP. `peek8` is side-effect free; a test disassembles the CD MMIO window and verifies FIFO/interrupt state is unchanged. |
-| CR19B-07 memory budget | Event ring now has a retained-byte budget (default 64 MiB, max 256 MiB), per-event size cap, peak/drop accounting, shrink-on-limit-reduce, SWI/module/breakpoint/watchpoint/value-watch caps and an MCP reply byte cap. |
-| CR19B-08 huge input | 1 MiB line limit, bounded window/context/divergences, string truncation (4096 bytes), serde JSON depth limit and streaming reads. |
-| CR19B-09 MCP side effects | Observation contract documented: always-available tools are read-only (a test compares registers, cycles, RAM digest and trace state before/after); `debugger_scan_modules` is debug-only because it mutates debugger state. |
-| New events | `reset` (begin/machine/cpu/cd/xbus/complete with cause), `disc`, `nvram` (access plus checksum-only persistence), `cd_status`, `xbus_select`, `timer`, `swi_discarded`, `memory_write` write-trace. |
-| Module entry (product fix) | Round 19 B reported operamath as loaded but never entered. The region check used the +0x14 image size, which does not cover the entry point (observed operamath: base `0x36500`, size `0x1390`, entry `0x38230`). After the fix the module is registered and **module_entry fires at frame 337**. The earlier "never entered" conclusion was a detection bug, not emulation evidence. |
-| Operator `0xD13D1014` origin | It is a literal at `0x32250`, loaded at `0x321d4` and stored to `[r6+0x5c]` when `[r6+0x58] & 0x40000000` is set. That bit is set at `0x32258` (frame 629) and cleared at frame 930; CD activity resumes at 930. The CD read at frame 630 (MSF `00:06:07`, 3 sectors) completed, then no CD command ran for 300 frames. This is an evidence chain, not yet a proven root cause. |
-| CD wait divergence | The `cmp r3,#0x108` difference is a VCNT phase difference. `0x108` is reachable through the half-frame bit (`0x800`) in both models; 5DO sampled `0x108`, RePlay3DO sampled `0` after a wrap. No product bug is claimed from this alone. |
-| 61,274 match | Re-verified with the new diff: 61,274 PC matches over ten frames, first divergence still the CD/VCNT wait path. |
-| Tests | `cargo test --workspace`: 476 passed, 0 failed (437 baseline + 39 new). |
-| Independent review | Not performed: the subagent tool was enabled but is only available on a later request in this session. Not reported as done. |
-| Game boot | Not reached. Operator still fails; no GAMEPLAY_VERIFIED claim. |
-
-Updated: 2026-12-23 (round 20 B)
-
-## Round 19 B results
-
-Branch `mao2009/r19-b-debugger`, base `5ad981a`. The round builds an analysis
-platform for AI and human use; its first application is the Operator folio
-startup failure.
-
-| Item | Result |
-|---|---|
-| Structured event tracer | `replay3do-trace` plus `core::debugger`. Events carry kind, PC, instruction count, cycle, register snapshot, related address, BIOS CRC32 and media label. SWI call/return are paired; IRQ/FIQ carry the CLIO pending cause; MMIO, DMA, CD commands and module load/entry are recorded. |
-| Differential trace | Streaming alignment by PC/event key with a bounded look-ahead window, address/PC range filters, event filters, register comparison, changed/uncomparable field lists, first-divergence context and JSON report. No whole-file buffering. |
-| Operator support | Breakpoints (register/memory/mode conditions), memory watchpoints with optional value, exact value watches in registers and memory writes, AIF header parsing and module entry detection, PC reach, and SWI return-value capture. OS-specific interpretation stays in the workflow, not the emulator. |
-| CPU debugger | pause/resume, bounded step, conditional breakpoints, watchpoints, registers, banked registers, memory map, disassembly, exception stop. |
-| MCP | `debugger_*` tools; controls are debug-mode only, observation is always available; queries are bounded to 1000 events and 256 instructions. |
-| Safety | Tracing is off by default; every buffer is bounded; a traced and watchpointed machine is bit-identical to an untraced one after the same run (tested). |
-| Tests | `cargo test --workspace`: 437 passed, 0 failed (384 baseline + 53 new). |
-| Real ROM use | oss-3do-bios (`72caebf`, sha256 `22a16ce7...`) with Psychic Detective Disc 1, compared against 5DO 1.27.0. See `docs/debugging.md` for the aggregate results: 61,274 instructions matched by PC over ten frames, first control-flow divergence in the CD wait path (`cmp r3,#0x108`), operamath loaded at `0x36500` but never entered, and one SWI return of `0xD13D1019` from PC `0x2c588` at frame 330. |
-| Session A handoff | P0 committed and pushed on `mao2009/r19-b-debugger`; see the final report for the fixed SHA. |
-| Unfinished | Timing differences make frame boundaries differ from 5DO; 5DO instruction traces carry no per-instruction registers, so register comparison is limited to RePlay3DO-to-RePlay3DO traces. The root cause of the Operator failure is not claimed. |
-
-Updated: 2026-12-23 (round 20 A)
+Updated: 2026-12-23 (round 23 B integration)
 
 ## Current phase
 
@@ -127,6 +29,21 @@ Round 20 A starts from `2057d27` (round 19 B integrated; common base
 | Milestones | Reached: M01-M05 (BIOS boot, CD access, OS loaded, OS handoff, filesystem ready). Not reached: M06 PRIVSERVER_READY and later. |
 | R19A-06 (evidence) | See `docs/evidence-manifest.md` (source commit, BIOS/disc/binary hashes, commands, artifact hashes, reproduction). No BIOS, ROM or RAM dump is added to the repository. |
 | R19A-07/08 (documentation) | `Current phase` is updated and the old KI-035 statements are explicitly superseded in `KNOWN_ISSUES.md`; the historical round text is kept for the record. |
+
+## Round 19 C results (provenance reimplementation)
+
+Round 19 C starts from `5ad981a` on `mao2009/r19-c-provenance`. This is the
+first round since round 15 to replace product code for a provenance item.
+
+| Item | Result |
+|---|---|
+| CD `0x8B` disc info | The fixed `[0,1,1,0x47,0x0C,0x34]` payload is replaced by values from the inserted disc's TOC: first/last track and lead-out in absolute MSF (`lba_to_msf`, LBA + 150). The old MSF was exactly Psychic Detective Disc 1's lead-out, not a drive constant. |
+| CD `0x8C` TOC | The fixed track-1 entry is replaced by the first TOC entry from the media: `CDCTL` (0x14 data / 0x10 audio), track number and start MSF. |
+| Evidence | The reference core's runtime save states (`~/opera-verify/**/*.state`) store `disc_data`: Disc 1 `71:12:52` (lead-out 320302), Disc 2 `68:22:02`, Disc 3 `70:38:42`; `msf_current` is always `current_sector + 150`, and the track-1 TOC entry is `[0,0x14,1,0,0,2,0,0]`. |
+| Independence limit | Same agent did the investigation and implementation; the evidence is reference runtime data, not hardware documentation. Not a certified clean-room implementation. |
+| Tests | `cargo test --workspace`: 388 passed, 0 failed (4 new tests). Save-state format is unchanged (no new state fields). |
+| Not done | No disc image is available on this host in this session, so real-ROM boot regression was not measured. `0x8D`, `0x83`, `0x82`, the READ_ID persona, the DSP encodings, the ROM wait figure and the MADAM table remain unresolved. |
+| License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.10. |
 
 ## Round 17 results
 
