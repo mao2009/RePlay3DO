@@ -458,6 +458,13 @@ impl Debugger {
         self.sequence = 0;
         self.events_emitted = 0;
         self.events_dropped = 0;
+        // A trace restart is a session boundary: frames opened in an older
+        // session cannot be paired with the new session's returns.
+        let stale: Vec<SwiFrame> = self.swi_stack.drain(..).collect();
+        for _ in stale {
+            self.swi_stats.frames_discarded += 1;
+            self.swi_stats.discarded_session_boundary += 1;
+        }
         self.trace_session = self.trace_session.wrapping_add(1);
     }
 
