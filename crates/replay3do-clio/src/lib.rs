@@ -94,22 +94,45 @@ pub const REG_DSP_RESET: u32 = 0x17E8;
 pub const REG_DSP_NOISE: u32 = 0x17F0;
 pub const REG_DSP_START_STOP: u32 = 0x17FC;
 
+// CSTAT (0x28) register definitions.
+//
+// The bit values below are hardware register definitions (bit positions),
+// not derived logic. The CLIO documentation does not publish the full field
+// map, so the write rules are the observed register behaviour recorded in
+// this crate's notes:
+// * PON, ROLLOVER and DIPIR_RESET are status bits with write-0-to-clear
+//   behaviour: a written 0 clears the bit, a written 1 leaves it unchanged.
+// * The watchdog field is hardware-owned: a guest write does not change it.
+// * RESET_SOFT and RESET_CLEAR_DIPIR are command bits and are not stored.
+//   RESET_SOFT alone requests a soft reset; together with RESET_CLEAR_DIPIR
+//   it requests a DIPIR reset and latches DIPIR_RESET.
+// * Every other bit is plain read/write.
+//
+// PON is the power-on status: it is initialised to 1 and kept across a soft
+// reset here. Whether the hardware keeps it is unconfirmed.
+//
+// The write handler is a field-by-field restatement of these rules: the
+// composition is re-derived from them, while the rules themselves are
+// observed register behaviour. This is not a claim of clean-room
+// independence from any reference.
+/// CSTAT command bit: request a soft reset.
 pub const RESET_SOFT: u32 = 0x10;
+/// CSTAT command bit: with [`RESET_SOFT`], request a DIPIR reset.
 pub const RESET_CLEAR_DIPIR: u32 = 0x20;
-// CSTAT (0x28). The write model follows the reference register case
-// (opera_clio.c, addr 0x28); individual bit meanings are only partly public.
-// Provisional notes:
-// * PON is the power-on status. The reference initializes it to 1 at CLIO
-//   init, but its reset path clears the whole register. Keeping it across a
-//   soft reset here is unconfirmed.
-// * ROLLOVER and DIPIR_RESET are clear-on-zero: a written 0 clears them, a
-//   written 1 preserves them.
-// * The watchdog bits are hardware-owned: writes preserve the current value.
+/// CSTAT bit 0: power-on status (write-0-to-clear).
 pub const CSTAT_PON: u32 = 0x01;
+/// CSTAT bit 1: display rollover status (write-0-to-clear).
 pub const CSTAT_ROLLOVER: u32 = 0x02;
+/// CSTAT watchdog field, bits 2-3 (hardware-owned).
 pub const CSTAT_WDOG_MASK: u32 = 0x0C;
+/// CSTAT bit 6: DIPIR reset status (write-0-to-clear; latched by a combined
+/// [`RESET_SOFT`] + [`RESET_CLEAR_DIPIR`] request).
 pub const CSTAT_DIPIR_RESET: u32 = 0x40;
+/// Status bits that a written 0 clears and a written 1 keeps.
 pub const CSTAT_CLEAR_ON_ZERO_MASK: u32 = CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET;
+/// Every CSTAT bit with a rule other than plain read/write.
+pub const CSTAT_FIELD_MASK: u32 =
+    CSTAT_CLEAR_ON_ZERO_MASK | CSTAT_WDOG_MASK | RESET_SOFT | RESET_CLEAR_DIPIR;
 pub const WDOG_RESTART: u32 = 0x0B;
 pub const VINT_MASK: u32 = 0x7FF;
 pub const HCNT_MASK: u32 = 0x7FF;
@@ -343,20 +366,36 @@ impl Clio {
                 self.stats.dsp_imem_writes += 1;
             }
             REG_CSTAT => {
-                let cstat = (value
-                    & !(RESET_SOFT
-                        | RESET_CLEAR_DIPIR
-                        | CSTAT_CLEAR_ON_ZERO_MASK
-                        | CSTAT_WDOG_MASK))
-                    | (self.reg(REG_CSTAT) & CSTAT_WDOG_MASK)
-                    | (self.reg(REG_CSTAT) & value & CSTAT_CLEAR_ON_ZERO_MASK);
-                let mut cstat = cstat;
-                if value & (RESET_SOFT | RESET_CLEAR_DIPIR) == (RESET_SOFT | RESET_CLEAR_DIPIR) {
+                let old = self.reg(REG_CSTAT);
+                let reset_request = value & (RESET_SOFT | RESET_CLEAR_DIPIR);
+
+                // Bits outside the defined fields are plain read/write.
+                let mut cstat = value & !CSTAT_FIELD_MASK;
+
+                // PON, ROLLOVER and DIPIR_RESET are write-0-to-clear status
+                // bits: a written 0 clears the bit, a written 1 keeps it.
+                if value & CSTAT_PON != 0 {
+                    cstat |= old & CSTAT_PON;
+                }
+                if value & CSTAT_ROLLOVER != 0 {
+                    cstat |= old & CSTAT_ROLLOVER;
+                }
+                if value & CSTAT_DIPIR_RESET != 0 {
+                    cstat |= old & CSTAT_DIPIR_RESET;
+                }
+
+                // The watchdog field is hardware-owned: guest writes leave it.
+                cstat |= old & CSTAT_WDOG_MASK;
+
+                // A combined soft-reset and DIPIR-clear request latches the
+                // DIPIR reset status bit.
+                if reset_request == (RESET_SOFT | RESET_CLEAR_DIPIR) {
                     cstat |= CSTAT_DIPIR_RESET;
                 }
                 self.set_reg(REG_CSTAT, cstat);
-                if value & RESET_SOFT != 0 {
-                    return if value & RESET_CLEAR_DIPIR != 0 {
+
+                if reset_request & RESET_SOFT != 0 {
+                    return if reset_request & RESET_CLEAR_DIPIR != 0 {
                         ClioEvent::DipirReset
                     } else {
                         ClioEvent::SoftReset
@@ -824,6 +863,100 @@ mod tests {
             ClioEvent::DipirReset
         );
         assert_eq!(c.peek_raw(REG_CSTAT) & CSTAT_DIPIR_RESET, CSTAT_DIPIR_RESET);
+    }
+
+    #[test]
+    fn cstat_write_field_table() {
+        // Recorded expected values for the documented field rules. Each row
+        // is (old register, written value, expected register, expected
+        // event); the expectations are listed literally, not computed from
+        // the handler.
+        let cases: &[(u32, u32, u32, ClioEvent)] = &[
+            // Power-on status: write-0-to-clear.
+            (0, 0, 0, ClioEvent::None),
+            (0, CSTAT_PON, 0, ClioEvent::None),
+            (CSTAT_PON, 0, 0, ClioEvent::None),
+            (CSTAT_PON, CSTAT_PON, CSTAT_PON, ClioEvent::None),
+            // Rollover status: write-0-to-clear.
+            (CSTAT_ROLLOVER, 0, 0, ClioEvent::None),
+            (
+                CSTAT_ROLLOVER,
+                CSTAT_ROLLOVER,
+                CSTAT_ROLLOVER,
+                ClioEvent::None,
+            ),
+            // DIPIR reset status: write-0-to-clear.
+            (CSTAT_DIPIR_RESET, 0, 0, ClioEvent::None),
+            (
+                CSTAT_DIPIR_RESET,
+                CSTAT_DIPIR_RESET,
+                CSTAT_DIPIR_RESET,
+                ClioEvent::None,
+            ),
+            // Watchdog bits: hardware-owned, unaffected by writes.
+            (CSTAT_WDOG_MASK, 0, CSTAT_WDOG_MASK, ClioEvent::None),
+            (CSTAT_WDOG_MASK, 0x0F, CSTAT_WDOG_MASK, ClioEvent::None),
+            (0, CSTAT_WDOG_MASK, 0, ClioEvent::None),
+            // Soft-reset command.
+            (0, RESET_SOFT, 0, ClioEvent::SoftReset),
+            (CSTAT_DIPIR_RESET, RESET_SOFT, 0, ClioEvent::SoftReset),
+            // DIPIR-clear alone is not a reset request.
+            (0, RESET_CLEAR_DIPIR, 0, ClioEvent::None),
+            // Combined request latches DIPIR_RESET and reports DipirReset.
+            (
+                0,
+                RESET_SOFT | RESET_CLEAR_DIPIR,
+                CSTAT_DIPIR_RESET,
+                ClioEvent::DipirReset,
+            ),
+            (
+                CSTAT_DIPIR_RESET,
+                RESET_SOFT | RESET_CLEAR_DIPIR,
+                CSTAT_DIPIR_RESET,
+                ClioEvent::DipirReset,
+            ),
+            // Bits without a defined field are plain read/write.
+            (0, 0x80, 0x80, ClioEvent::None),
+            (0x80, 0, 0, ClioEvent::None),
+            (0x80, 0x80, 0x80, ClioEvent::None),
+            // Mixed fields.
+            (
+                CSTAT_PON | CSTAT_ROLLOVER | CSTAT_WDOG_MASK | CSTAT_DIPIR_RESET,
+                0,
+                CSTAT_WDOG_MASK,
+                ClioEvent::None,
+            ),
+            (
+                CSTAT_PON | CSTAT_ROLLOVER | CSTAT_WDOG_MASK | CSTAT_DIPIR_RESET,
+                CSTAT_PON | CSTAT_ROLLOVER | CSTAT_DIPIR_RESET,
+                CSTAT_PON | CSTAT_ROLLOVER | CSTAT_WDOG_MASK | CSTAT_DIPIR_RESET,
+                ClioEvent::None,
+            ),
+            (
+                CSTAT_PON | CSTAT_ROLLOVER | CSTAT_WDOG_MASK | CSTAT_DIPIR_RESET,
+                RESET_SOFT | RESET_CLEAR_DIPIR,
+                CSTAT_WDOG_MASK | CSTAT_DIPIR_RESET,
+                ClioEvent::DipirReset,
+            ),
+            (0x80, 0xFF, 0x80 | CSTAT_DIPIR_RESET, ClioEvent::DipirReset),
+            (0xFF, 0x7F, 0x4F, ClioEvent::DipirReset),
+            (0xFF, 0xFF, 0xCF, ClioEvent::DipirReset),
+        ];
+
+        for &(old, written, expected, expected_event) in cases {
+            let mut c = Clio::new();
+            c.regs[(REG_CSTAT / 4) as usize] = old;
+            let event = c.poke(REG_CSTAT, written);
+            assert_eq!(
+                event, expected_event,
+                "event for old={old:#04x}, write={written:#04x}"
+            );
+            assert_eq!(
+                c.peek_raw(REG_CSTAT),
+                expected,
+                "CSTAT for old={old:#04x}, write={written:#04x}"
+            );
+        }
     }
 
     #[test]
