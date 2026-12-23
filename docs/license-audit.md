@@ -819,8 +819,8 @@ after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
 
 | Item | Value |
 |---|---|
-| Analyzer | `license-analyzer` 0.1.0, commit `a4e49d9fbc4ba0536ec02f606926a9efe98ae849` (Draft PR `mao2009/license-analyzer-rs#6`) |
-| Binary SHA-256 | `0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4` (release profile, clean tree) |
+| Analyzer | `license-analyzer` 0.1.0, commit `d7abaf53dbf6a1e1b13563a2e9a94ef97af0f9df` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `07aac2d79012cf8ae0e085d57c7cba4d4523396d02bedb5f4037c62eaa60a505` (release profile, clean tree) |
 | Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
 | Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
 | Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
@@ -862,8 +862,8 @@ exempted, no license was changed, and no approval was granted.
 ## 16.11 Round 20: fingerprint identity, build provenance and gate hardening
 
 Round 20 continues from PR #8 with the analyzer pinned at
-`a4e49d9fbc4ba0536ec02f606926a9efe98ae849` (release, binary SHA-256
-`0b4bf5e2494bfc2644e53e2661b621251c48373d864a730c648d9323fc981fe4`).
+`d7abaf53dbf6a1e1b13563a2e9a94ef97af0f9df` (release, binary SHA-256
+`07aac2d79012cf8ae0e085d57c7cba4d4523396d02bedb5f4037c62eaa60a505`).
 
 - Fingerprint encoding v2 is domain-separated and length-prefixed; diagnostics
   expose `identity` separately from the content `fingerprint`, and
