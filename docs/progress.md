@@ -1,11 +1,30 @@
 # Development Progress
 
-Updated: 2026-12-22 (round 10)
+Updated: 2026-12-22 (round 14)
 
 ## Current phase
 
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
+
+## Round 14 results
+
+Documentation and audit round at HEAD `a93a109`; no source change.
+
+| Item | Result |
+|---|---|
+| License audit re-verification | `docs/license-audit.md` §16.6 added: open provenance items re-checked against the code at `a93a109` |
+| Stale READ_ID text | Corrected: §16.1 said `0x83` was unsupported; `cdrom.rs` now implements it with the reference-observed persona |
+| Stale locations | `SHIFT_TABLE`, CLIP constants, CLIO CSTAT, ROM fetch cost and MADAM line table paths/lines recorded at HEAD |
+| License state | No LICENSE file and no `license` field in any of the 11 crates; still an Owner decision |
+| Dependency inventory | No dependency incompatible with MIT distribution (closest: `r-efi` with MIT elected) |
+| Contribution rules | `CONTRIBUTING.md` and `DCO` (Developer Certificate of Origin 1.1) added |
+| MIT verdict | Unchanged: `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; MIT eligibility is not resolved |
+
+Still open: DSP shifter/ALU/CLIP/feedback, CLIO CSTAT composition, ROM fetch
+cost, MADAM line table, CD fixed responses and READ_ID persona provenance,
+the AI-assisted provenance limitation, the FreeDO/Opera knowledge-clause legal
+review, and the Owner's license decision.
 
 ## Round 10 results
 

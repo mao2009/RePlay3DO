@@ -94,6 +94,8 @@ pub struct BusStats {
     pub last_unmapped_read: u32,
     pub last_unmapped_write: u32,
     pub xbus_dmas: u64,
+    /// XBUS DMAs that ran out of CD data before the requested length.
+    pub xbus_dma_underruns: u64,
 }
 
 /// The machine's memory and peripheral bus.
@@ -340,6 +342,23 @@ impl DeviceBus {
         }
     }
 
+    /// Pop one byte for the XBUS DMA, or `None` when the FIFO cannot supply
+    /// one.
+    ///
+    /// `read_data_byte` returns 0 both for a real zero byte and for an empty
+    /// or failed FIFO, so availability is checked first and a failed sector
+    /// read is treated as a short transfer rather than as valid CD data.
+    fn cdrom_dma_byte(&mut self) -> Option<u8> {
+        if !self.cdrom.has_data() {
+            return None;
+        }
+        let byte = self.cdrom.read_data_byte(&mut self.media) as u8;
+        if self.cdrom.last_read_error && self.cdrom.queued_bytes() == 0 {
+            return None;
+        }
+        Some(byte)
+    }
+
     /// Copy the CD-ROM data FIFO into memory, as the 3DO XBUS DMA does.
     ///
     /// Target address and length come from the MADAM DMA registers 0x540 and
@@ -349,10 +368,14 @@ impl DeviceBus {
     /// near the end transfers only the words that fit, leaving the rest of the
     /// FIFO intact.
     ///
-    /// Completion clears the XBUS enable bit, sets the XBUS done bit in CLIO
-    /// 0x400, writes `0xFFFFFFFC` to the length register and raises the FIQ
-    /// used by the operating system. Completion is reported even for a
-    /// zero-word transfer so the guest is not left waiting.
+    /// A short transfer (the FIFO runs dry or a sector read fails) is counted
+    /// in [`BusStats::xbus_dma_underruns`], never padded with fabricated zero
+    /// bytes, and leaves the length register at the remaining byte count
+    /// instead of the completion sentinel. Completion still clears the XBUS
+    /// enable bit, sets the XBUS done bit in CLIO 0x400 and raises the FIQ, so
+    /// a short transfer does not leave the guest waiting. A full transfer
+    /// writes `0xFFFFFFFC` to the length register. Completion is also reported
+    /// for a zero-word transfer.
     fn xbus_dma(&mut self) {
         let target = self.madam.peek(MADAM_DMA_ADDRESS) & 0x00FF_FFFF;
         let length = self.madam.peek(MADAM_DMA_LENGTH) as i32;
@@ -371,22 +394,63 @@ impl DeviceBus {
         };
         let words = requested_words.min(max_words);
         let mut addr = target;
+        let mut transferred_bytes = 0u32;
+        let mut short = false;
         for _ in 0..words {
-            let b3 = self.cdrom.read_data_byte(&mut self.media) as u8;
-            let b2 = self.cdrom.read_data_byte(&mut self.media) as u8;
-            let b1 = self.cdrom.read_data_byte(&mut self.media) as u8;
-            let b0 = self.cdrom.read_data_byte(&mut self.media) as u8;
+            let mut word = [0u8; 4];
+            let mut got = 0usize;
+            while got < word.len() {
+                match self.cdrom_dma_byte() {
+                    Some(byte) => {
+                        word[got] = byte;
+                        got += 1;
+                    }
+                    None => {
+                        short = true;
+                        break;
+                    }
+                }
+            }
             let a = addr as usize;
-            self.ram[a] = b3;
-            self.ram[a + 1] = b2;
-            self.ram[a + 2] = b1;
-            self.ram[a + 3] = b0;
-            addr += 4;
+            // Only bytes the CD actually delivered are written; a short word
+            // leaves the rest of the target untouched.
+            self.ram[a..a + got].copy_from_slice(&word[..got]);
+            addr += got as u32;
+            transferred_bytes += got as u32;
+            if short {
+                break;
+            }
         }
-        self.madam.poke(MADAM_DMA_LENGTH, DMA_LENGTH_DONE);
+        if short {
+            self.stats.xbus_dma_underruns += 1;
+            // length counts bytes minus four, so subtracting the consumed
+            // bytes leaves the remaining count in the same encoding.
+            let remaining = (length as u32).wrapping_sub(transferred_bytes);
+            self.madam.poke(MADAM_DMA_LENGTH, remaining);
+        } else {
+            self.madam.poke(MADAM_DMA_LENGTH, DMA_LENGTH_DONE);
+        }
         self.clio.regs[(0x400 / 4) as usize] |= CLIO_XBUS_DMA_DONE;
         self.clio.raise_interrupt(CLIO_FIQ_XBUS_DMA);
         self.stats.xbus_dmas += 1;
+    }
+
+    /// Write a CLIO register, running the XBUS DMA when the write newly
+    /// enables it.
+    ///
+    /// The enable bit lives in the 32-bit DMA enable register 0x304, but the
+    /// guest may set it with a byte or halfword store. The trigger therefore
+    /// looks at the updated register, not at the store width or value, and
+    /// only on the clear-to-set transition: the transfer clears the bit, so
+    /// each enable runs exactly one DMA.
+    fn clio_write(&mut self, off: u32, value: u32) -> ClioEvent {
+        let off = off & !3;
+        let was_enabled = self.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE != 0;
+        let event = self.clio.poke(off, value);
+        if off == 0x304 && !was_enabled && self.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE != 0 {
+            self.xbus_dma();
+        }
+        event
     }
 
     fn write_word(&mut self, addr: u32, value: u32) {
@@ -446,14 +510,10 @@ impl DeviceBus {
                         _ => self.cdrom.write(off, value, &mut self.media),
                     }
                 } else {
-                    match self.clio.poke(off, value) {
+                    match self.clio_write(off, value) {
                         ClioEvent::None => {}
                         ClioEvent::SoftReset => self.reset_request = Some(ResetKind::Soft),
                         ClioEvent::DipirReset => self.reset_request = Some(ResetKind::Dipir),
-                    }
-                    // XBUS DMA is driven by the CLIO DMA enable register.
-                    if off == 0x304 && value & 0x0010_0000 != 0 {
-                        self.xbus_dma();
                     }
                 }
             }
@@ -494,7 +554,10 @@ impl Bus for DeviceBus {
                     0x580..=0x5BF => self.cdrom.read_status_byte(),
                     0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
-                        self.cdrom.read(off & !3, &mut self.media) & 0xFF
+                        // Non-FIFO CD registers are 32-bit words: extract the
+                        // addressed byte (big-endian) like other CLIO registers.
+                        let w = self.cdrom.read(off & !3, &mut self.media);
+                        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
                     }
                     _ => {
                         // Use the live register view for every CLIO offset so
@@ -538,7 +601,10 @@ impl Bus for DeviceBus {
                     // Byte-wide FIFO: a halfword load still yields one byte.
                     0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
-                        self.cdrom.read(off & !3, &mut self.media) & 0xFFFF
+                        // Non-FIFO CD registers are 32-bit words: extract the
+                        // addressed halfword (big-endian).
+                        let w = self.cdrom.read(off & !3, &mut self.media);
+                        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
                     }
                     _ => {
                         let w = self.clio.peek(off & !3);
@@ -589,7 +655,7 @@ impl Bus for DeviceBus {
                         let shift = (3 - (addr & 3)) * 8;
                         let old = self.clio.peek_raw(off & !3);
                         let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-                        self.clio.poke(off & !3, new);
+                        self.clio_write(off & !3, new);
                     }
                 }
             }
@@ -629,7 +695,7 @@ impl Bus for DeviceBus {
                         let shift = if addr & 2 == 0 { 16 } else { 0 };
                         let old = self.clio.peek_raw(off & !3);
                         let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
-                        self.clio.poke(off & !3, new);
+                        self.clio_write(off & !3, new);
                     }
                 }
             }
@@ -835,6 +901,90 @@ mod tests {
         // The representation is the ARM "never" condition, so a fetch of it
         // can never decode as an executable instruction.
         assert_eq!(UNMAPPED_READ >> 28, 0xF);
+    }
+
+    #[test]
+    fn cd_non_fifo_sub_word_reads_use_the_byte_lane() {
+        let mut b = bus();
+        // 0x500 holds the selected-device register as a 32-bit word.
+        b.write32(CLIO_BASE + 0x500, 0x1122_3344);
+        assert_eq!(b.read8(CLIO_BASE + 0x500), 0x11);
+        assert_eq!(b.read8(CLIO_BASE + 0x501), 0x22);
+        assert_eq!(b.read8(CLIO_BASE + 0x502), 0x33);
+        assert_eq!(b.read8(CLIO_BASE + 0x503), 0x44);
+        assert_eq!(b.read16(CLIO_BASE + 0x500), 0x1122);
+        assert_eq!(b.read16(CLIO_BASE + 0x502), 0x3344);
+    }
+
+    #[test]
+    fn xbus_dma_is_triggered_by_byte_and_halfword_enable_writes() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        // Byte lane 1 carries the XBUS enable bit (0x00100000).
+        b.write8(CLIO_BASE + 0x305, 0x10);
+        assert_eq!(b.stats.xbus_dmas, 1);
+        assert_eq!(&b.ram[0x1000..0x1008], &image[..8]);
+        assert_eq!(b.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE, 0);
+
+        // Each new enable runs exactly one more DMA.
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1008);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        b.write16(CLIO_BASE + 0x304, 0x0010);
+        assert_eq!(b.stats.xbus_dmas, 2);
+        assert_eq!(&b.ram[0x1008..0x1010], &image[8..16]);
+    }
+
+    #[test]
+    fn xbus_dma_reports_underrun_without_fabricating_data() {
+        let (mut b, _dir, _image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // One sector is 2048 bytes; ask for 2052 (513 words).
+        b.madam.poke(MADAM_DMA_LENGTH, 2048);
+        b.ram[0x1800..0x1804].fill(0xAA);
+        b.xbus_dma();
+
+        assert_eq!(b.stats.xbus_dma_underruns, 1);
+        assert_eq!(b.stats.xbus_dmas, 1);
+        assert_eq!(b.cdrom.queued_bytes(), 0, "the sector was drained");
+        assert!(
+            b.ram[0x1800..0x1804].iter().all(|&x| x == 0xAA),
+            "the missing word is not padded with zeros"
+        );
+        assert_ne!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            DMA_LENGTH_DONE,
+            "a short transfer does not claim completion"
+        );
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "completion is still signalled"
+        );
+        assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
+    }
+
+    #[test]
+    fn xbus_status_done_is_cleared_through_0x400_not_0x404() {
+        let mut b = bus();
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "done/ready is set at reset"
+        );
+        // 0x404 belongs to the CLIO FIFO channel registers (reference
+        // `opera_clio_fifo_write`), not to an XBUS acknowledge, so writing
+        // 0x80 there must leave the status bit alone.
+        b.write32(CLIO_BASE + 0x404, 0x80);
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // The guest clears the status by writing 0x400 itself.
+        b.write32(CLIO_BASE + 0x400, 0);
+        assert_eq!(b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE, 0);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # License and Code Provenance Audit
 
 RePlay3DO `v0.1.0-alpha.1`, audited through round 11 (2026-12-22); §15 and §16
-are the later measured rounds.
+are the later measured rounds, and §16.6 is the round-14 re-verification at
+HEAD `a93a109`.
 Round-5 start HEAD: `15646fd`. Review SHA: `af7a1a8`. This document is
 committed after the review SHA, so the final HEAD is the commit containing it.
 The first inventory was taken at `27e0b39`; it was re-run at `3887490` and again
@@ -564,11 +565,18 @@ derived timing constant.
 holds no independent evidence for them. They are reference-observed
 behavioural data.
 
-**READ_ID.** The reference implements `0x83` from an explicit persona
+**READ_ID.** ~~The reference implements `0x83` from an explicit persona
 (manufacturer `0x0010`, device `0x0001`, ...). RePlay3DO deliberately does not
 adopt those persona values and leaves the command unsupported. That is a
 compatibility gap and an independent choice, not a copying finding, and it is
-not evidence of independence either.
+not evidence of independence either.~~
+**Superseded at HEAD `a93a109` (§16.6):** RePlay3DO now implements `0x83`
+(`READ_ID_RESPONSE`, `crates/replay3do-core/src/cdrom.rs:118`, handler at
+`:767`) and returns the reference-observed persona (`0x0010` MEI /
+`0x0001` CD-ROM), including the XBUS-controller variant. That is a
+compatibility change, not a provenance clearance: the persona bytes remain
+observed-reference-derived behavioural data, and they are not evidence of
+independence.
 
 The round-10 replacement of the `0xBADACCE5` sentinel closed a provenance item
 only. It is not hardware-confirmed and does not resolve the legal question;
@@ -598,7 +606,7 @@ only. It is not hardware-confirmed and does not resolve the legal question;
 `LICENSE` (MIT) and `.gitignore`. It has no implementation and is **not
 usable**, so it was not used. No Issue was opened and nothing was posted.
 
-### 16.5 Remaining technical blockers
+### 16.5 Remaining technical blockers (as recorded in round 11)
 
 * DSP shifter/ALU and CLIO CSTAT composition: independent re-derivation from
   hardware documentation, or a documented clean-room note, is still missing.
@@ -607,3 +615,41 @@ usable**, so it was not used. No Issue was opened and nothing was posted.
 * 5DO/4DO code could not be compared (no local 5DO source, no 4DO checkout).
 * Comparator v2 cannot detect reordered or rewritten logic; semantic review
   remains manual.
+
+## 16.6 Round 14 re-verification (HEAD `a93a109`)
+
+Round 14 re-checked the open provenance items against the code rather than
+against earlier notes. Facts below are **verified at HEAD `a93a109`**; the
+earlier round records are kept unchanged above. This is the single
+consolidated provenance ledger; no separate document is created.
+
+Stale references corrected: §13.3 and §15 use pre-rename paths such as
+`cpu/src/lib.rs`; the current paths are `crates/replay3do-*/src/`. Line
+numbers in earlier sections are historical and are not renumbered here.
+
+| Provenance item | Current location at `a93a109` | Verified state |
+|---|---|---|
+| DSP shifter map, ALU grouping, CLIP constants, feedback layout | `crates/replay3do-dsp/src/lib.rs`; `SHIFT_TABLE` at 622-655, `CLIP_POSITIVE` at 583, `CLIP_NEGATIVE` at 586 | Still `PROVENANCE_REVIEW_REQUIRED`; the code documents the assignment as observed from reference behaviour |
+| CLIO CSTAT composition | `crates/replay3do-clio/src/lib.rs:318-338` | Still `PROVENANCE_REVIEW_REQUIRED`; mask composition and statement order remain reference-observed |
+| ROM fetch cost | `crates/replay3do-core/src/bus.rs:62` (`ROM_FETCH_CYCLES = 17`) | Still provisional: reference `35/2` rounded down; no in-repo hardware measurement |
+| MADAM line table | `crates/replay3do-madam/src/lib.rs:306` (`PIXELS_PER_LINE_MODULO`) | Table values match the reference; the array type annotation is the only new expression |
+| CD fixed responses | `crates/replay3do-core/src/cdrom.rs` (`0x82`, `0x8B`, `0x8C`, `0x8D`) | Still observed-reference behavioural data; no independent evidence for the bytes |
+| READ_ID persona (`0x83`) | `crates/replay3do-core/src/cdrom.rs:118`, handler `:767`, XBUS variant `:142` | Implemented now; §16.1's "leaves unsupported" text is superseded. Still not a provenance clearance |
+| AI-assisted provenance limitation | §3, §9 | Unchanged: origin is this project under supervision; model-training provenance cannot be proven |
+
+### 16.6.1 License and dependency state
+
+* **No LICENSE file exists and none of the 11 crates has a `license` field**
+  (verified: `crates/*/Cargo.toml`). This is an Owner decision (LA-01); this
+  audit does not add one.
+* The dependency inventory (154 third-party packages) shows no dependency
+  incompatible with MIT distribution. The closest case is `r-efi`
+  (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, MIT elected). Apache-2.0-only
+  crates (`lzma-rust2`, `rusty_flac`, `zopfli`) are allowed by their own
+  permissive terms.
+* Supply chain, not license: `bincode 1.3.3` (`RUSTSEC-2025-0141`) and
+  `zip 2.6.1` (via `zmd-core`) advisories remain engineering follow-up items
+  (LA-03/LA-04).
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** MIT legal
+eligibility is not resolved by this round.

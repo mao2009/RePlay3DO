@@ -59,8 +59,10 @@ impl InputState {
 
     pub fn press(&mut self, port: usize, button: u16) {
         if let Some(p) = self.ports.get_mut(port) {
+            if button != 0 {
+                p.connected = true;
+            }
             p.buttons |= button;
-            p.connected = true;
         }
     }
 
@@ -71,15 +73,135 @@ impl InputState {
     }
 
     pub fn read(&self, _offset: u32) -> u32 {
-        self.ports
-            .get(self.selected)
-            .map(|p| p.buttons as u32)
-            .unwrap_or(0xF0)
+        match self.ports.get(self.selected) {
+            // A disconnected port has no button state; do not report the
+            // bits left over from before it was unplugged.
+            Some(p) if p.connected => p.buttons as u32,
+            Some(_) => 0,
+            None => 0xF0,
+        }
     }
 
     pub fn write(&mut self, offset: u32, value: u32) {
         if offset < 0x2000 {
             self.selected = ((value >> 16) & 1) as usize;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_BUTTONS: [u16; 14] = [
+        PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_A, PAD_B, PAD_C, PAD_START, PAD_X, PAD_Y, PAD_Z,
+        PAD_L1, PAD_R1, PAD_P,
+    ];
+
+    #[test]
+    fn every_button_is_a_distinct_bit() {
+        let mut seen = 0u16;
+        for button in ALL_BUTTONS {
+            assert_eq!(button.count_ones(), 1, "{button:#x} is not a single bit");
+            assert_eq!(seen & button, 0, "{button:#x} overlaps another button");
+            seen |= button;
+        }
+        assert_eq!(seen.count_ones(), ALL_BUTTONS.len() as u32);
+    }
+
+    #[test]
+    fn press_and_release_transitions() {
+        let mut input = InputState::new();
+        input.press(0, PAD_A);
+        assert_eq!(input.ports[0].buttons, PAD_A);
+        input.press(0, PAD_B);
+        assert_eq!(input.ports[0].buttons, PAD_A | PAD_B);
+        input.release(0, PAD_A);
+        assert_eq!(input.ports[0].buttons, PAD_B);
+        input.release(0, PAD_B);
+        assert_eq!(input.ports[0].buttons, 0);
+    }
+
+    #[test]
+    fn opposite_directions_are_independent() {
+        let mut input = InputState::new();
+        input.press(0, PAD_UP);
+        input.press(0, PAD_DOWN);
+        assert_eq!(input.ports[0].buttons, PAD_UP | PAD_DOWN);
+        input.release(0, PAD_UP);
+        assert_eq!(input.ports[0].buttons, PAD_DOWN);
+        input.press(0, PAD_LEFT);
+        input.press(0, PAD_RIGHT);
+        assert_eq!(
+            input.ports[0].buttons,
+            PAD_DOWN | PAD_LEFT | PAD_RIGHT,
+            "directions must not cancel each other"
+        );
+    }
+
+    #[test]
+    fn set_buttons_replaces_the_state_and_connects_the_port() {
+        let mut input = InputState::new();
+        assert!(!input.ports[1].connected);
+        input.set_buttons(1, PAD_START | PAD_C);
+        assert!(input.ports[1].connected);
+        assert_eq!(input.ports[1].buttons, PAD_START | PAD_C);
+        input.set_buttons(1, PAD_X);
+        assert_eq!(input.ports[1].buttons, PAD_X);
+    }
+
+    #[test]
+    fn press_connects_a_port_but_empty_press_and_release_do_not() {
+        let mut input = InputState::new();
+        input.press(1, 0);
+        assert!(!input.ports[1].connected);
+        input.press(1, PAD_A);
+        assert!(input.ports[1].connected);
+        input.ports[1].connected = false;
+        input.release(1, PAD_A);
+        assert!(!input.ports[1].connected);
+        assert_eq!(input.ports[1].buttons, 0);
+    }
+
+    #[test]
+    fn read_reports_the_selected_port() {
+        let mut input = InputState::new();
+        input.set_buttons(0, PAD_A);
+        input.set_buttons(1, PAD_B);
+        assert_eq!(input.read(0), PAD_A as u32);
+        input.write(0, 1 << 16);
+        assert_eq!(input.selected, 1);
+        assert_eq!(input.read(0), PAD_B as u32);
+        input.write(0, 0);
+        assert_eq!(input.selected, 0);
+        assert_eq!(input.read(0), PAD_A as u32);
+    }
+
+    #[test]
+    fn read_ignores_stale_bits_of_a_disconnected_pad() {
+        let mut input = InputState::new();
+        input.ports[1].buttons = PAD_A | PAD_START;
+        input.write(0, 1 << 16);
+        assert!(!input.ports[1].connected);
+        assert_eq!(input.read(0), 0);
+    }
+
+    #[test]
+    fn write_outside_the_sport_window_does_not_select() {
+        let mut input = InputState::new();
+        input.write(0x2000, 1 << 16);
+        assert_eq!(input.selected, 0);
+        input.write(0x1FFF, 1 << 16);
+        assert_eq!(input.selected, 1);
+    }
+
+    #[test]
+    fn out_of_range_port_access_is_ignored() {
+        let mut input = InputState::new();
+        input.press(9, PAD_A);
+        input.release(9, PAD_A);
+        input.set_buttons(9, PAD_B);
+        assert_eq!(input.ports[0].buttons, 0);
+        assert_eq!(input.ports[1].buttons, 0);
     }
 }

@@ -74,6 +74,21 @@ pub const TIMER_CONTROL_CASCADE: u32 = 0x4;
 pub const REG_DMA_ENABLE: u32 = 0x304;
 /// DMA disable/clear register (clears the bits written).
 pub const REG_DMA_CLEAR: u32 = 0x308;
+/// XBUS status/direction register. [`XBUS_DMA_DONE`] is the DMA completion
+/// flag: the DMA path clears it when a transfer starts and sets it when the
+/// transfer finishes.
+pub const REG_XBUS_STATUS: u32 = 0x400;
+/// XBUS DMA mode register. The reference tests [`XBUS_DMA_MODE_SELECT`]
+/// before choosing the DMA path; it is a plain guest-writable register and is
+/// not an acknowledge for the done flag.
+pub const REG_XBUS_DMA_MODE: u32 = 0x404;
+/// XBUS DMA completion flag in [`REG_XBUS_STATUS`].
+pub const XBUS_DMA_DONE: u32 = 0x80;
+/// A write to [`REG_XBUS_STATUS`] with this bit set is ignored (reference
+/// `opera_clio.c`, address 0x400).
+pub const XBUS_STATUS_WRITE_IGNORE: u32 = 0x800;
+/// DMA mode select bit in [`REG_XBUS_DMA_MODE`].
+pub const XBUS_DMA_MODE_SELECT: u32 = 0x200;
 pub const REG_DSP_SEMAPHORE: u32 = 0x17D0;
 pub const REG_DSP_RESET: u32 = 0x17E8;
 pub const REG_DSP_NOISE: u32 = 0x17F0;
@@ -165,7 +180,7 @@ impl Clio {
         let mut regs = vec![0; CLIO_REG_COUNT];
         // Power-on status and XBUS ready, as observed on the reference.
         regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
-        regs[(0x400 / 4) as usize] = 0x80;
+        regs[(REG_XBUS_STATUS / 4) as usize] = XBUS_DMA_DONE;
         // Clock-timer delay: the reference initialises 0x220 to 64 and the
         // boot driver reads it back into its timing block (0x26CC).
         regs[(REG_TIMER_DELAY / 4) as usize] = TIMER_DELAY_INIT;
@@ -186,7 +201,7 @@ impl Clio {
     pub fn reset(&mut self) {
         self.regs.fill(0);
         self.regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;
-        self.regs[(0x400 / 4) as usize] = 0x80;
+        self.regs[(REG_XBUS_STATUS / 4) as usize] = XBUS_DMA_DONE;
         self.regs[(REG_TIMER_DELAY / 4) as usize] = TIMER_DELAY_INIT;
         self.line_accum = 0;
         self.vcnt = 0;
@@ -233,6 +248,12 @@ impl Clio {
             REG_INT0_MASK => self.reg(REG_INT0_MASK) | INT0_SECONDARY,
             REG_INT1_PENDING => self.reg(REG_INT1_PENDING),
             REG_INT1_MASK => self.reg(REG_INT1_MASK),
+            // The reference mirrors the clear/mask-clear registers onto the
+            // pending/mask registers for reads (`addr_ &= ~4`).
+            REG_INT0_CLEAR => self.peek(REG_INT0_PENDING),
+            REG_INT0_MASK_CLEAR => self.peek(REG_INT0_MASK),
+            REG_INT1_CLEAR => self.peek(REG_INT1_PENDING),
+            REG_INT1_MASK_CLEAR => self.peek(REG_INT1_MASK),
             REG_TIMER_CONTROL0_CLEAR => self.reg(REG_TIMER_CONTROL0),
             REG_TIMER_CONTROL1_CLEAR => self.reg(REG_TIMER_CONTROL1),
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_read(),
@@ -305,13 +326,19 @@ impl Clio {
                 self.stats.dsp_data_writes += 1;
             }
             0x3000..=0x33FF => {
+                // The word index is 8 bits wide: the reference masks it with
+                // 0xFF (opera_clio.c, 0x3000 case), so the window repeats
+                // every 0x200 bytes. Each ARM word writes a hi/lo pair.
                 let addr = (((offset - 0x3000) >> 1) as u16) & 0xFF;
                 self.dsp.imem_write(addr, (value >> 16) as u16);
                 self.dsp.imem_write(addr + 1, value as u16);
                 self.stats.dsp_imem_writes += 1;
             }
             0x3400..=0x37FF => {
-                let addr = (((offset - 0x3400) >> 2) as u16) & 0xFF;
+                // ((0x37FF - 0x3400) >> 2) == 0xFF, so the reference's 0xFF
+                // mask is a no-op here: this window selects 256 distinct
+                // words, one per ARM word.
+                let addr = ((offset - 0x3400) >> 2) as u16;
                 self.dsp.imem_write(addr, value as u16);
                 self.stats.dsp_imem_writes += 1;
             }
@@ -365,6 +392,14 @@ impl Clio {
             REG_DMA_CLEAR => {
                 let old = self.reg(REG_DMA_ENABLE);
                 self.set_reg(REG_DMA_ENABLE, old & !value);
+            }
+            REG_XBUS_STATUS => {
+                // The reference replaces the register on write, so a guest
+                // write acknowledges (clears) the done flag. Bit 0x800 locks
+                // the write and leaves the register unchanged.
+                if value & XBUS_STATUS_WRITE_IGNORE == 0 {
+                    self.set_reg(REG_XBUS_STATUS, value);
+                }
             }
             REG_VINT0 | REG_VINT1 => self.set_reg(offset, value & VINT_MASK),
             REG_TIMER_BASE..=REG_TIMER_END => self.set_reg(offset, value & 0xFFFF),
@@ -507,13 +542,16 @@ impl Clio {
 
     /// Raise a vertical display interrupt (`INT_VINT0` or `INT_VINT1`).
     pub fn raise_vint(&mut self, bit: u32) {
-        let pending = self.reg(REG_INT0_PENDING);
-        self.set_reg(REG_INT0_PENDING, pending | bit);
+        self.raise_interrupt(bit);
     }
 
+    /// Raise an INT0 source. [`INT0_SECONDARY`] is a read-only summary of the
+    /// INT1 pair, so it is never latched as a source (the reference masks it
+    /// in `opera_clio_fiq_generate`); otherwise it would be a pending bit that
+    /// can never be dispatched.
     pub fn raise_interrupt(&mut self, bit: u32) {
         let pending = self.reg(REG_INT0_PENDING);
-        self.set_reg(REG_INT0_PENDING, pending | bit);
+        self.set_reg(REG_INT0_PENDING, pending | (bit & !INT0_SECONDARY));
     }
 
     /// Raise the CD-ROM/XBUS interrupt (INT0 bit 2, delivered as FIQ).
@@ -792,11 +830,11 @@ mod tests {
     fn power_on_state_survives_reset() {
         let mut c = Clio::new();
         assert_eq!(c.peek_raw(REG_CSTAT), CSTAT_PON);
-        assert_eq!(c.peek_raw(0x400), 0x80);
+        assert_eq!(c.peek_raw(REG_XBUS_STATUS), XBUS_DMA_DONE);
         c.poke(REG_CSTAT, 0);
         c.reset();
         assert_eq!(c.peek_raw(REG_CSTAT), CSTAT_PON);
-        assert_eq!(c.peek_raw(0x400), 0x80);
+        assert_eq!(c.peek_raw(REG_XBUS_STATUS), XBUS_DMA_DONE);
     }
 
     #[test]
@@ -824,5 +862,104 @@ mod tests {
         let mut c = Clio::new();
         c.poke(0x3400, 0x1234); // imem[0] = 0x1234
         assert_eq!(c.dsp.imem_read(0), 0x1234);
+    }
+
+    #[test]
+    fn dsp_imem_write_windows_use_the_reference_index_width() {
+        let mut c = Clio::new();
+        // 0x3000 window: 8-bit word index, hi/lo pair per ARM word.
+        c.poke(0x3000, 0x1111_2222);
+        assert_eq!(c.dsp.imem_read(0), 0x1111);
+        assert_eq!(c.dsp.imem_read(1), 0x2222);
+        // (0x3200 - 0x3000) >> 1 == 0x100, masked to 0: the documented alias.
+        c.poke(0x3200, 0x3333_4444);
+        assert_eq!(c.dsp.imem_read(0), 0x3333, "9-bit index aliases to 8 bits");
+        assert_eq!(c.dsp.imem_read(1), 0x4444);
+        // 0x3400 window: >>2 is already 8 bits, so addresses are distinct.
+        c.poke(0x3400, 0x5555);
+        c.poke(0x3500, 0x6666); // (0x3500 - 0x3400) >> 2 == 0x40
+        assert_eq!(c.dsp.imem_read(0), 0x5555);
+        assert_eq!(c.dsp.imem_read(0x40), 0x6666);
+    }
+
+    #[test]
+    fn xbus_status_write_replaces_the_register_and_acknowledges_done() {
+        let mut c = Clio::new();
+        assert_eq!(c.peek_raw(REG_XBUS_STATUS), XBUS_DMA_DONE);
+        c.poke(REG_XBUS_STATUS, 0);
+        assert_eq!(
+            c.peek_raw(REG_XBUS_STATUS),
+            0,
+            "a guest write is the acknowledge"
+        );
+        c.poke(REG_XBUS_STATUS, XBUS_DMA_DONE | XBUS_STATUS_WRITE_IGNORE);
+        assert_eq!(
+            c.peek_raw(REG_XBUS_STATUS),
+            0,
+            "writes with 0x800 are ignored"
+        );
+        c.poke(REG_XBUS_STATUS, XBUS_DMA_DONE);
+        assert_eq!(c.peek_raw(REG_XBUS_STATUS), XBUS_DMA_DONE);
+    }
+
+    #[test]
+    fn xbus_dma_mode_register_does_not_acknowledge_the_done_flag() {
+        let mut c = Clio::new();
+        c.poke(REG_XBUS_DMA_MODE, XBUS_DMA_MODE_SELECT);
+        assert_eq!(c.peek_raw(REG_XBUS_DMA_MODE), XBUS_DMA_MODE_SELECT);
+        assert_eq!(
+            c.peek_raw(REG_XBUS_STATUS),
+            XBUS_DMA_DONE,
+            "0x404 is a mode register; 0x400 holds the done flag"
+        );
+    }
+
+    #[test]
+    fn clear_registers_read_back_as_their_pending_and_mask_registers() {
+        let mut c = Clio::new();
+        c.poke(REG_INT0_PENDING, 0x4);
+        assert_eq!(c.peek(REG_INT0_CLEAR), 0x4);
+        c.poke(REG_INT0_MASK, 0x4);
+        assert_eq!(c.peek(REG_INT0_MASK_CLEAR), c.peek(REG_INT0_MASK));
+        c.poke(REG_INT1_PENDING, 0x1);
+        assert_eq!(c.peek(REG_INT1_CLEAR), 0x1);
+        c.poke(REG_INT1_MASK, 0x1);
+        assert_eq!(c.peek(REG_INT1_MASK_CLEAR), 0x1);
+        // The INT1 summary shows through the mirrored INT0 pending read too.
+        assert_eq!(c.peek(REG_INT0_CLEAR) & INT0_SECONDARY, INT0_SECONDARY);
+    }
+
+    #[test]
+    fn raising_the_int0_secondary_summary_bit_is_ignored() {
+        let mut c = Clio::new();
+        c.raise_interrupt(INT0_SECONDARY);
+        assert_eq!(c.reg(REG_INT0_PENDING), 0, "bit 31 is not a source");
+        assert_eq!(c.peek(REG_INT0_PENDING), 0);
+        assert!(!c.fiq_line());
+    }
+
+    #[test]
+    fn timer_interrupt_bits_do_not_collide_with_other_int0_sources() {
+        let mut seen = 0;
+        for timer in (1..TIMER_COUNT).step_by(2) {
+            let mut c = Clio::new();
+            c.poke(REG_TIMER_BASE + timer as u32 * 8, 0);
+            c.set_timer_control(timer, TIMER_CONTROL_DECREMENT);
+            c.tick(scan_cycles(&c));
+            let expected = 1 << (10 - (timer >> 1));
+            assert_eq!(c.reg(REG_INT0_PENDING), expected, "timer {timer}");
+            assert_eq!(seen & expected, 0, "timer {timer} shares a bit");
+            seen |= expected;
+        }
+        assert_eq!(seen, 0x7F8, "odd timers occupy INT0 bits 3..=10");
+        for other in [INT_VINT0, INT_VINT1, INT_CDROM, INT_XBUS_DMA] {
+            assert_eq!(seen & other, 0, "timer bits collide with {other:#x}");
+        }
+        // Even timers never raise an interrupt.
+        let mut c = Clio::new();
+        c.poke(REG_TIMER_BASE, 0);
+        c.set_timer_control(0, TIMER_CONTROL_DECREMENT);
+        c.tick(scan_cycles(&c));
+        assert_eq!(c.reg(REG_INT0_PENDING), 0);
     }
 }

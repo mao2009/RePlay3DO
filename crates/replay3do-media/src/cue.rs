@@ -162,7 +162,7 @@ impl CueDisc {
                 "INDEX" => {
                     let idx = words.next().unwrap_or("0");
                     let msf = words.next().unwrap_or("00:00:00");
-                    if idx == "01" {
+                    if idx.parse::<u8>().ok() == Some(1) {
                         cur_index01 = msf_to_lba(msf);
                     }
                 }
@@ -194,55 +194,65 @@ impl CueDisc {
             files.push(File::open(p)?);
         }
 
-        // Resolve per-track file offsets and lengths. For the first file the
-        // file starts at disc LBA 0; for later files it starts at the first
-        // track that references it.
+        // INDEX values are offsets from the start of their FILE, so the files
+        // of a multi-file sheet are laid out back to back on the disc. Sector
+        // counts use the format of the first track in each file.
+        let mut file_raw = vec![0usize; file_paths.len()];
+        let mut file_sectors = vec![0u32; file_paths.len()];
+        for track in &tracks {
+            let f = track.file_index;
+            if file_raw[f] == 0 {
+                let raw = track.info.form.raw_size();
+                file_raw[f] = raw;
+                file_sectors[f] = (files[f].metadata()?.len() / raw as u64) as u32;
+            }
+        }
+
+        let mut file_base = vec![0u32; file_paths.len()];
+        let mut next_base = 0u32;
+        for f in 0..file_paths.len() {
+            file_base[f] = next_base;
+            next_base = next_base.saturating_add(file_sectors[f]);
+        }
+
+        // Offsets are file relative. INDEX values inside one file must not go
+        // backwards (a track cannot start before the previous track).
+        let index_lba: Vec<u32> = tracks.iter().map(|t| t.info.start_lba).collect();
+        let mut file_last_index = vec![None; file_paths.len()];
         for i in 0..tracks.len() {
-            let file_index = tracks[i].file_index;
-            let base_lba = tracks
-                .iter()
-                .take(i + 1)
-                .find(|t| t.file_index == file_index)
-                .map(|t| t.info.start_lba)
-                .unwrap_or(0);
-            let base_lba = if file_index == 0 { 0 } else { base_lba };
-            let raw = tracks[i].info.form.raw_size() as u64;
-            let delta = tracks[i]
-                .info
-                .start_lba
-                .checked_sub(base_lba)
-                .ok_or_else(|| {
-                    MediaError::Malformed(format!(
-                        "track {} starts before the first track of its file",
+            let f = tracks[i].file_index;
+            if let Some(prev) = file_last_index[f] {
+                if index_lba[i] < prev {
+                    return Err(MediaError::Malformed(format!(
+                        "track {} starts before the previous track of its file",
                         tracks[i].info.number
-                    ))
-                })?;
-            tracks[i].info.file_offset = delta as u64 * raw;
-            let _ = base_lba;
+                    )));
+                }
+            }
+            file_last_index[f] = Some(index_lba[i]);
+            tracks[i].info.file_offset =
+                index_lba[i] as u64 * tracks[i].info.form.raw_size() as u64;
+        }
+
+        // Place each track at its file's disc base.
+        for i in 0..tracks.len() {
+            let f = tracks[i].file_index;
+            tracks[i].info.start_lba = file_base[f].checked_add(index_lba[i]).ok_or_else(|| {
+                MediaError::Malformed(format!(
+                    "track {} has an out-of-range INDEX",
+                    tracks[i].info.number
+                ))
+            })?;
         }
 
         // Compute track lengths from the next track start or the file end.
         for i in 0..tracks.len() {
+            let f = tracks[i].file_index;
             let start = tracks[i].info.start_lba;
-            let file_index = tracks[i].file_index;
-            let raw = tracks[i].info.form.raw_size() as u64;
-            let file_sectors = (files[file_index].metadata()?.len() / raw) as u32;
-            // Use the same base convention as the offset loop above: file 0
-            // starts at disc LBA 0, later files at their first track.
-            let base = if file_index == 0 {
-                0
-            } else {
-                tracks
-                    .iter()
-                    .find(|t| t.file_index == file_index)
-                    .map(|t| t.info.start_lba)
-                    .unwrap_or(0)
-            };
-            let file_end = base.saturating_add(file_sectors);
-            let next = tracks
+            let file_end = file_base[f].saturating_add(file_sectors[f]);
+            let next = tracks[i + 1..]
                 .iter()
-                .skip(i + 1)
-                .find(|t| t.file_index == file_index)
+                .find(|t| t.file_index == f)
                 .map(|t| t.info.start_lba);
             let end = next.map(|n| n.min(file_end)).unwrap_or(file_end);
             tracks[i].info.sectors = end.saturating_sub(start);
@@ -327,7 +337,52 @@ impl DiscBackend for CueDisc {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::msf_to_lba;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("replay3do-cue-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write a raw Mode 1/2352 image whose user-data byte is `payload`.
+    fn write_bin(dir: &Path, name: &str, sectors: &[u8]) -> PathBuf {
+        let mut image = Vec::with_capacity(sectors.len() * RAW_SECTOR_SIZE);
+        for &payload in sectors {
+            let mut raw = vec![0u8; RAW_SECTOR_SIZE];
+            raw[16..16 + MODE1_SECTOR_SIZE].fill(payload);
+            image.extend_from_slice(&raw);
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, image).unwrap();
+        path
+    }
+
+    fn write_cue(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
 
     #[test]
     fn msf_parsing_and_overflow() {
@@ -335,5 +390,106 @@ mod tests {
         assert_eq!(msf_to_lba("01:00:00"), Some(4500));
         assert_eq!(msf_to_lba("0x:00:00"), None);
         assert_eq!(msf_to_lba("4000000000:00:00"), None);
+    }
+
+    #[test]
+    fn single_file_cue_is_usable_without_a_playlist() {
+        let dir = TempDir::new();
+        write_bin(dir.path(), "disc.bin", &[0x11, 0x22]);
+        let cue = write_cue(
+            dir.path(),
+            "disc.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+        );
+        let mut disc = CueDisc::open(&cue).unwrap();
+        assert_eq!(disc.toc().tracks.len(), 1);
+        assert_eq!(disc.toc().tracks[0].start_lba, 0);
+        assert_eq!(disc.toc().tracks[0].sectors, 2);
+        assert_eq!(disc.toc().leadout_lba, 2);
+
+        let mut out = [0u8; MODE1_SECTOR_SIZE];
+        assert!(disc.read_sector(0, &mut out).unwrap());
+        assert!(out.iter().all(|&b| b == 0x11));
+        assert!(disc.read_sector(1, &mut out).unwrap());
+        assert!(out.iter().all(|&b| b == 0x22));
+        assert!(disc.read_sector(2, &mut out).is_err());
+    }
+
+    #[test]
+    fn multi_file_cue_places_each_file_after_the_previous_one() {
+        let dir = TempDir::new();
+        write_bin(dir.path(), "a.bin", &[0xAA, 0xAA]);
+        write_bin(dir.path(), "b.bin", &[0xBB, 0xBB, 0xBB]);
+        let cue = write_cue(
+            dir.path(),
+            "multi.cue",
+            "FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n\
+             FILE \"b.bin\" BINARY\n  TRACK 02 MODE1/2352\n    INDEX 01 00:00:00\n",
+        );
+        let mut disc = CueDisc::open(&cue).unwrap();
+        let toc = disc.toc();
+        assert_eq!(toc.tracks.len(), 2);
+        assert_eq!(toc.tracks[0].start_lba, 0);
+        assert_eq!(toc.tracks[0].sectors, 2);
+        assert_eq!(toc.tracks[1].start_lba, 2);
+        assert_eq!(toc.tracks[1].sectors, 3);
+        assert_eq!(toc.leadout_lba, 5);
+
+        let mut out = [0u8; MODE1_SECTOR_SIZE];
+        assert!(disc.read_sector(1, &mut out).unwrap());
+        assert!(out.iter().all(|&b| b == 0xAA));
+        assert!(disc.read_sector(2, &mut out).unwrap());
+        assert!(
+            out.iter().all(|&b| b == 0xBB),
+            "sector 2 must come from the second file"
+        );
+    }
+
+    #[test]
+    fn index_01_may_be_written_without_a_leading_zero() {
+        let dir = TempDir::new();
+        write_bin(dir.path(), "disc.bin", &[0x33]);
+        let cue = write_cue(
+            dir.path(),
+            "disc.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 1 00:00:00\n",
+        );
+        let disc = CueDisc::open(&cue).unwrap();
+        assert_eq!(disc.toc().tracks[0].start_lba, 0);
+        assert_eq!(disc.toc().tracks[0].sectors, 1);
+    }
+
+    #[test]
+    fn track_without_index_01_is_rejected() {
+        let dir = TempDir::new();
+        write_bin(dir.path(), "disc.bin", &[0x44]);
+        let cue = write_cue(
+            dir.path(),
+            "disc.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2352\n",
+        );
+        let err = match CueDisc::open(&cue) {
+            Ok(_) => panic!("track without INDEX 01 must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no INDEX 01"), "{err}");
+    }
+
+    #[test]
+    fn backwards_index_in_one_file_is_rejected() {
+        let dir = TempDir::new();
+        write_bin(dir.path(), "disc.bin", &[0; 4]);
+        let cue = write_cue(
+            dir.path(),
+            "disc.cue",
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n\
+               TRACK 02 MODE1/2352\n    INDEX 01 00:00:02\n\
+               TRACK 03 MODE1/2352\n    INDEX 01 00:00:01\n",
+        );
+        let err = match CueDisc::open(&cue) {
+            Ok(_) => panic!("backwards INDEX must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("starts before"), "{err}");
     }
 }

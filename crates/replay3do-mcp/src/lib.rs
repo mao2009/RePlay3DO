@@ -12,17 +12,24 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use replay3do_core::{
-    Machine, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_START, PAD_UP,
+    FrameResult, Machine, Performance, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT,
+    PAD_START, PAD_UP,
 };
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SERVER_NAME: &str = "replay3do";
 pub const MAX_FRAMES_PER_CALL: u64 = 600;
+/// Upper bound for the optional wall-clock budget of `run_frames`.
+pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_MEMORY_READ: usize = 65536;
+/// Downscaled framebuffer digest grid (columns x rows).
+const DIGEST_COLS: u32 = 16;
+const DIGEST_ROWS: u32 = 12;
 /// Highest valid address in the 3DO memory map (ANVIL ROM alias + 1 MiB).
 pub const ADDRESS_SPACE_LIMIT: u32 = 0x0800_0000;
 
@@ -54,6 +61,9 @@ pub struct McpServer {
     allowed_root: PathBuf,
     debug: bool,
     history: Vec<Value>,
+    /// Framebuffer digest observed by the previous `emulator_status` call,
+    /// used to report whether the picture changed since then.
+    last_framebuffer_hash: Option<u64>,
 }
 
 impl McpServer {
@@ -66,6 +76,7 @@ impl McpServer {
             allowed_root,
             debug,
             history: Vec::new(),
+            last_framebuffer_hash: None,
         }
     }
 
@@ -185,8 +196,8 @@ impl McpServer {
             ),
             tool(
                 "run_frames",
-                "Run a bounded number of frames.",
-                json!({"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": MAX_FRAMES_PER_CALL}}, "required": ["count"]}),
+                "Run a bounded number of frames, optionally stopping at a wall-clock timeout.",
+                json!({"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": MAX_FRAMES_PER_CALL}, "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS}}, "required": ["count"]}),
             ),
             tool(
                 "controller_input",
@@ -243,20 +254,57 @@ impl McpServer {
 
     fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value, ToolError> {
         match name {
-            "emulator_status" => Ok(text_content(json!({
-                "running": self.machine.is_running(),
-                "paused": self.machine.is_paused(),
-                "frames": self.machine.frames,
-                "bios_present": self.machine.bios_present(),
-                "disc": self.machine.current_disc(),
-                "disc_count": self.machine.disc_count(),
-                "swap_policy": self.machine.swap_policy().as_str(),
-                "registers": self.machine.registers(),
-                "performance": self.machine.performance(),
-                "nvram": self.machine.nvram_info(),
-                "debug_mode": self.debug,
-                "history": self.history.iter().rev().take(10).collect::<Vec<_>>(),
-            }))),
+            "emulator_status" => {
+                let registers = self.machine.registers();
+                let performance = self.machine.performance();
+                let (framebuffer_hash, non_black_pixels, width, height) =
+                    framebuffer_digest(&self.machine);
+                let framebuffer_changed = self
+                    .last_framebuffer_hash
+                    .is_some_and(|previous| previous != framebuffer_hash);
+                self.last_framebuffer_hash = Some(framebuffer_hash);
+                let stage = boot_stage(self.machine.frames, &performance, framebuffer_changed);
+                let boot = json!({
+                    "stage": stage,
+                    "pc": registers.pc,
+                    "cpsr": registers.cpsr,
+                    "mode": registers.mode.clone(),
+                    "cd_commands": performance.cdrom_commands,
+                    "cd_last_command": performance.cdrom_last_command,
+                    "cd_sectors": performance.cdrom_sectors,
+                    "dma_count": performance.xbus_dmas,
+                    "cel_pixels": performance.cel_pixels,
+                    "framebuffer": {
+                        "hash": format!("{framebuffer_hash:016x}"),
+                        "changed": framebuffer_changed,
+                        "non_black_pixels": non_black_pixels,
+                        "width": width,
+                        "height": height,
+                    },
+                    "milestones": {
+                        "arm_executing": self.machine.frames > 0,
+                        "disc_activity": performance.cdrom_commands > 0,
+                        "dma_activity": performance.xbus_dmas > 0,
+                        "graphics_activity": performance.cel_pixels > 0,
+                        "framebuffer_changed": framebuffer_changed,
+                    },
+                });
+                Ok(text_content(json!({
+                    "running": self.machine.is_running(),
+                    "paused": self.machine.is_paused(),
+                    "frames": self.machine.frames,
+                    "bios_present": self.machine.bios_present(),
+                    "disc": self.machine.current_disc(),
+                    "disc_count": self.machine.disc_count(),
+                    "swap_policy": self.machine.swap_policy().as_str(),
+                    "boot": boot,
+                    "registers": registers,
+                    "performance": performance,
+                    "nvram": self.machine.nvram_info(),
+                    "debug_mode": self.debug,
+                    "history": self.history.iter().rev().take(10).collect::<Vec<_>>(),
+                })))
+            }
             "load_game" | "insert_disc" => {
                 if let Some(path) = args.get("path").and_then(|p| p.as_str()) {
                     let path = self.check_path(path)?;
@@ -320,12 +368,39 @@ impl McpServer {
                         "count must be between 1 and {MAX_FRAMES_PER_CALL}"
                     )));
                 }
-                let r = self.machine.run_frames(count)?;
+                let timeout_ms = match args.get("timeout_ms") {
+                    None => None,
+                    Some(value) => {
+                        let ms = value.as_u64().ok_or_else(|| {
+                            ToolError::new("timeout_ms must be a non-negative integer")
+                        })?;
+                        if ms == 0 || ms > MAX_TIMEOUT_MS {
+                            return Err(ToolError::new(format!(
+                                "timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"
+                            )));
+                        }
+                        Some(ms)
+                    }
+                };
+                let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+                let mut frames_run = 0u64;
+                let mut timed_out = false;
+                let mut last = FrameResult::default();
+                while frames_run < count {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        timed_out = true;
+                        break;
+                    }
+                    last = self.machine.run_frame()?;
+                    frames_run += 1;
+                }
                 Ok(text_content(json!({
                     "frames": count,
-                    "last_frame": r.frame,
-                    "cycles": r.cycles,
-                    "instructions": r.instructions,
+                    "frames_run": frames_run,
+                    "timed_out": timed_out,
+                    "last_frame": last.frame,
+                    "cycles": last.cycles,
+                    "instructions": last.instructions,
                 })))
             }
             "controller_input" => {
@@ -459,6 +534,52 @@ impl McpServer {
     }
 }
 
+/// FNV-1a hash of a downscaled luminance grid, plus the count of non-black
+/// pixels and the framebuffer dimensions. Cheap enough to poll every status
+/// call while still changing when the picture changes.
+fn framebuffer_digest(machine: &Machine) -> (u64, u64, u32, u32) {
+    let (framebuffer, width, height) = machine.screenshot();
+    let mut cells = vec![0u64; (DIGEST_COLS * DIGEST_ROWS) as usize];
+    let mut non_black_pixels = 0u64;
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = framebuffer[(y * width + x) as usize];
+            if pixel & 0x00ff_ffff != 0 {
+                non_black_pixels += 1;
+            }
+            let cell_x = x * DIGEST_COLS / width;
+            let cell_y = y * DIGEST_ROWS / height;
+            let luminance = ((pixel >> 16) & 0xff) + ((pixel >> 8) & 0xff) + (pixel & 0xff);
+            cells[(cell_y * DIGEST_COLS + cell_x) as usize] += luminance as u64;
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for cell in cells {
+        hash ^= cell;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash, non_black_pixels, width, height)
+}
+
+/// Coarse boot progress derived from observable counters. This is a
+/// heuristic for autoplay/polling, not a definitive title detection.
+fn boot_stage(frames: u64, performance: &Performance, framebuffer_changed: bool) -> &'static str {
+    if frames == 0 {
+        return "reset";
+    }
+    if performance.cdrom_commands == 0 {
+        return "bios";
+    }
+    if performance.cel_pixels == 0 {
+        return "disc_access";
+    }
+    if framebuffer_changed {
+        "running"
+    } else {
+        "rendering"
+    }
+}
+
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": input_schema})
 }
@@ -565,6 +686,13 @@ mod tests {
             !names.contains(&"write_memory"),
             "write_memory must be debug-only"
         );
+        let run_frames = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "run_frames")
+            .unwrap();
+        assert!(run_frames["inputSchema"]["properties"]["timeout_ms"].is_object());
     }
 
     #[test]
@@ -587,6 +715,103 @@ mod tests {
             .handle_message(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_frames","arguments":{"count":100000}}}))
             .unwrap();
         assert!(resp["error"]["message"].as_str().unwrap().contains("count"));
+    }
+
+    #[test]
+    fn emulator_status_reports_boot_diagnostics() {
+        let mut s = server();
+        let status = |s: &mut McpServer| {
+            s.handle_message(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"emulator_status","arguments":{}}}))
+                .unwrap()
+        };
+        let resp = status(&mut s);
+        let boot = &resp["result"]["structuredContent"]["boot"];
+        assert!(boot["pc"].is_u64());
+        assert!(boot["cpsr"].is_u64());
+        assert!(boot["mode"].is_string());
+        assert_eq!(boot["cd_commands"], 0);
+        assert_eq!(boot["dma_count"], 0);
+        assert_eq!(boot["cel_pixels"], 0);
+        assert_eq!(boot["stage"], "reset");
+        assert_eq!(boot["milestones"]["arm_executing"], false);
+        assert!(boot["framebuffer"]["hash"].is_string());
+        assert!(boot["framebuffer"]["width"].as_u64().unwrap() > 0);
+
+        let _ = s
+            .handle_message(json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"run_frames","arguments":{"count":1}}}))
+            .unwrap();
+        let resp = status(&mut s);
+        let boot = &resp["result"]["structuredContent"]["boot"];
+        assert_eq!(boot["milestones"]["arm_executing"], true);
+        assert_ne!(boot["stage"], "reset");
+    }
+
+    #[test]
+    fn framebuffer_digest_tracks_changes() {
+        let mut s = server();
+        let status = |s: &mut McpServer| {
+            s.handle_message(json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"emulator_status","arguments":{}}}))
+                .unwrap()
+        };
+        let first = status(&mut s);
+        assert_eq!(
+            first["result"]["structuredContent"]["boot"]["framebuffer"]["changed"],
+            false
+        );
+        s.machine.bus.madam.framebuffer[0] = 0x00ff_ffff;
+        let second = status(&mut s);
+        assert_eq!(
+            second["result"]["structuredContent"]["boot"]["framebuffer"]["changed"],
+            true
+        );
+        assert_ne!(
+            first["result"]["structuredContent"]["boot"]["framebuffer"]["hash"],
+            second["result"]["structuredContent"]["boot"]["framebuffer"]["hash"]
+        );
+    }
+
+    #[test]
+    fn controller_input_presses_and_releases() {
+        let mut s = server();
+        let call = |s: &mut McpServer, args: Value| {
+            s.handle_message(json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"controller_input","arguments":args}}))
+                .unwrap()
+        };
+        let resp = call(&mut s, json!({"port":0,"press":["a"]}));
+        let buttons = resp["result"]["structuredContent"]["buttons"]
+            .as_u64()
+            .unwrap() as u16;
+        assert_eq!(buttons & PAD_A, PAD_A);
+        let resp = call(&mut s, json!({"port":0,"release":["a"]}));
+        let buttons = resp["result"]["structuredContent"]["buttons"]
+            .as_u64()
+            .unwrap() as u16;
+        assert_eq!(buttons & PAD_A, 0);
+        let resp = call(&mut s, json!({"port":0,"press":["turbo"]}));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown button"));
+    }
+
+    #[test]
+    fn run_frames_timeout_is_validated_and_reported() {
+        let mut s = server();
+        let call = |s: &mut McpServer, args: Value| {
+            s.handle_message(json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"run_frames","arguments":args}}))
+                .unwrap()
+        };
+        for bad in [json!(0), json!(MAX_TIMEOUT_MS + 1), json!("soon")] {
+            let resp = call(&mut s, json!({"count":1,"timeout_ms":bad}));
+            assert!(resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("timeout_ms"));
+        }
+        let resp = call(&mut s, json!({"count":2,"timeout_ms":1000}));
+        assert_eq!(resp["result"]["structuredContent"]["frames_run"], 2);
+        assert_eq!(resp["result"]["structuredContent"]["timed_out"], false);
+        assert_eq!(s.machine.frames, 2);
     }
 
     #[test]

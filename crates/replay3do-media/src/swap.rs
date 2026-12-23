@@ -84,6 +84,11 @@ struct Slot {
 pub struct MediaManager {
     slots: Vec<Slot>,
     current: Option<usize>,
+    /// Path of the image that was actually inserted. Kept across an eject so
+    /// that reinserting the same disc is recognised, and left untouched by
+    /// [`MediaManager::replace_index`] so replacing the selected image counts
+    /// as a disc change.
+    inserted_path: Option<PathBuf>,
     policy: SwapPolicy,
     ejected: bool,
     media_selection: usize,
@@ -96,6 +101,7 @@ impl MediaManager {
         Self {
             slots: Vec::new(),
             current: None,
+            inserted_path: None,
             policy,
             ejected: true,
             media_selection: 0,
@@ -117,9 +123,11 @@ impl MediaManager {
         for path in paths {
             slots.push(Slot { path, disc: None });
         }
+        let inserted_path = index.and_then(|i| slots.get(i)).map(|s| s.path.clone());
         let mut manager = Self {
             slots,
             current: None,
+            inserted_path,
             policy,
             ejected: true,
             media_selection: 0,
@@ -187,13 +195,17 @@ impl MediaManager {
             if playlist.entries.is_empty() {
                 return Err(MediaError::Malformed("M3U playlist is empty".into()));
             }
+            let mut first = None;
             for entry in playlist.entries {
-                self.find_or_add_slot(entry);
+                let index = self.find_or_add_slot(entry);
+                first.get_or_insert(index);
             }
-            self.insert_index(0)
+            // Insert the playlist's first entry, not slot 0: the manager may
+            // already hold discs from an earlier open.
+            self.insert_index_within(first.unwrap(), root)
         } else {
             let index = self.find_or_add_slot(path.to_path_buf());
-            self.insert_index(index)
+            self.insert_index_within(index, root)
         }
     }
 
@@ -210,6 +222,11 @@ impl MediaManager {
     /// Reinserting the disc that is already selected (including after an
     /// eject) never triggers a reset.
     pub fn insert_index(&mut self, index: usize) -> Result<SwapReport> {
+        let root = self.allowed_root.clone();
+        self.insert_index_within(index, root.as_deref())
+    }
+
+    fn insert_index_within(&mut self, index: usize, root: Option<&Path>) -> Result<SwapReport> {
         if self.slots.get(index).is_none() {
             return Err(MediaError::Malformed(format!(
                 "disc index {index} out of range"
@@ -222,12 +239,14 @@ impl MediaManager {
             )));
         }
 
-        if self.current == Some(index) {
+        let same_disc = self.current == Some(index)
+            && self.inserted_path.as_deref() == Some(target_path.as_path());
+        if same_disc {
             if self.slots[index].disc.is_none() {
-                let root = self.allowed_root.clone();
-                self.slots[index].disc = Some(open_disc_within(&target_path, root.as_deref())?);
+                self.slots[index].disc = Some(open_disc_within(&target_path, root)?);
             }
             self.ejected = false;
+            self.inserted_path = Some(target_path.clone());
             return Ok(SwapReport {
                 changed: true,
                 same_disc: true,
@@ -238,16 +257,13 @@ impl MediaManager {
             });
         }
 
-        let from = self
-            .current
-            .and_then(|i| self.slots.get(i))
-            .map(|s| s.path.display().to_string());
+        let from = self.inserted_path.as_ref().map(|p| p.display().to_string());
 
         if self.slots[index].disc.is_none() {
-            let root = self.allowed_root.clone();
-            self.slots[index].disc = Some(open_disc_within(&target_path, root.as_deref())?);
+            self.slots[index].disc = Some(open_disc_within(&target_path, root)?);
         }
         self.current = Some(index);
+        self.inserted_path = Some(target_path.clone());
         self.ejected = false;
         self.media_selection = 0;
 
@@ -280,18 +296,27 @@ impl MediaManager {
 
     /// Eject the current disc. The slot keeps its path so it can be reinserted.
     pub fn eject(&mut self) -> SwapReport {
+        let changed = !self.ejected;
         let from = self
-            .current
-            .and_then(|i| self.slots.get(i))
-            .map(|s| s.path.display().to_string());
+            .inserted_path
+            .clone()
+            .or_else(|| {
+                self.current
+                    .and_then(|i| self.slots.get(i))
+                    .map(|s| s.path.clone())
+            })
+            .map(|p| p.display().to_string());
         if let Some(i) = self.current {
             self.slots[i].disc = None;
         }
-        // Keep `current` as the selected image; only the tray is open.
+        // Keep `current` (and the inserted path) as the selected image; only
+        // the tray is open, so reinserting it is still the same disc.
         self.ejected = true;
-        self.history.push("eject".into());
+        if changed {
+            self.history.push("eject".into());
+        }
         SwapReport {
-            changed: true,
+            changed,
             same_disc: false,
             reset: Some(ResetAction::None),
             manual_reset_required: false,
@@ -394,5 +419,156 @@ impl MediaManager {
         let i = self.current.ok_or(MediaError::NoDisc)?;
         let disc = self.slots[i].disc.as_mut().ok_or(MediaError::NoDisc)?;
         disc.read_raw_sector(lba, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("replay3do-swap-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_iso(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0u8; MODE1_SECTOR_SIZE * 4]).unwrap();
+        path
+    }
+
+    fn write_cue_bin(dir: &Path, name: &str) -> PathBuf {
+        let bin = dir.join(format!("{name}.bin"));
+        let mut image = vec![0u8; RAW_SECTOR_SIZE * 2];
+        for sector in 0..2 {
+            let start = sector * RAW_SECTOR_SIZE;
+            image[start + 16..start + 16 + MODE1_SECTOR_SIZE].fill(0x5A);
+        }
+        std::fs::write(&bin, image).unwrap();
+        let cue = dir.join(format!("{name}.cue"));
+        std::fs::write(
+            &cue,
+            format!("FILE \"{name}.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n"),
+        )
+        .unwrap();
+        cue
+    }
+
+    #[test]
+    fn cue_bin_inserts_directly_without_a_playlist() {
+        let dir = TempDir::new();
+        let cue = write_cue_bin(dir.path(), "disc");
+        let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+        let report = manager.open(&cue).unwrap();
+        assert!(report.changed);
+        assert!(manager.has_disc());
+        assert_eq!(manager.disc_count(), 1);
+        assert_eq!(manager.toc().unwrap().tracks.len(), 1);
+        let mut out = [0u8; MODE1_SECTOR_SIZE];
+        assert!(manager.read_sector(0, &mut out).unwrap());
+        assert!(out.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn opening_a_playlist_after_a_disc_inserts_the_first_entry() {
+        let dir = TempDir::new();
+        let a = write_iso(dir.path(), "a.iso");
+        let b = write_iso(dir.path(), "b.iso");
+        let c = write_iso(dir.path(), "c.iso");
+        let m3u = dir.path().join("set.m3u");
+        std::fs::write(&m3u, "b.iso\nc.iso\n").unwrap();
+
+        let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+        manager.open(&a).unwrap();
+        let report = manager.open(&m3u).unwrap();
+        assert_eq!(manager.disc_count(), 3);
+        assert_eq!(manager.current_index(), Some(1));
+        assert_eq!(manager.current_label(), Some(b.display().to_string()));
+        assert_eq!(report.to, Some(b.display().to_string()));
+        // Slot 0 still holds the previously inserted disc.
+        assert!(!manager.insert_index(0).unwrap().same_disc);
+        assert_eq!(manager.current_label(), Some(a.display().to_string()));
+        assert_eq!(manager.disc_count(), 3);
+        assert_eq!(manager.labels()[2], c.display().to_string());
+    }
+
+    #[test]
+    fn eject_and_reinsert_same_disc_keeps_state() {
+        let dir = TempDir::new();
+        let a = write_iso(dir.path(), "a.iso");
+        let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+        manager.open(&a).unwrap();
+
+        let report = manager.eject();
+        assert!(report.changed);
+        assert!(!manager.has_disc());
+        assert!(!manager.eject().changed, "second eject changes nothing");
+
+        let report = manager.insert_index(0).unwrap();
+        assert!(report.same_disc);
+        assert_eq!(report.reset_action(), ResetAction::None);
+        assert!(manager.has_disc());
+    }
+
+    #[test]
+    fn different_disc_respects_each_policy() {
+        let dir = TempDir::new();
+        let a = write_iso(dir.path(), "a.iso");
+        let b = write_iso(dir.path(), "b.iso");
+        let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+        manager.open(&a).unwrap();
+        manager.insert_path(&b).unwrap();
+
+        let report = manager.insert_index(0).unwrap();
+        assert!(!report.same_disc);
+        assert_eq!(report.reset_action(), ResetAction::Reset);
+
+        manager.set_policy(SwapPolicy::NoReset);
+        let report = manager.insert_index(1).unwrap();
+        assert!(!report.same_disc);
+        assert_eq!(report.reset_action(), ResetAction::None);
+        assert!(!report.manual_reset_required);
+
+        manager.set_policy(SwapPolicy::ManualReset);
+        let report = manager.insert_index(0).unwrap();
+        assert!(!report.same_disc);
+        assert_eq!(report.reset_action(), ResetAction::None);
+        assert!(report.manual_reset_required);
+    }
+
+    #[test]
+    fn replacing_the_inserted_image_counts_as_a_disc_change() {
+        let dir = TempDir::new();
+        let a = write_iso(dir.path(), "a.iso");
+        let b = write_iso(dir.path(), "b.iso");
+        let mut manager = MediaManager::new(SwapPolicy::AutoReset);
+        manager.open(&a).unwrap();
+        manager.replace_index(0, &b).unwrap();
+
+        let report = manager.insert_index(0).unwrap();
+        assert!(!report.same_disc);
+        assert_eq!(report.reset_action(), ResetAction::Reset);
+        assert_eq!(report.from, Some(a.display().to_string()));
+        assert_eq!(report.to, Some(b.display().to_string()));
     }
 }

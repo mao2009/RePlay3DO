@@ -40,6 +40,26 @@
 //! error bit set rather than with `0xE3`. Earlier notes here called `0xE3` an
 //! end marker; that reading was wrong for the tagged protocol.
 //!
+//! # Status byte rule
+//!
+//! Every tagged response ends with exactly one drive status byte:
+//!
+//! * For a command that operates the drive (`0x80`, `0x83`, `0x8B`, `0x8C`,
+//!   `0x8D`, `READ`), the byte is `drive_status()` evaluated after the
+//!   command's state effects. It is never a hardcoded terminator: the
+//!   disc-in/spin-up bits follow loaded media, the door bit follows the tray,
+//!   and the error/ready bits follow the latched error.
+//! * A failed `READ` has no payload; its response is `[0x10, drive_status]`
+//!   with ERROR set and READY clear.
+//! * `0x82` GET_LAST_STATUS is a query: its trailing byte reports the stored
+//!   status of the most recent command (including an error), falling back to
+//!   the current drive status when no command has completed since power-on, a
+//!   media change or a reset. It does not overwrite the stored status.
+//! * `0x00` is the legacy two-byte form of that query (`0x82`, status).
+//!
+//! Fixed identity payloads (READ_ID and the disc/TOC/session responses) keep
+//! their observed payload bytes; only their trailing status byte is live.
+//!
 //! # Provenance of the fixed responses
 //!
 //! The response payloads for `0x82`, `0x83`, `0x8B`, `0x8C` and `0x8D` are
@@ -66,7 +86,8 @@ pub const SECTOR_SIZE: u32 = 2048;
 pub const PACKET_LEN: usize = 7;
 /// Drive status byte observed at boot: READY | DOUBLE_SPEED | SPIN_UP |
 /// DISC_IN | DOOR. Historically named an end-of-response marker; the last
-/// byte of a tagged response is the drive status byte.
+/// byte of a tagged response is the drive status byte. It is the value of
+/// `drive_status()` with a disc loaded, the tray closed and no error.
 pub const RESPONSE_END: u8 = 0xE3;
 /// Drive (XBUS) status bits reported as the last byte of a tagged response.
 /// Layout is the reference `CDROM_STATUS_*` one, which is distinct from the
@@ -82,10 +103,10 @@ pub const DRIVE_STATUS_ERROR: u8 = 0x10;
 pub const DRIVE_STATUS_SPIN_UP: u8 = 0x20;
 pub const DRIVE_STATUS_DISC_IN: u8 = 0x40;
 pub const DRIVE_STATUS_DOOR: u8 = 0x80;
-/// Drive status byte for a failed command: the observed boot status with
-/// READY (`0x01`) cleared and ERROR (`0x10`) set. This follows the reference
-/// `CDROM_STATUS_*` layout; the exact remaining bits are the observed persona
-/// value, not a hardware specification.
+/// Drive status byte for a failed command on the boot persona: the observed
+/// boot status with READY (`0x01`) cleared and ERROR (`0x10`) set. Live code
+/// uses `drive_status()` so the media bits stay accurate; this constant is the
+/// error persona with a disc loaded and is kept for tests/documentation.
 pub const RESPONSE_STATUS_ERROR: u8 = (RESPONSE_END & !0x01) | 0x10;
 /// Read command.
 pub const CMD_READ: u8 = 0x10;
@@ -212,9 +233,18 @@ pub struct Cdrom {
     pub poll: u32,
     pub current_lba: u32,
     pub pending_sectors: u32,
+    /// TOC leadout in LBA. Zero means the leadout is unknown, not that no
+    /// disc is loaded: media presence is `disc_present`.
     pub disc_leadout: u32,
-    pub tray_locked: bool,
+    /// A disc is loaded. Set by insert/eject notification and reconciled with
+    /// the media manager's TOC on every command; it is not inferred from
+    /// `disc_leadout`.
+    #[serde(default)]
+    pub disc_present: bool,
     pub tray_open: bool,
+    /// Mirrors the `STATUS_MEDIA_CHANGED` condition bit; both are raised by a
+    /// disc-change notification and cleared together by a poll write or
+    /// reset.
     pub disc_changed: bool,
     pub interrupt_pending: bool,
     pub last_command: u8,
@@ -223,6 +253,11 @@ pub struct Cdrom {
     /// True when the last data read failed, so an error can be told apart
     /// from a valid sector that happens to contain zero bytes.
     pub last_read_error: bool,
+    /// Drive status byte of the most recent command, or `None` when no
+    /// command has completed since power-on, a media change or a reset. The
+    /// `0x82` query reports this without overwriting it.
+    #[serde(default)]
+    pub last_status: Option<u8>,
     /// XBUS controller path (device `0x0F`): guest-written poll bits.
     pub ctrl_poll: u32,
     /// XBUS controller path: device condition bits (high nibble).
@@ -251,18 +286,20 @@ impl Cdrom {
             current_lba: 0,
             pending_sectors: 0,
             disc_leadout: 0,
-            tray_locked: false,
+            disc_present: false,
             // A console powers on with the tray closed; `notify_disc_change`
             // tracks the open/closed state afterwards (insert closes it,
             // eject opens it). The Boot ROM's drive status reports the door
             // bit for this state.
             tray_open: false,
-            disc_changed: true,
+            // Power-on matches a reset: no pending media-change notification.
+            disc_changed: false,
             interrupt_pending: false,
             last_command: 0,
             command_name: String::new(),
             disc_id: DiscId::default(),
             last_read_error: false,
+            last_status: None,
             ctrl_poll: 0,
             ctrl_poldev: 0,
             ctrl_cmd: [0; PACKET_LEN],
@@ -287,7 +324,10 @@ impl Cdrom {
         // A normal reset clears the error and media-change notifications too,
         // so the next boot starts from the same state as a fresh device.
         self.last_read_error = false;
-        self.disc_changed = false;
+        self.clear_media_changed();
+        // The previous command outcome is no longer meaningful; `0x82` falls
+        // back to the current drive status until a command completes.
+        self.last_status = None;
         self.ctrl_poll = 0;
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
@@ -295,6 +335,11 @@ impl Cdrom {
     }
 
     /// Called by the machine when a disc is inserted or ejected.
+    ///
+    /// This is the single media-change event: it updates the tray and media
+    /// presence, raises both `disc_changed` and `STATUS_MEDIA_CHANGED`, and
+    /// invalidates the previous command status. A guest poll write (or a
+    /// reset) clears the notification pair.
     pub fn notify_disc_change(&mut self, inserted: bool) {
         // A disc change invalidates any buffered response or in-flight
         // sector transfer and any partially assembled packet.
@@ -304,15 +349,30 @@ impl Cdrom {
         self.pending_sectors = 0;
         self.current_lba = 0;
         self.tray_open = !inserted;
-        self.disc_changed = true;
+        // Media presence is a drive state, not something derived from the TOC:
+        // immediately after insertion the TOC may not have been read yet.
+        self.disc_present = inserted;
         // A disc change invalidates the previous error and device status; the
         // media-change notification is the only status that survives it.
         self.status &= !(STATUS_ERROR | STATUS_DATA_AVAILABLE | STATUS_BUSY | STATUS_MESSAGE);
-        self.status |= STATUS_MEDIA_CHANGED;
+        self.raise_media_changed();
         self.disc_id = DiscId::default();
         self.disc_leadout = 0;
         self.last_read_error = false;
+        self.last_status = None;
         self.stats.disc_changes += 1;
+    }
+
+    /// Raise the media-change notification on both representations at once.
+    fn raise_media_changed(&mut self) {
+        self.disc_changed = true;
+        self.status |= STATUS_MEDIA_CHANGED;
+    }
+
+    /// Clear the media-change notification on both representations at once.
+    fn clear_media_changed(&mut self) {
+        self.disc_changed = false;
+        self.status &= !STATUS_MEDIA_CHANGED;
     }
 
     /// Whether the device currently asserts the CD-ROM interrupt line.
@@ -395,19 +455,22 @@ impl Cdrom {
     ///
     /// Derived from modeled drive state rather than hardcoded: the
     /// double-speed persona bit is always set; the door bit is set while the
-    /// tray is closed; disc-in and spin-up are set once a disc TOC is known;
-    /// a failed read sets the error bit and clears READY, matching the
-    /// existing error-status convention (`RESPONSE_STATUS_ERROR`).
+    /// tray is closed; disc-in and spin-up are set while a disc is loaded
+    /// (`disc_present`, reconciled with the TOC by `refresh_disc_info`); a
+    /// latched error sets the error bit and clears READY.
+    ///
+    /// This is the one producer for the trailing status byte of every tagged
+    /// drive response (see the module status-byte rule). `0x82` reports the
+    /// stored status of the previous command instead.
     ///
     /// Limits: the remaining bits are the observed drive persona, not a
-    /// hardware specification, and the media-presence test is the known TOC
-    /// (`disc_leadout`), refreshed when a command executes.
+    /// hardware specification.
     fn drive_status(&self) -> u8 {
         let mut drive = DRIVE_STATUS_DOUBLE_SPEED;
         if !self.tray_open {
             drive |= DRIVE_STATUS_DOOR;
         }
-        if self.disc_leadout != 0 {
+        if self.disc_present {
             drive |= DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP;
         }
         if self.status & STATUS_ERROR != 0 {
@@ -580,16 +643,21 @@ impl Cdrom {
         self.status |= STATUS_ERROR;
         self.last_read_error = true;
         self.stats.read_errors += 1;
+        // The error response carries the live drive status (ERROR set, READY
+        // clear) so media bits stay accurate; record it as the last command
+        // status before `0x82` can clear the latched error.
+        let status = self.drive_status();
+        self.last_status = Some(status);
         // Replace a still-queued normal completion instead of leaving two
         // contradictory responses. If the guest already consumed it, the
         // error response is appended and is still the last status.
         if self.response.len() == 2
             && self.response[0] == CMD_READ
-            && self.response[1] == RESPONSE_END
+            && self.response[1] & DRIVE_STATUS_ERROR == 0
         {
             self.response.clear();
         }
-        self.push_response(&[CMD_READ, RESPONSE_STATUS_ERROR]);
+        self.push_response(&[CMD_READ, status]);
     }
 
     /// Whether a READ of `count` sectors at `lba` fits on the inserted disc.
@@ -633,16 +701,18 @@ impl Cdrom {
                     self.pending_sectors = 0;
                     self.last_read_error = false;
                     self.status &= !STATUS_ERROR;
+                    self.last_status = None;
                     self.interrupt_pending = false;
                 }
                 // Bit 7 is the media-access control bit, cleared by writing
                 // one. Writing the poll register also clears the media-change
                 // notification, mirroring the reference's media-access clear
-                // on a poll write.
+                // on a poll write. `disc_changed` and `STATUS_MEDIA_CHANGED`
+                // are cleared together.
                 if value & POLL_POWER_ON != 0 {
                     self.poll &= !POLL_POWER_ON;
                 }
-                self.status &= !STATUS_MEDIA_CHANGED;
+                self.clear_media_changed();
                 // The low three bits are the guest interrupt enables.
                 self.poll = (self.poll & POLL_POWER_ON) | (value & 0x07);
             }
@@ -707,9 +777,12 @@ impl Cdrom {
         self.refresh_disc_info(media);
         match packet[0] {
             0x00 => {
-                // Observed drive response to the zero packet: a single 0x82.
+                // Legacy form of the 0x82 query. The observed first byte is
+                // the GET_LAST_STATUS opcode; the status byte that a tagged
+                // response requires was missing, so it is appended.
                 self.command_name = "GET_STATUS".into();
-                self.push_response(&[0x82]);
+                let last = self.last_status.unwrap_or_else(|| self.drive_status());
+                self.push_response(&[0x82, last]);
             }
             0x10 => {
                 self.command_name = "READ".into();
@@ -728,7 +801,7 @@ impl Cdrom {
                 }
                 self.current_lba = lba;
                 self.pending_sectors = count;
-                self.push_response(&[CMD_READ, RESPONSE_END]);
+                self.push_response(&[CMD_READ, self.drive_status()]);
             }
             0x80 => {
                 // DATA_PATH_CHECK. The reference sets READY and answers with a
@@ -748,21 +821,17 @@ impl Cdrom {
                 self.push_response(&[CMD_DATA_PATH_CHECK, 0xAA, 0x55, drive]);
             }
             0x82 => {
-                // Provenance: observed reference response, no independent
-                // evidence for the individual bytes.
+                // GET_LAST_STATUS is a query, not a drive operation: its
+                // trailing byte is the stored status of the previous command
+                // (including a read error), not the current status after this
+                // command cleared the latched error. With no recorded status
+                // it falls back to the live drive status.
+                //
+                // Provenance: observed reference response shape, no
+                // independent evidence for the payload bytes.
                 self.command_name = "GET_LAST_STATUS".into();
-                self.push_response(&[
-                    0x82,
-                    0x00,
-                    0x00,
-                    0x00,
-                    0x00,
-                    0x00,
-                    0x00,
-                    0x00,
-                    0x00,
-                    RESPONSE_END,
-                ]);
+                let last = self.last_status.unwrap_or_else(|| self.drive_status());
+                self.push_response(&[0x82, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, last]);
             }
             0x83 => {
                 // READ_ID (`0x83`): command packet is the 7-byte envelope
@@ -780,15 +849,27 @@ impl Cdrom {
                 // Provenance: OBSERVED drive-persona data, not a hardware
                 // specification. It does not resolve MIT eligibility.
                 self.command_name = "READ_ID".into();
-                self.push_response(&READ_ID_RESPONSE);
+                let mut response = READ_ID_RESPONSE;
+                response[response.len() - 1] = self.drive_status();
+                self.push_response(&response);
             }
             0x8B => {
                 // READ_DISC_INFO.
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
                 self.command_name = "READ_DISC_INFO".into();
-                // Observed persona payload (disc id, tracks, total MSF).
-                self.push_response(&[0x8B, 0x00, 0x01, 0x01, 0x47, 0x0C, 0x34, RESPONSE_END]);
+                // Observed persona payload (disc id, tracks, total MSF); the
+                // trailing status is live.
+                self.push_response(&[
+                    0x8B,
+                    0x00,
+                    0x01,
+                    0x01,
+                    0x47,
+                    0x0C,
+                    0x34,
+                    self.drive_status(),
+                ]);
             }
             0x8C => {
                 // READ_TOC.
@@ -805,7 +886,7 @@ impl Cdrom {
                     0x02,
                     0x00,
                     0x00,
-                    RESPONSE_END,
+                    self.drive_status(),
                 ]);
             }
             0x8D => {
@@ -813,7 +894,16 @@ impl Cdrom {
                 // Provenance: observed reference response, no independent
                 // evidence for the individual bytes.
                 self.command_name = "READ_SESSION_INFO".into();
-                self.push_response(&[0x8D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, RESPONSE_END]);
+                self.push_response(&[
+                    0x8D,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    self.drive_status(),
+                ]);
             }
             other => {
                 self.command_name = format!("UNKNOWN {other:#04x}");
@@ -821,12 +911,18 @@ impl Cdrom {
                 self.status |= STATUS_ERROR;
             }
         }
+        // Record this command's outcome for the `0x82` query. The two query
+        // forms do not overwrite it: they report the previous command.
+        if !matches!(packet[0], 0x00 | 0x82) {
+            self.last_status = Some(self.drive_status());
+        }
         // `poll` holds control bits only; the response-pending bit is derived
         // from the response FIFO in `read(0x540)`.
     }
 
     fn refresh_disc_info(&mut self, media: &mut MediaManager) {
         if let Some(toc) = media.toc() {
+            self.disc_present = true;
             self.disc_leadout = toc.leadout_lba;
             if self.disc_id.tracks != toc.tracks.len()
                 || self.disc_id.leadout_lba != toc.leadout_lba
@@ -840,6 +936,7 @@ impl Cdrom {
                 self.read_iso_volume(media);
             }
         } else {
+            self.disc_present = false;
             self.disc_leadout = 0;
             self.disc_id = DiscId::default();
         }
@@ -924,6 +1021,12 @@ mod tests {
 
     fn send(cd: &mut Cdrom, media: &mut MediaManager, packet: [u8; 7]) {
         cd.write_command(&packet, media);
+    }
+
+    fn drain_status(cd: &mut Cdrom) -> Vec<u8> {
+        (0..cd.queued_status())
+            .map(|_| cd.read_status_byte() as u8)
+            .collect()
     }
 
     #[test]
@@ -1158,6 +1261,126 @@ mod tests {
             RESPONSE_STATUS_ERROR,
             "error clears READY and sets the error bit"
         );
+    }
+
+    #[test]
+    fn read_success_status_reports_ready_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 1]);
+        let response = drain_status(&mut cd);
+        assert_eq!(response[0], CMD_READ);
+        let status = response[1];
+        assert_eq!(status, cd.drive_status());
+        assert_eq!(status & DRIVE_STATUS_ERROR, 0);
+        assert_eq!(status & DRIVE_STATUS_READY, DRIVE_STATUS_READY);
+        assert_eq!(
+            status & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP
+        );
+        // 0x82 replays the same status without rewriting it.
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        let replay = drain_status(&mut cd);
+        assert_eq!(replay[replay.len() - 1], status);
+    }
+
+    #[test]
+    fn read_failure_status_reports_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 30, 0, 0, 0, 1]);
+        let response = drain_status(&mut cd);
+        assert_eq!(response[0], CMD_READ);
+        let status = response[1];
+        assert_eq!(status & DRIVE_STATUS_ERROR, DRIVE_STATUS_ERROR);
+        assert_eq!(status & DRIVE_STATUS_READY, 0);
+        assert_eq!(status, RESPONSE_STATUS_ERROR, "disc loaded, error persona");
+        // The query clears the latched error but still reports the outcome.
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.status & STATUS_ERROR, 0);
+        let replay = drain_status(&mut cd);
+        assert_eq!(replay[replay.len() - 1], status);
+    }
+
+    #[test]
+    fn eject_status_has_no_disc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = iso(dir.path());
+        let mut media = media(&path);
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(drain_status(&mut cd)[3], RESPONSE_END);
+        media.eject();
+        cd.notify_disc_change(false);
+        assert!(!cd.disc_present);
+        assert!(cd.tray_open);
+        assert!(cd.disc_changed);
+        assert!(cd.status & STATUS_MEDIA_CHANGED != 0);
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        let status = drain_status(&mut cd)[3];
+        assert_eq!(
+            status & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP | DRIVE_STATUS_DOOR),
+            0,
+            "no disc and the tray is open"
+        );
+        assert_eq!(status & DRIVE_STATUS_READY, DRIVE_STATUS_READY);
+        assert_eq!(status & DRIVE_STATUS_ERROR, 0);
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        let replay = drain_status(&mut cd);
+        assert_eq!(replay[replay.len() - 1], status);
+    }
+
+    #[test]
+    fn reinsert_status_has_disc_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = iso(dir.path());
+        let mut media = media(&path);
+        let mut cd = Cdrom::new();
+        media.eject();
+        cd.notify_disc_change(false);
+        media.open(&path).unwrap();
+        cd.notify_disc_change(true);
+        assert!(cd.disc_present);
+        assert!(!cd.tray_open);
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        let status = drain_status(&mut cd)[3];
+        assert_eq!(
+            status & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP | DRIVE_STATUS_DOOR),
+            DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP | DRIVE_STATUS_DOOR
+        );
+        assert_eq!(status & DRIVE_STATUS_READY, DRIVE_STATUS_READY);
+        assert_eq!(status, RESPONSE_END);
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        let replay = drain_status(&mut cd);
+        assert_eq!(replay[replay.len() - 1], status);
+    }
+
+    #[test]
+    fn get_last_status_replays_success_error_eject_and_reinsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = iso(dir.path());
+        let mut media = media(&path);
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        let ok = drain_status(&mut cd)[3];
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(drain_status(&mut cd)[9], ok);
+        send(&mut cd, &mut media, [0x10, 0, 30, 0, 0, 0, 1]);
+        let err = drain_status(&mut cd)[1];
+        assert_eq!(err & DRIVE_STATUS_ERROR, DRIVE_STATUS_ERROR);
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(drain_status(&mut cd)[9], err);
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        let no_disc = drain_status(&mut cd)[9];
+        assert_eq!(no_disc & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP), 0);
+        media.open(&path).unwrap();
+        cd.notify_disc_change(true);
+        send(&mut cd, &mut media, [0x82, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(drain_status(&mut cd)[9], RESPONSE_END);
     }
 
     #[test]
@@ -1438,6 +1661,8 @@ mod tests {
         let mut cd = Cdrom::new();
         cd.write(0x540, POLL_ENABLE_MEDIA, &mut media);
         cd.notify_disc_change(true);
+        assert!(cd.disc_changed);
+        assert!(cd.status & STATUS_MEDIA_CHANGED != 0);
         assert!(cd.take_interrupt());
         assert_eq!(
             cd.read(0x540, &mut media),
@@ -1446,6 +1671,8 @@ mod tests {
         assert!(cd.take_interrupt());
         assert!(cd.take_interrupt(), "still asserted until acknowledged");
         cd.write(0x540, 0, &mut media);
+        assert!(!cd.disc_changed, "both media-change forms clear together");
+        assert_eq!(cd.status & STATUS_MEDIA_CHANGED, 0);
         assert!(!cd.take_interrupt(), "poll write clears the notification");
     }
 
