@@ -1059,10 +1059,37 @@ mod tests {
         // Before the fix the ejected branch skipped the selection and loaded.
         let mut state = SaveState::decode(&m.state_bytes()).unwrap();
         state.media_selection = 1;
+        let before = m.state_bytes();
         assert!(matches!(
             m.load_state_bytes(&state.encode()),
             Err(MachineError::Media(_))
         ));
+        // A failed restore must leave the machine untouched.
+        assert_eq!(before, m.state_bytes());
+    }
+
+    #[test]
+    fn multi_disc_state_restores_the_selected_disc() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("disc1.iso");
+        let second = dir.path().join("disc2.iso");
+        std::fs::write(&first, vec![0u8; 2048 * 20]).unwrap();
+        std::fs::write(&second, vec![1u8; 2048 * 20]).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(first.clone()),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        // The selection belongs to the disc at media_index, not to the
+        // playlist length.
+        state.media_paths = vec![first, second];
+        state.media_index = Some(1);
+        state.media_ejected = false;
+        state.media_selection = 0;
+        m.load_state_bytes(&state.encode()).unwrap();
+        assert_eq!(m.bus.media.current_index(), Some(1));
+        assert!(m.bus.media.has_disc());
     }
 
     #[test]
