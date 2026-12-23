@@ -1,11 +1,28 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 19 C)
+Updated: 2026-12-23 (round 20)
 
 ## Current phase
 
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
+
+## Round 20 results (multi-track TOC, boot investigation)
+
+Round 20 starts from `9e5a573` on `mao2009/r20-supervisor`.
+
+| Item | Result |
+|---|---|
+| `0x8C` READ_TOC | Request byte 2 is a track selector (`0xAA` = lead-out). Implemented track selection, the lead-out entry (last track control) and the two-byte tagged error for invalid tracks. 5DO with a synthetic two-track CUE answered track 2 with `8C 00 10 02 00 47 0C 34 00 E3`. |
+| Multi-track tests | Synthetic multi-file CUE (data + 2 audio tracks) covers first/last track, per-track CDCTL, nonzero start LBA, lead-out and `0xAA`; a disc-change test covers geometry replacement. |
+| MSF boundaries | Tests for the 99:59:74 saturation, its inverse and the error range. |
+| 5DO ~300-sector difference | Explained: 5DO reports the ISO volume size (320000 sectors) in `0x8B`; the reference `disc_data` reports the TOC lead-out (320302). No value was subtracted. |
+| READ count | The reference reads a 24-bit count; adopting it regressed the Boot ROM label read because the data path is unpaced. Reverted and recorded as open work. |
+| CLIO `0x308` | Read mirror of `0x304` implemented and tested. |
+| Operator folio | Still failing (`0xD13D1014`). Module registry empty, module header never read by the kernel. Root cause open; ARM exception paths reviewed with no defect found. |
+| Agents | 2 parallel investigations (max 2); 1 launch failure (deprecated model), 1 completed; 1 delegate completed. |
+| Tests | `cargo test --workspace`: 392 passed, 0 failed. |
+| License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.11. |
 
 ## Round 19 C results (provenance reimplementation)
 
