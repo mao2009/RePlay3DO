@@ -1051,6 +1051,31 @@ mod tests {
     }
 
     #[test]
+    fn state_restore_discards_pending_swi_frames() {
+        let mut m = machine();
+        m.start_event_trace(64, replay3do_trace::TraceFilter::default());
+        // A SWI frame is pending in the debugger when the state is restored.
+        let swi = replay3do_cpu::CpuEventKind::Exception {
+            exception: replay3do_cpu::ExceptionKind::Swi,
+            vector: 0x08,
+            from_mode: Mode::User,
+            to_mode: Mode::Supervisor,
+            lr: 0x104,
+            spsr: 0x10,
+            swi_number: Some(0x42),
+        };
+        m.debugger
+            .handle_cpu_events(&[swi], &m.bus, &m.cpu, 0, 0, &None, 0x100);
+        assert_eq!(m.debugger.swi_frames_open(), 1);
+        let state = m.state_bytes();
+        m.load_state_bytes(&state).unwrap();
+        // The restored machine is a different execution: the frame can never
+        // return and must be reported as discarded.
+        assert_eq!(m.debugger.swi_frames_open(), 0);
+        assert_eq!(m.debugger.swi_frames_discarded, 1);
+    }
+
+    #[test]
     fn ejected_state_still_restores_the_media_selection() {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("disc.iso");

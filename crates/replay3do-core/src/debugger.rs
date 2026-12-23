@@ -1170,6 +1170,11 @@ impl Debugger {
     /// Used wherever execution is discontinuous (reset, save-state restore):
     /// a frame from before the discontinuity can never return, and pairing it
     /// with a later return would attribute another context's number/value.
+    ///
+    /// The emitted event's register snapshot is `cpu`, the state at the
+    /// discontinuity. On restore that is the restored state, not the state
+    /// the discarded frame ran in; `call_pc` and the frame fields identify
+    /// the old context.
     pub fn discard_swi_frames(
         &mut self,
         reason: &str,

@@ -105,14 +105,15 @@ Local directory `/home/loach/r20-artifacts/` (not committed):
 
 Regenerated at the integration head; the round 20 A artifact hashes above are
 not reused as round 21 results. The measurement commit is `640552a`. The
-reviewed HEAD `8bbd86e` and the review-fix commits after it change
-documentation and debugger bookkeeping only (SWI frame discard on session
-start and on save-state restore); guest execution and the recorded artifacts
-are unchanged by them.
+review-fix commits after it change documentation and debugger bookkeeping
+only (SWI frame discard on session start and on save-state restore). Guest
+execution is unchanged by them, but the artifacts below were recorded at
+`640552a` and were **not re-recorded**; a trace-level hash may differ because
+the SWI discard bookkeeping changed.
 
 | Input | Identity |
 |---|---|
-| Branch / source HEAD | `mao2009/r21-a-integrated-boot`, `640552aedee0e09a4fde78c0f2611d716201e2cc` |
+| Measurement commit | `640552aedee0e09a4fde78c0f2611d716201e2cc` on `mao2009/r21-a-integrated-boot` (final reviewed HEAD: `4d38def`; later commits are docs and debugger bookkeeping) |
 | Lanes merged | B `02b779f`, A `276f0fe`, C `9e5a573`, D `c7125c3` (all based on `5ad981a`) |
 | Emulator binary | release `replay3do`, sha256 `7f8c7742f20b5a3825157214435fbbf37528e38de0cdbef47ddd5dc5acc654d9` |
 | BIOS | `oss-3do-bios` `72caebf`, sha256 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc` |

@@ -19,7 +19,7 @@ not an official merge and no lane branch was modified.
 | CR20A-06/07 | A's tests are named for what they prove; the same-PC cross-task limit stays documented as `AMBIGUOUS`, not as general correctness. |
 | Operator / PrivServer | Not resolved. At the integration head the Operamath `OpenFolio` still blocks and returns `0xD13D1014`; the PrivServer item identity remains undecoded (KI-039). |
 | Tests | `cargo test --workspace`: 494 passed, 0 failed. |
-| Review follow-up (R21A-01) | A save-state restore now discards open SWI frames like a reset (`discard_swi_frames`, shared by reset/restore/session start) with a regression test. |
+| Review follow-up (R21A-01) | A save-state restore now discards open SWI frames like a reset (`discard_swi_frames`, shared by reset/restore; session start separately resets the per-session counters and cursor) with a machine-level regression test. |
 | Review follow-up (R21A-02) | The evidence manifest distinguishes the measurement commit from later documentation/debugger-bookkeeping commits. |
 | Game boot | Not reached; no title-screen claim. |
 
