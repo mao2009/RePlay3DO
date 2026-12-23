@@ -138,8 +138,11 @@ pub struct Dsp {
     pub dac_right: i16,
     pub int: u16,
     /// The DSP wrote its INT register, requesting an AudioFIQ (INT0 bit 11).
-    /// Consumed by CLIO after the DSP quantum. Runtime only: a restored state
-    /// starts with no request pending.
+    /// Consumed by CLIO after the DSP quantum. Any write raises, including a
+    /// write of 0 (the reference sets its request flag unconditionally), and
+    /// writes before the next tick coalesce into one request because the INT0
+    /// pending bit is level-like. Runtime only: a restored state starts with
+    /// no request pending.
     #[serde(skip)]
     pub audio_fiq: bool,
     pub audio_status: u16,
