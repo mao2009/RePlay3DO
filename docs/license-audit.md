@@ -563,7 +563,9 @@ derived timing constant.
 **CD fixed responses.** The response bytes for `0x82`, `0x8B`, `0x8C` and
 `0x8D` are not present in the available reference source, and this repository
 holds no independent evidence for them. They are reference-observed
-behavioural data.
+behavioural data. **Partially superseded at `2fc6711` (§16.10):** `0x8B` and
+`0x8C` are now derived from the inserted disc's TOC; `0x82`, `0x83` and
+`0x8D` remain observed data.
 
 **READ_ID.** ~~The reference implements `0x83` from an explicit persona
 (manufacturer `0x0010`, device `0x0001`, ...). RePlay3DO deliberately does not

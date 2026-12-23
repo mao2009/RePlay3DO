@@ -1356,6 +1356,31 @@ mod tests {
     }
 
     #[test]
+    fn disc_info_and_toc_without_a_disc_report_no_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let info = drain_status(&mut cd);
+        assert_eq!(&info[..7], &[0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            info[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no disc geometry is reported"
+        );
+        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        let toc = drain_status(&mut cd);
+        assert_eq!(&toc[..9], &[0x8C, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            toc[9] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no TOC entry is reported"
+        );
+    }
+
+    #[test]
     fn absolute_msf_matches_the_confirmed_disc_geometry() {
         // TOC lead-outs measured from the reference disc_data in its runtime
         // save states (Psychic Detective discs 1-3, leadout LBA): the disc
