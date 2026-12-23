@@ -83,3 +83,11 @@ summary (`--json`) and log lines.
 |---|---|
 | KI-035 | Investigated further: the error `0xD13D1014` is an OS-defined constant of the `0xD13D10xx` family (present in the loaded Operator/FileSystem code), not garbage. The operamath module is byte-correct at `0x040F00` (disc LBA 306-308), its private folio node matches 5DO's, and a shell task object exists; the module entry is never started. Still open. |
 | KI-037 | A `cargo-fuzz` target for save-state decoding exists, but only that target has been run; the other targets listed in the round-17 plan (CD packets, XBUS, CUE/BIN, ZMD, MCP, ARM, DSP) are not covered yet. |
+
+## Round 19 update (2026-12-23)
+
+| ID | New state |
+|---|---|
+| KI-035 | Narrowed, still open. The error value is stored by Operator at `0x321D8` from the literal at `0x32250` when a request's flags word (`+0x58`) has bit 30 set. The `OpenFolio` path is SWI `0x10024` -> kernel `0x1b0a4` -> generic open `0x1ac28` -> `0x20b94` -> message send `0x25990`/`0x25818`; the negative send result becomes the open error. The cached PrivServer port at `0x26bb4` is a valid id (`0x1b`), so the server-name lookup is not the failure. The PRIVFOLIO images are loaded into the shared `0x40000+` region but their entries never execute (no PC in `0x40F00..0x80000` over 3000 frames), and only `IdleTask`, `Operator` and `Catapult` task records exist. |
+| KI-035 correction | The round-17 note that `0x040F00` is operamath and matches 5DO should not be relied on: `0x40000+` is a reused load region (frame 600: Operamath, frame 3000: Audio), and 5DO never executes the module code at its `0x40F00` (HLE likely produces the banners, not proven). |
+| KI-036 | The pinned BIOS was rebuilt independently in round 19 from `72caebf` in a separate clone; the SHA-256 matched `22a16ce7...`. The shared worktree is still not used for results. |
