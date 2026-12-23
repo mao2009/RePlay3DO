@@ -22,6 +22,9 @@ use replay3do_core::{
     Machine, MachineConfig, SwapPolicy, AUDIO_SAMPLE_RATE, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT,
     PAD_RIGHT, PAD_START, PAD_UP, SCREEN_MAX_HEIGHT, SCREEN_MAX_WIDTH,
 };
+// Not re-exported at the crate root (only the 8-button pad is); the module is
+// public, so the extra 3DO pad bits are reachable here.
+use replay3do_core::input::{PAD_L1, PAD_P, PAD_R1};
 
 pub const RETRO_API_VERSION: c_uint = 1;
 
@@ -153,10 +156,40 @@ impl Callbacks {
     }
 }
 
+/// Pixel format negotiated with the frontend in `retro_load_game`.
+///
+/// The MADAM framebuffer is XRGB8888; the other formats are produced by
+/// converting it when the frontend rejects the 32-bit format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PixelFormat {
+    Xrgb8888,
+    Rgb565,
+    Rgb1555,
+}
+
+impl PixelFormat {
+    fn from_libretro(id: c_uint) -> Option<Self> {
+        match id {
+            RETRO_PIXEL_FORMAT_XRGB8888 => Some(Self::Xrgb8888),
+            RETRO_PIXEL_FORMAT_RGB565 => Some(Self::Rgb565),
+            RETRO_PIXEL_FORMAT_0RGB1555 => Some(Self::Rgb1555),
+            _ => None,
+        }
+    }
+
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Xrgb8888 => 4,
+            Self::Rgb565 | Self::Rgb1555 => 2,
+        }
+    }
+}
+
 struct Core {
     callbacks: Callbacks,
     machine: Option<Machine>,
     nvram_path: Option<PathBuf>,
+    pixel_format: PixelFormat,
     initialized: bool,
 }
 
@@ -166,6 +199,8 @@ impl Core {
             callbacks: Callbacks::new(),
             machine: None,
             nvram_path: None,
+            // libretro's default until `SET_PIXEL_FORMAT` succeeds.
+            pixel_format: PixelFormat::Rgb1555,
             initialized: false,
         }
     }
@@ -330,10 +365,13 @@ unsafe extern "C" fn disk_set_eject_state(ejected: bool) -> bool {
     };
     if ejected {
         m.eject_disc();
+        true
     } else if let Some(i) = m.bus.media.current_index() {
-        return m.insert_disc_index(i).is_ok();
+        m.insert_disc_index(i).is_ok()
+    } else {
+        // Nothing is selected, so the tray cannot be closed.
+        false
     }
-    true
 }
 
 unsafe extern "C" fn disk_get_eject_state() -> bool {
@@ -433,6 +471,9 @@ unsafe extern "C" fn disk_set_initial_image(index: c_uint, path: *const c_char) 
 }
 
 unsafe extern "C" fn disk_get_image_path(index: c_uint, path: *mut c_char, len: usize) -> bool {
+    if path.is_null() || len == 0 {
+        return false;
+    }
     let c = lock();
     let Some(m) = c.machine.as_ref() else {
         return false;
@@ -441,10 +482,8 @@ unsafe extern "C" fn disk_get_image_path(index: c_uint, path: *mut c_char, len: 
     let Some(label) = labels.get(index as usize) else {
         return false;
     };
-    if path.is_null() || len == 0 {
-        return false;
-    }
     let bytes = label.as_bytes();
+    // `len - 1` is safe because `len != 0` was rejected above.
     let n = bytes.len().min(len - 1);
     std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, path, n);
     *path.add(n) = 0;
@@ -480,13 +519,32 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
     let mut system_dir: Option<PathBuf> = None;
     let mut save_dir: Option<PathBuf> = None;
     let mut options = (SwapPolicy::AutoReset, true);
+    // libretro's default is 0RGB1555; `SET_PIXEL_FORMAT` is only called when
+    // the frontend provided an environment callback.
+    let mut pixel_format = PixelFormat::Rgb1555;
     if let Some(env) = env {
         unsafe {
+            // Prefer the native 32-bit framebuffer format and fall back to the
+            // 16-bit formats when the frontend rejects it.
             let mut fmt = RETRO_PIXEL_FORMAT_XRGB8888;
-            env(
+            if env(
                 RETRO_ENVIRONMENT_SET_PIXEL_FORMAT,
                 &mut fmt as *mut c_uint as *mut c_void,
-            );
+            ) {
+                pixel_format = PixelFormat::from_libretro(fmt).unwrap_or(PixelFormat::Xrgb8888);
+            } else {
+                let mut fmt = RETRO_PIXEL_FORMAT_RGB565;
+                if env(
+                    RETRO_ENVIRONMENT_SET_PIXEL_FORMAT,
+                    &mut fmt as *mut c_uint as *mut c_void,
+                ) {
+                    pixel_format = PixelFormat::Rgb565;
+                } else {
+                    eprintln!(
+                        "replay3do: frontend accepted no 32-bit/16-bit pixel format; using 0RGB1555"
+                    );
+                }
+            }
             let mut no_game = true;
             env(
                 RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME,
@@ -636,6 +694,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const retro_game_info) -> bool {
     let mut c = lock();
     c.machine = Some(machine);
     c.nvram_path = nvram_path;
+    c.pixel_format = pixel_format;
     c.callbacks.system_directory = system_dir;
     c.callbacks.save_directory = save_dir;
     true
@@ -682,32 +741,32 @@ pub extern "C" fn retro_reset() {
 // Input
 // ---------------------------------------------------------------------------
 
+/// Translate the RetroPad state into the 3DO pad bitmask.
+///
+/// The 3DO pad has the D-pad, A/B/C, Start and Pause plus the L/R shoulder
+/// buttons; RetroPad's A/Y pair carries 3DO A/C so the common
+/// "A = primary, Y = third" convention holds.
 fn joypad_mask(state: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16) -> u16 {
-    let read = |id: c_uint| unsafe { state(0, RETRO_DEVICE_JOYPAD, 0, id) != 0 };
+    // libretro joypad ids: B=0, Y=1, Select=2, Start=3, Up=4, Down=5,
+    // Left=6, Right=7, A=8, X=9, L=10, R=11.
+    const JOYPAD_BINDINGS: [(c_uint, u16); 11] = [
+        (4, PAD_UP),
+        (5, PAD_DOWN),
+        (6, PAD_LEFT),
+        (7, PAD_RIGHT),
+        (8, PAD_A),
+        (0, PAD_B),
+        (1, PAD_C),
+        (3, PAD_START),
+        (2, PAD_P),
+        (10, PAD_L1),
+        (11, PAD_R1),
+    ];
     let mut mask = 0u16;
-    if read(4) {
-        mask |= PAD_UP;
-    }
-    if read(5) {
-        mask |= PAD_DOWN;
-    }
-    if read(6) {
-        mask |= PAD_LEFT;
-    }
-    if read(7) {
-        mask |= PAD_RIGHT;
-    }
-    if read(8) {
-        mask |= PAD_A;
-    }
-    if read(0) {
-        mask |= PAD_B;
-    }
-    if read(1) {
-        mask |= PAD_C;
-    }
-    if read(3) {
-        mask |= PAD_START;
+    for (id, button) in JOYPAD_BINDINGS {
+        if unsafe { state(0, RETRO_DEVICE_JOYPAD, 0, id) != 0 } {
+            mask |= button;
+        }
     }
     mask
 }
@@ -719,8 +778,10 @@ fn joypad_mask(state: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i1
 /// Copy the visible region out of the 1024-wide MADAM framebuffer.
 ///
 /// The framebuffer stride is always [`SCREEN_MAX_WIDTH`]; the returned frame
-/// uses `width` as its stride so a 640-pixel VDL line is not cut in half.
-fn visible_frame(fb: &[u32], width: usize, height: usize) -> Vec<u32> {
+/// uses the clamped width as its stride so a 640-pixel VDL line is not cut in
+/// half. The clamped dimensions are returned too: they are the only valid
+/// size for the buffer handed to the video callback.
+fn visible_frame(fb: &[u32], width: usize, height: usize) -> (Vec<u32>, usize, usize) {
     let width = width.clamp(1, SCREEN_MAX_WIDTH);
     let height = height.min(SCREEN_MAX_HEIGHT);
     let mut out = vec![0u32; width * height];
@@ -731,7 +792,25 @@ fn visible_frame(fb: &[u32], width: usize, height: usize) -> Vec<u32> {
         };
         out[y * width..(y + 1) * width].copy_from_slice(row);
     }
-    out
+    (out, width, height)
+}
+
+/// Convert one opaque XRGB8888 pixel to RGB565.
+fn argb_to_rgb565(p: u32) -> u16 {
+    let r = ((p >> 19) & 0x1F) as u16;
+    let g = ((p >> 11) & 0x1F) as u16;
+    let b = ((p >> 3) & 0x1F) as u16;
+    // The green channel has six bits; replicate its most significant bit.
+    let g = (g << 1) | (g >> 4);
+    (r << 11) | (g << 5) | b
+}
+
+/// Convert one opaque XRGB8888 pixel to 0RGB1555.
+fn argb_to_rgb1555(p: u32) -> u16 {
+    let r = ((p >> 19) & 0x1F) as u16;
+    let g = ((p >> 11) & 0x1F) as u16;
+    let b = ((p >> 3) & 0x1F) as u16;
+    (r << 10) | (g << 5) | b
 }
 
 /// Why the last frame did or did not contain a picture.
@@ -794,7 +873,7 @@ fn note_screen_state(state: ScreenState, summary: &str) {
 #[no_mangle]
 pub extern "C" fn retro_run() {
     // Frontend callbacks must not be invoked while the core lock is held.
-    let (input_poll, input_state, video, audio_batch, audio_sample) = {
+    let (input_poll, input_state, video, audio_batch, audio_sample, pixel_format) = {
         let c = lock();
         (
             c.callbacks.input_poll,
@@ -802,6 +881,7 @@ pub extern "C" fn retro_run() {
             c.callbacks.video_refresh,
             c.callbacks.audio_sample_batch,
             c.callbacks.audio_sample,
+            c.pixel_format,
         )
     };
     if let Some(poll) = input_poll {
@@ -814,15 +894,19 @@ pub extern "C" fn retro_run() {
         let Some(m) = c.machine.as_mut() else {
             return;
         };
-        m.bus.input.ports[0].buttons = pad;
+        // `set_buttons` also marks the port connected; writing the field
+        // directly would leave a disconnected port reporting no input.
+        m.bus.input.set_buttons(0, pad);
         if let Err(e) = m.run_frame() {
             eprintln!("replay3do: libretro frame error: {e}");
         }
         let samples = std::mem::take(&mut m.audio);
         let (fb, _, _) = m.screenshot();
-        let width = m.bus.madam.width() as usize;
-        let height = m.bus.madam.height() as usize;
-        let frame = visible_frame(fb, width, height);
+        let (frame, width, height) = visible_frame(
+            fb,
+            m.bus.madam.width() as usize,
+            m.bus.madam.height() as usize,
+        );
         let screen = classify_screen(
             m.performance().cpu_instructions,
             m.bus.madam.stats.vdl_entries,
@@ -862,17 +946,36 @@ pub extern "C" fn retro_run() {
     note_screen_state(screen, &summary);
 
     if let Some(video) = video {
+        let pitch = width as usize * pixel_format.bytes_per_pixel();
         unsafe {
-            video(
-                frame.as_ptr() as *const c_void,
-                width,
-                height,
-                (width as usize) * 4,
-            );
+            match pixel_format {
+                PixelFormat::Xrgb8888 => {
+                    video(frame.as_ptr() as *const c_void, width, height, pitch)
+                }
+                PixelFormat::Rgb565 => {
+                    let buffer: Vec<u16> = frame.iter().map(|&p| argb_to_rgb565(p)).collect();
+                    video(buffer.as_ptr() as *const c_void, width, height, pitch);
+                }
+                PixelFormat::Rgb1555 => {
+                    let buffer: Vec<u16> = frame.iter().map(|&p| argb_to_rgb1555(p)).collect();
+                    video(buffer.as_ptr() as *const c_void, width, height, pitch);
+                }
+            }
         }
     }
     if let Some(batch) = audio_batch {
-        unsafe { batch(samples.as_ptr(), samples.len() / 2) };
+        // The callback may consume fewer frames than offered; keep feeding it
+        // the rest instead of dropping audio. A zero return would otherwise
+        // loop forever, so it ends the frame.
+        let frames = samples.len() / 2;
+        let mut offset = 0;
+        while offset < frames {
+            let consumed = unsafe { batch(samples.as_ptr().add(offset * 2), frames - offset) };
+            if consumed == 0 {
+                break;
+            }
+            offset += consumed;
+        }
     } else if let Some(sample) = audio_sample {
         for s in samples.chunks_exact(2) {
             unsafe { sample(s[0], s[1]) };
@@ -912,7 +1015,7 @@ pub unsafe extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> 
     let Some(m) = binding.machine.as_mut() else {
         return false;
     };
-    if data.is_null() {
+    if data.is_null() || size > isize::MAX as usize {
         return false;
     }
     let bytes = std::slice::from_raw_parts(data as *const u8, size);
@@ -938,9 +1041,12 @@ pub unsafe extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
     match id {
         RETRO_MEMORY_SYSTEM_RAM => m.bus.ram.as_mut_ptr() as *mut c_void,
         RETRO_MEMORY_SAVE_RAM => m.bus.nvram.data.as_mut_ptr() as *mut c_void,
-        RETRO_MEMORY_VIDEO_RAM => {
-            m.bus.ram[replay3do_core::DRAM_SIZE..].as_mut_ptr() as *mut c_void
-        }
+        RETRO_MEMORY_VIDEO_RAM => m
+            .bus
+            .ram
+            .get_mut(replay3do_core::DRAM_SIZE..)
+            .map(|vram| vram.as_mut_ptr() as *mut c_void)
+            .unwrap_or(ptr::null_mut()),
         _ => ptr::null_mut(),
     }
 }
@@ -954,7 +1060,7 @@ pub unsafe extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
     match id {
         RETRO_MEMORY_SYSTEM_RAM => m.bus.ram.len(),
         RETRO_MEMORY_SAVE_RAM => m.bus.nvram.data.len(),
-        RETRO_MEMORY_VIDEO_RAM => replay3do_core::VRAM_SIZE,
+        RETRO_MEMORY_VIDEO_RAM => m.bus.ram.len().saturating_sub(replay3do_core::DRAM_SIZE),
         _ => 0,
     }
 }
@@ -1001,7 +1107,8 @@ mod tests {
                 fb[y * SCREEN_MAX_WIDTH + x] = (y * 1000 + x) as u32;
             }
         }
-        let frame = visible_frame(&fb, 320, 240);
+        let (frame, width, height) = visible_frame(&fb, 320, 240);
+        assert_eq!((width, height), (320, 240));
         assert_eq!(frame.len(), 320 * 240);
         assert_eq!(frame[0], 0);
         assert_eq!(frame[319], 319);
@@ -1014,7 +1121,8 @@ mod tests {
         let mut fb = vec![0u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
         fb[0] = 0xDEAD_BEEF;
         fb[SCREEN_MAX_WIDTH] = 0x1234_5678;
-        let frame = visible_frame(&fb, 640, 240);
+        let (frame, width, height) = visible_frame(&fb, 640, 240);
+        assert_eq!((width, height), (640, 240));
         assert_eq!(frame.len(), 640 * 240);
         assert_eq!(frame[0], 0xDEAD_BEEF);
         assert_eq!(frame[640], 0x1234_5678);
@@ -1023,8 +1131,115 @@ mod tests {
     #[test]
     fn visible_frame_clamps_to_the_supported_area() {
         let fb = vec![1u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
-        let frame = visible_frame(&fb, 0, SCREEN_MAX_HEIGHT + 10);
-        assert_eq!(frame.len(), SCREEN_MAX_HEIGHT);
+        let (frame, width, height) = visible_frame(&fb, 0, SCREEN_MAX_HEIGHT + 10);
+        assert_eq!((width, height), (1, SCREEN_MAX_HEIGHT));
+        // The returned dimensions always describe the buffer exactly.
+        assert_eq!(frame.len(), width * height);
+    }
+
+    #[test]
+    fn visible_frame_dimensions_match_the_buffer_for_oversized_input() {
+        let fb = vec![0u32; SCREEN_MAX_WIDTH * SCREEN_MAX_HEIGHT];
+        let (frame, width, height) =
+            visible_frame(&fb, SCREEN_MAX_WIDTH + 100, SCREEN_MAX_HEIGHT + 100);
+        assert_eq!((width, height), (SCREEN_MAX_WIDTH, SCREEN_MAX_HEIGHT));
+        assert_eq!(frame.len(), width * height);
+    }
+
+    #[test]
+    fn visible_frame_handles_a_short_framebuffer() {
+        let fb = vec![7u32; SCREEN_MAX_WIDTH];
+        let (frame, width, height) = visible_frame(&fb, 320, 240);
+        assert_eq!((width, height), (320, 240));
+        // Only the first row exists; the rest stays zero-filled, no panic.
+        assert_eq!(frame[0], 7);
+        assert_eq!(frame[320], 0);
+    }
+
+    #[test]
+    fn joypad_mapping_covers_the_3do_pad() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static QUERY_ID: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn queried(_: c_uint, _: c_uint, _: c_uint, id: c_uint) -> i16 {
+            (id == QUERY_ID.load(Ordering::Relaxed)) as i16
+        }
+        unsafe extern "C" fn all(_: c_uint, _: c_uint, _: c_uint, _: c_uint) -> i16 {
+            1
+        }
+        unsafe extern "C" fn none(_: c_uint, _: c_uint, _: c_uint, _: c_uint) -> i16 {
+            0
+        }
+
+        // Every RetroPad id the core maps, and the resulting 3DO bitmask.
+        const EXPECTED: [(c_uint, u16); 11] = [
+            (4, PAD_UP),
+            (5, PAD_DOWN),
+            (6, PAD_LEFT),
+            (7, PAD_RIGHT),
+            (8, PAD_A),
+            (0, PAD_B),
+            (1, PAD_C),
+            (3, PAD_START),
+            (2, PAD_P),
+            (10, PAD_L1),
+            (11, PAD_R1),
+        ];
+        for (id, expected) in EXPECTED {
+            QUERY_ID.store(id, Ordering::Relaxed);
+            assert_eq!(joypad_mask(queried), expected, "RetroPad id {id}");
+        }
+        assert_eq!(joypad_mask(all).count_ones(), EXPECTED.len() as u32);
+        assert_eq!(joypad_mask(none), 0);
+    }
+
+    #[test]
+    fn pixel_conversions_preserve_the_5_bit_channels() {
+        let white = 0xFFFF_FFFF;
+        let red = 0xFF00_0000 | (0x1F << 19);
+        let green = 0xFF00_0000 | (0x1F << 11);
+        let blue = 0xFF00_0000 | (0x1F << 3);
+        assert_eq!(argb_to_rgb1555(white), 0x7FFF);
+        assert_eq!(argb_to_rgb1555(red), 0x7C00);
+        assert_eq!(argb_to_rgb1555(green), 0x03E0);
+        assert_eq!(argb_to_rgb1555(blue), 0x001F);
+        assert_eq!(argb_to_rgb565(white), 0xFFFF);
+        assert_eq!(argb_to_rgb565(red), 0xF800);
+        assert_eq!(argb_to_rgb565(green), 0x07E0);
+        assert_eq!(argb_to_rgb565(blue), 0x001F);
+    }
+
+    #[test]
+    fn pixel_format_negotiation_maps_libretro_ids() {
+        assert_eq!(
+            PixelFormat::from_libretro(RETRO_PIXEL_FORMAT_XRGB8888),
+            Some(PixelFormat::Xrgb8888)
+        );
+        assert_eq!(
+            PixelFormat::from_libretro(RETRO_PIXEL_FORMAT_RGB565),
+            Some(PixelFormat::Rgb565)
+        );
+        assert_eq!(
+            PixelFormat::from_libretro(RETRO_PIXEL_FORMAT_0RGB1555),
+            Some(PixelFormat::Rgb1555)
+        );
+        assert_eq!(PixelFormat::from_libretro(99), None);
+        assert_eq!(PixelFormat::Xrgb8888.bytes_per_pixel(), 4);
+        assert_eq!(PixelFormat::Rgb565.bytes_per_pixel(), 2);
+    }
+
+    #[test]
+    fn null_arguments_are_rejected_by_ffi_helpers() {
+        assert!(unsafe { cstr_opt(ptr::null()) }.is_none());
+        // No machine is loaded in the test process, so these all fail safely.
+        assert_eq!(retro_serialize_size(), 0);
+        assert!(!unsafe { retro_serialize(ptr::null_mut(), 0) });
+        assert!(!unsafe { retro_unserialize(ptr::null(), 0) });
+        assert!(unsafe { retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM).is_null() });
+        assert_eq!(unsafe { retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) }, 0);
+        assert!(!unsafe { disk_get_image_path(0, ptr::null_mut(), 0) });
+        assert!(!unsafe { disk_set_eject_state(false) });
+        assert_eq!(unsafe { disk_get_num_images() }, 0);
+        assert!(unsafe { disk_get_eject_state() });
     }
 
     #[test]

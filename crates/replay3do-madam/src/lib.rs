@@ -90,6 +90,9 @@ pub const NTSC_VISIBLE_START: u32 = 21;
 pub const NTSC_VISIBLE_HEIGHT: u32 = 240;
 /// CLUT entries used by the VDL display.
 pub const VDL_CLUT_ENTRIES: usize = 32;
+/// Mask applied to every PLUT/CLUT index: the hardware palette window is
+/// 32 entries, so index bits above the low five are ignored.
+const PLUT_INDEX_MASK: usize = VDL_CLUT_ENTRIES - 1;
 /// MADAM `MCTL` bit enabling CLUT/VDL DMA.
 pub const MCTL_CLUTXEN: u32 = 0x0000_2000;
 /// MADAM `MCTL` bit enabling video DMA.
@@ -97,8 +100,21 @@ pub const MCTL_VSCTXEN: u32 = 0x0000_4000;
 /// VDL DMA control word bit enabling bitmap DMA for the entry.
 pub const CDW_ENVIDDMA: u32 = 1 << 21;
 
+// CLUT DMA control word (first word of a VDL entry) fields.
+const CDW_PERSIST_MASK: u32 = 0x1FF;
+const CDW_CTRL_WORDS_SHIFT: u32 = 9;
+const CDW_CTRL_WORDS_MASK: u32 = 0x3F;
+const CDW_CURR_FBA_OVERRIDE: u32 = 1 << 16;
+const CDW_NEXT_ADDR_REL: u32 = 1 << 18;
+const CDW_FBA_INCR_MODULO_SHIFT: u32 = 23;
+const CDW_FBA_INCR_MODULO_MASK: u32 = 7;
+const CDW_ADDR_MASK: u32 = 0x00FF_FFFF;
+
 // Display control word bits.
 pub const VDL_VI_OFF_1_LINE: u32 = 1 << 0;
+/// Only the color words that follow are honored; later display control
+/// words in the same VDL entry are ignored.
+pub const VDL_COLORS_ONLY: u32 = 1 << 1;
 pub const VDL_VI_ON: u32 = 1 << 3;
 pub const VDL_CLUT_BYPASS: u32 = 1 << 25;
 
@@ -461,7 +477,7 @@ impl Madam {
     }
 
     pub fn height(&self) -> u32 {
-        240
+        NTSC_VISIBLE_HEIGHT
     }
 
     /// Read a big-endian 32-bit word from VRAM.
@@ -497,12 +513,20 @@ impl Madam {
         0xFF00_0000 | (r << 19) | (g << 11) | (b << 3)
     }
 
+    /// Read a PLUT/CLUT entry through the hardware's 5-bit palette index.
+    ///
+    /// The palette window is 32 entries wide, so the upper index bits are
+    /// ignored rather than selecting storage outside the window.
+    fn plut_entry(&self, index: u32) -> u16 {
+        self.plut[index as usize & PLUT_INDEX_MASK]
+    }
+
     /// Compose a color from the 32-entry CLUT: each 5-bit field of the pixel
     /// selects the entry that supplies that channel.
     fn clut_lookup(&self, p: u16) -> u16 {
-        let r = (self.plut[((p >> 10) & 0x1F) as usize] >> 10) & 0x1F;
-        let g = (self.plut[((p >> 5) & 0x1F) as usize] >> 5) & 0x1F;
-        let b = self.plut[(p & 0x1F) as usize] & 0x1F;
+        let r = (self.plut_entry((p >> 10) as u32) >> 10) & 0x1F;
+        let g = (self.plut_entry((p >> 5) as u32) >> 5) & 0x1F;
+        let b = self.plut_entry(p as u32) & 0x1F;
         (r << 10) | (g << 5) | b
     }
 
@@ -716,22 +740,27 @@ impl Madam {
         }
         self.vdl.current_entry = vdl;
         let cdw = Self::vram_read32(vram, vdl);
-        // Current frame buffer address override (bit 16). Without it the
-        // bitmap keeps advancing from the previous entry.
-        if cdw & (1 << 16) != 0 {
-            self.display_base = Self::vram_read32(vram, vdl + 4) & 0x00FF_FFFF;
+        // Current frame buffer address override. Without it the bitmap keeps
+        // advancing from the previous entry.
+        if cdw & CDW_CURR_FBA_OVERRIDE != 0 {
+            self.display_base = Self::vram_read32(vram, vdl + 4) & CDW_ADDR_MASK;
             self.vdl.bitmap = self.display_base;
         }
-        let mut next = Self::vram_read32(vram, vdl + 12) & 0x00FF_FFFF;
-        if cdw & (1 << 18) != 0 {
+        let mut next = Self::vram_read32(vram, vdl + 12) & CDW_ADDR_MASK;
+        // A relative next pointer is an offset from the word after the
+        // entry's four-word header.
+        if cdw & CDW_NEXT_ADDR_REL != 0 {
             next = next.wrapping_add(vdl + 16);
         }
-        let ctrl_words = (cdw >> 9) & 0x3F;
-        let persist = (cdw & 0x1FF) as i32;
-        let width = PIXELS_PER_LINE_MODULO[((cdw >> 23) & 7) as usize];
+        let ctrl_words = (cdw >> CDW_CTRL_WORDS_SHIFT) & CDW_CTRL_WORDS_MASK;
+        let persist = (cdw & CDW_PERSIST_MASK) as i32;
+        let width = PIXELS_PER_LINE_MODULO
+            [((cdw >> CDW_FBA_INCR_MODULO_SHIFT) & CDW_FBA_INCR_MODULO_MASK) as usize];
 
         // Optional control words: CLUT entries, display control and
-        // background color.
+        // background color. Once a display control word sets COLORS_ONLY,
+        // later display control words in this entry are ignored.
+        let mut colors_only = false;
         for i in 0..ctrl_words {
             let cmd = Self::vram_read32(vram, vdl + 16 + i * 4);
             match cmd >> 29 {
@@ -754,14 +783,20 @@ impl Madam {
                     }
                 }
                 6 => {
+                    if colors_only {
+                        continue;
+                    }
                     self.vdl.display_ctrl = cmd;
                     self.clut_bypass = cmd & VDL_CLUT_BYPASS != 0;
+                    colors_only = cmd & VDL_COLORS_ONLY != 0;
                 }
                 7 => {
-                    let r = (cmd >> 16) & 0xFF;
-                    let g = (cmd >> 8) & 0xFF;
-                    let b = cmd & 0xFF;
-                    self.background_color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    // The background word carries 8-bit channels like the
+                    // CLUT words; the displayed color is 5 bits per channel.
+                    let r = ((cmd >> 16) & 0xFF) as u16 >> 3;
+                    let g = ((cmd >> 8) & 0xFF) as u16 >> 3;
+                    let b = (cmd & 0xFF) as u16 >> 3;
+                    self.background_color = Self::rgb555_to_argb((r << 10) | (g << 5) | b);
                 }
                 _ => {}
             }
@@ -810,6 +845,11 @@ impl Madam {
         self.stats.cel_lists += 1;
         while ccb != 0 && guard < 4096 {
             guard += 1;
+            // A CCoB pointer outside the video memory window cannot be a
+            // valid control block; stop instead of decoding unrelated data.
+            if ccb as usize >= vram.len() {
+                break;
+            }
             self.regs[(REG_CURRENT_CCB / 4) as usize] = ccb;
             let flags = Self::vram_read32(vram, ccb);
             // Pointer fields are 24-bit VRAM addresses and are word aligned.
@@ -1014,17 +1054,20 @@ impl Madam {
                     _ => ((flags & 0x8) * 4, 15),
                 };
                 let index = (pluta_bits + ((raw as u32 & mask) * 2)) >> 1;
-                (self.plut[index as usize], 0x49)
+                (self.plut_entry(index), 0x49)
             }
             4 => {
-                let index = (raw & 0x1F) as usize;
-                ((self.plut[index] & 0x7FFF) | (((raw >> 5) & 1) << 15), 0x49)
+                let index = (raw & 0x1F) as u32;
+                (
+                    (self.plut_entry(index) & 0x7FFF) | (((raw >> 5) & 1) << 15),
+                    0x49,
+                )
             }
             5 => {
                 if pre0 & PRE0_LINEAR != 0 {
                     (Self::map_u8b(raw as u8), 0x49)
                 } else {
-                    (self.plut[(raw & 0x1F) as usize], amv_c8b(raw as u8))
+                    (self.plut_entry(raw as u32), amv_c8b(raw as u8))
                 }
             }
             _ => {
@@ -1032,7 +1075,7 @@ impl Madam {
                     (raw, 0x49)
                 } else {
                     (
-                        (self.plut[(raw & 0x1F) as usize] & 0x7FFF) | (raw & 0x8000),
+                        (self.plut_entry(raw as u32) & 0x7FFF) | (raw & 0x8000),
                         amv_c16b(raw),
                     )
                 }
@@ -3009,5 +3052,182 @@ mod tests {
             run(CCB_ACW | CCB_ACCW),
             (Madam::rgb555_to_argb(0x7C00), 0, 0xFF00_0000)
         );
+    }
+
+    #[test]
+    fn vdl_line_table_matches_hardware() {
+        assert_eq!(
+            PIXELS_PER_LINE_MODULO,
+            [320, 384, 512, 640, 1024, 320, 320, 320]
+        );
+    }
+
+    #[test]
+    fn vdl_entry_fields_decode_from_the_control_word() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x200];
+        let cdw = 7
+            | (2 << CDW_CTRL_WORDS_SHIFT)
+            | CDW_CURR_FBA_OVERRIDE
+            | CDW_NEXT_ADDR_REL
+            | (3 << CDW_FBA_INCR_MODULO_SHIFT)
+            | CDW_ENVIDDMA;
+        write_vdl_entry(&mut vram, 0x40, cdw, 0x180, 0x20);
+        m.vdl.next_entry = 0x40;
+        m.load_vdl_entry(&vram);
+        assert_eq!(m.vdl.current_entry, 0x40);
+        assert_eq!(m.vdl.persist, 7);
+        assert_eq!(m.vdl.line_count, 7);
+        assert_eq!(m.display_width, 640);
+        assert_eq!(m.display_base, 0x180);
+        assert_eq!(m.vdl.bitmap, 0x180);
+        // A relative next pointer starts after the four-word header.
+        assert_eq!(m.vdl.next_entry, 0x40 + 16 + 0x20);
+    }
+
+    #[test]
+    fn vdl_colors_only_ignores_later_display_control_words() {
+        let run = |first: u32| {
+            let mut m = Madam::new();
+            let mut vram = vec![0u8; 0x100];
+            write_vdl_entry(&mut vram, 0x40, 1 | (2 << CDW_CTRL_WORDS_SHIFT), 0, 0);
+            write_words(&mut vram, 0x50, &[first, 6 << 29]);
+            m.vdl.next_entry = 0x40;
+            m.load_vdl_entry(&vram);
+            m.clut_bypass
+        };
+        // The second display control word would clear bypass, but the first
+        // one set COLORS_ONLY, so it is ignored.
+        assert!(run((6 << 29) | VDL_CLUT_BYPASS | VDL_COLORS_ONLY));
+        // Without COLORS_ONLY the later word takes effect.
+        assert!(!run((6 << 29) | VDL_CLUT_BYPASS));
+    }
+
+    #[test]
+    fn vdl_background_word_uses_five_bit_channels() {
+        let mut m = Madam::new();
+        let mut vram = vec![0u8; 0x100];
+        write_vdl_entry(&mut vram, 0x40, 1 | (1 << CDW_CTRL_WORDS_SHIFT), 0, 0);
+        write_words(&mut vram, 0x50, &[(7 << 29) | 0x00FF_FFFF]);
+        m.vdl.next_entry = 0x40;
+        m.load_vdl_entry(&vram);
+        // 8-bit channels are truncated to the 5-bit display format.
+        assert_eq!(m.background_color, Madam::rgb555_to_argb(0x7FFF));
+        assert_ne!(m.background_color, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn vdl_padding_bits_do_not_change_decoding() {
+        let run = |extra: u32| {
+            let mut m = Madam::new();
+            let mut vram = vec![0u8; 0x100];
+            let cdw = CDW_CURR_FBA_OVERRIDE | (1 << CDW_FBA_INCR_MODULO_SHIFT) | extra;
+            write_vdl_entry(&mut vram, 0x40, cdw, 0x80, 0);
+            m.vdl.next_entry = 0x40;
+            m.load_vdl_entry(&vram);
+            (
+                m.display_width,
+                m.vdl.next_entry,
+                m.vdl.bitmap,
+                m.vdl.persist,
+                m.vdl.display_ctrl,
+            )
+        };
+        // Bits 20, 22 and 26..31 are padding in the CLUT DMA control word.
+        assert_eq!(run(0), run((1 << 20) | (1 << 22) | (0x3F << 26)));
+    }
+
+    #[test]
+    fn plut_lookup_masks_to_the_hardware_window() {
+        let mut m = Madam::new();
+        for (i, entry) in m.plut.iter_mut().enumerate() {
+            *entry = i as u16;
+        }
+        assert_eq!(m.plut_entry(0), 0);
+        assert_eq!(m.plut_entry(31), 31);
+        // The index is five bits wide: upper bits wrap inside the palette.
+        assert_eq!(m.plut_entry(32), m.plut_entry(0));
+        assert_eq!(m.plut_entry(0x1FF), m.plut_entry(31));
+        assert_eq!(m.plut_entry(u32::MAX), m.plut_entry(31));
+    }
+
+    #[test]
+    fn clut_lookup_selects_one_entry_per_channel() {
+        let mut m = Madam::new();
+        m.plut[1] = 0x7C00; // red
+        m.plut[2] = 0x03E0; // green
+        m.plut[3] = 0x001F; // blue
+        let pixel = (1 << 10) | (2 << 5) | 3;
+        assert_eq!(m.clut_lookup(pixel), 0x7FFF);
+        // Pixel zero is the background color, not CLUT entry zero.
+        m.background_color = 0xFF12_3456;
+        assert_eq!(m.pixel_to_argb(0), 0xFF12_3456);
+    }
+
+    #[test]
+    fn ppmpc_fields_cover_the_word_without_overlap() {
+        let fields = [
+            PPMPC_1S,
+            PPMPC_MS_MASK,
+            PPMPC_MF_MASK,
+            PPMPC_SF_MASK,
+            PPMPC_2S_MASK,
+            PPMPC_AV_MASK,
+            PPMPC_2D,
+        ];
+        let mut seen = 0u32;
+        for field in fields {
+            assert_eq!(seen & field, 0, "overlapping PPMPC field {field:#06x}");
+            seen |= field;
+        }
+        assert_eq!(seen, 0xFFFF);
+        assert_eq!(
+            [
+                PPMPC_MS_SHIFT,
+                PPMPC_MF_SHIFT,
+                PPMPC_SF_SHIFT,
+                PPMPC_2S_SHIFT,
+                PPMPC_AV_SHIFT
+            ],
+            [13, 10, 8, 6, 1]
+        );
+    }
+
+    #[test]
+    fn bpp_width_maps_every_pixel_size() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6].map(Madam::bpp_width),
+            [
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(6),
+                Some(8),
+                Some(16)
+            ]
+        );
+        assert_eq!(Madam::bpp_width(7), None);
+    }
+
+    #[test]
+    fn cel_reserved_flag_bit_is_ignored() {
+        let run = |flags: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            one_texel(&mut ram, 0x7C00);
+            write_cel(
+                &mut ram,
+                flags | CCB_LAST | CCB_CCBPRE | CCB_SPABS,
+                0x400,
+                6 | PRE0_LINEAR,
+                1 << 12,
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            (m.framebuffer[0], m.stats.cel_count, m.stats.cel_pixels)
+        };
+        // Bit 13 is the reserved CCoB flag and selects no feature.
+        assert_eq!(run(0), run(1 << 13));
     }
 }

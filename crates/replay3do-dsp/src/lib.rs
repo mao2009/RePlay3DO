@@ -83,6 +83,10 @@ pub const AUDIO_FIFO_CAPACITY: usize = SAMPLE_RATE as usize;
 /// document. The DAC registers are the ones a DSP program must write to make
 /// any sound.
 const REG_AUDIO_STATUS: u16 = 0x3EB;
+/// DSP write acknowledges the ARM semaphore (sets status bit 0).
+const REG_DSP_SEMAPHORE_STATUS: u16 = 0x3EC;
+/// DSP-side semaphore data register.
+const REG_DSP_SEMAPHORE_DATA: u16 = 0x3ED;
 const REG_DSP_INT: u16 = 0x3EE;
 const REG_PROGRAM_COUNT: u16 = 0x3EF;
 const REG_DAC_LEFT: u16 = 0x3FE;
@@ -243,6 +247,8 @@ impl Dsp {
         }
         match addr {
             REG_AUDIO_STATUS => self.audio_status,
+            REG_DSP_SEMAPHORE_STATUS => self.semaphore_status(),
+            REG_DSP_SEMAPHORE_DATA => self.dsp_semaphore as u16,
             REG_DSP_INT => self.int,
             REG_PROGRAM_COUNT => self.program_count as u16,
             REG_DAC_LEFT => self.dac_left as u16,
@@ -261,12 +267,34 @@ impl Dsp {
         }
         match addr {
             REG_AUDIO_STATUS => self.audio_status = value,
+            // The DSP acknowledges the ARM's semaphore write by setting the
+            // low status bit; the ARM sees it in the high half of its read.
+            REG_DSP_SEMAPHORE_STATUS => {
+                let status = self.semaphore_status() | 0x01;
+                self.set_semaphore_status(status);
+            }
+            // The DSP publishing data replaces the status with 0x4.
+            REG_DSP_SEMAPHORE_DATA => {
+                self.dsp_semaphore = value as u32;
+                self.set_semaphore_status(0x04);
+            }
             REG_DSP_INT => self.int = value,
             REG_PROGRAM_COUNT => self.program_count = value as i16,
             REG_DAC_LEFT => self.dac_left = value as i16,
             REG_DAC_RIGHT => self.dac_right = value as i16,
             _ => self.dmem[index] = value,
         }
+    }
+
+    /// Semaphore status as the ARM observes it: the high half of
+    /// [`Self::arm_semaphore_read`]. `arm_semaphore` holds `status << 16 |
+    /// data`; `dsp_semaphore` is the data register the DSP and CLIO read.
+    fn semaphore_status(&self) -> u16 {
+        (self.arm_semaphore >> 16) as u16
+    }
+
+    fn set_semaphore_status(&mut self, status: u16) {
+        self.arm_semaphore = ((status as u32) << 16) | (self.dsp_semaphore & 0xFFFF);
     }
 
     pub fn set_running(&mut self, running: bool) {
@@ -276,12 +304,15 @@ impl Dsp {
         self.running = running;
     }
 
+    /// ARM writes semaphore data (low 16 bits) and marks status 0x8.
     pub fn arm_semaphore_write(&mut self, value: u32) {
-        self.arm_semaphore = value;
+        self.dsp_semaphore = value & 0xFFFF;
+        self.set_semaphore_status(0x08);
     }
 
+    /// ARM reads `status << 16 | data`, matching the CLIO semaphore register.
     pub fn arm_semaphore_read(&self) -> u32 {
-        self.dsp_semaphore
+        self.arm_semaphore
     }
 
     fn push_sample(&mut self) {
@@ -403,6 +434,12 @@ impl Dsp {
             32..=63 => {
                 let operand = self.fetch_tag();
                 let (value, _) = self.operand(operand);
+                // The destination field is an address, optionally indirect:
+                // with DI set the memory word holds the real destination.
+                let mut addr = addr;
+                if tag & 0x400 != 0 {
+                    addr = self.dsp_read(addr);
+                }
                 self.dsp_write(addr, value);
             }
             _ => {
@@ -1535,5 +1572,224 @@ mod tests {
         assert_eq!(dsp.operand(4 << 13 | 0x10), (0, None));
         assert_eq!(dsp.operand(6 << 13 | 5), (5, None));
         assert_eq!(dsp.stats.unsupported, before);
+    }
+
+    #[test]
+    fn every_alu_code_is_implemented_without_unsupported_accounting() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        for alu in 0..16u16 {
+            let before = dsp.stats.unsupported;
+            run_alu(&mut dsp, alu, 0, 0, 0, 0, &[]);
+            assert_eq!(dsp.stats.unsupported, before, "ALU code {alu}");
+            assert_eq!(dsp.stats.alu_instructions, u64::from(alu) + 1);
+        }
+    }
+
+    #[test]
+    fn alu_program_sets_flags_and_truncates_writeback_to_16_bits() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0x7FFF);
+        dsp.dmem_write(0x11, 0x0001);
+        // ADD ALU1 + ALU2, write the shifted result back to 0x10.
+        run_alu(&mut dsp, 2, 1, 2, 0, 0, &[nrof(0x10) | 0x800, nrof(0x11)]);
+        assert_eq!(
+            dsp.accumulator, 0x8000_0000u32 as i32,
+            "the accumulator keeps all 32 result bits"
+        );
+        assert!(
+            dsp.flags.negative && dsp.flags.overflow && !dsp.flags.carry && !dsp.flags.zero,
+            "pos + pos -> negative sets overflow, not carry: {:?}",
+            dsp.flags
+        );
+        assert_eq!(
+            dsp.dmem_read(0x10),
+            0x8000,
+            "writeback stores only the high 16 bits"
+        );
+
+        dsp.dmem_write(0x12, 0x8000);
+        dsp.dmem_write(0x13, 0x0001);
+        // SUB ALU1 - ALU2.
+        run_alu(&mut dsp, 4, 1, 2, 0, 0, &[nrof(0x12), nrof(0x13)]);
+        assert_eq!(dsp.accumulator, 0x7FFF_0000);
+        assert!(
+            dsp.flags.carry && dsp.flags.overflow && !dsp.flags.negative && !dsp.flags.zero,
+            "no borrow, but signed overflow: {:?}",
+            dsp.flags
+        );
+    }
+
+    #[test]
+    fn nrof_operand_is_10_bit_with_indirect_reads_and_pointer_writeback() {
+        let mut dsp = Dsp::new();
+        dsp.dmem_write(0x10, 0x20);
+        dsp.dmem_write(0x20, 0x1234);
+        assert_eq!(
+            dsp.operand((4 << 13) | 0x800 | 0x400 | 0x10),
+            (0x1234, Some(0x10)),
+            "DI reads through the pointer; writeback targets the pointer"
+        );
+
+        // The NROF address field is 10 bits, so tag address 0x7E0 decodes as
+        // 0x3E0 with DI set (bit 10 is DI, not an address bit): it reads
+        // dmem[0x3E0] = 0x55 and then dmem[0x55], never dmem[0x7E0].
+        dsp.dmem_write(0x3E0, 0x0055);
+        dsp.dmem_write(0x0055, 0x0099);
+        dsp.dmem_write(0x7E0, 0x0066);
+        assert_eq!(dsp.operand(4 << 13 | 0x7E0), (0x0099, None));
+        assert_eq!(dsp.dmem_read(0x3E0), 0x0055);
+        assert_eq!(dsp.dmem_read(0x7E0), 0x0066);
+
+        // Both backing arrays wrap at their documented widths.
+        dsp.dmem_write(0x801, 0x0077);
+        assert_eq!(dsp.dmem_read(0x001), 0x0077, "11-bit data memory");
+        dsp.imem_write(0x401, 0x0099);
+        assert_eq!(dsp.imem_read(0x001), 0x0099, "10-bit instruction memory");
+    }
+
+    #[test]
+    fn control_move_honours_the_indirect_destination() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x20, 0x30);
+        dsp.dmem_write(0, 0x8000 | (32 << 7) | 0x400 | 0x20);
+        dsp.dmem_write(1, imm(0x0234));
+        dsp.execute_one();
+        assert_eq!(dsp.dmem_read(0x30), 0x0234);
+        assert_eq!(
+            dsp.dmem_read(0x20),
+            0x30,
+            "the pointer itself is not overwritten"
+        );
+
+        // Without DI the address field is the destination.
+        dsp.dmem_write(2, 0x8000 | (32 << 7) | 0x20);
+        dsp.dmem_write(3, imm(0x0456));
+        dsp.pc = 2;
+        dsp.execute_one();
+        assert_eq!(dsp.dmem_read(0x20), 0x0456);
+    }
+
+    #[test]
+    fn semaphore_handshake_carries_status_and_data_between_arm_and_dsp() {
+        let mut dsp = Dsp::new();
+        assert_eq!(dsp.arm_semaphore_read(), 0);
+
+        dsp.arm_semaphore_write(0x1234_ABCD);
+        assert_eq!(
+            dsp.dsp_semaphore, 0xABCD,
+            "the ARM write publishes data to the DSP"
+        );
+        assert_eq!(
+            dsp.arm_semaphore_read(),
+            0x0008_ABCD,
+            "status 0x8 is the high half of the ARM read"
+        );
+        assert_eq!(dsp.dsp_read(REG_DSP_SEMAPHORE_STATUS), 0x0008);
+        assert_eq!(dsp.dsp_read(REG_DSP_SEMAPHORE_DATA), 0xABCD);
+
+        dsp.dsp_write(REG_DSP_SEMAPHORE_STATUS, 0);
+        assert_eq!(
+            dsp.dsp_read(REG_DSP_SEMAPHORE_STATUS),
+            0x0009,
+            "the DSP acknowledge sets status bit 0"
+        );
+
+        dsp.dsp_write(REG_DSP_SEMAPHORE_DATA, 0x5678);
+        assert_eq!(dsp.dsp_read(REG_DSP_SEMAPHORE_DATA), 0x5678);
+        assert_eq!(
+            dsp.arm_semaphore_read(),
+            0x0004_5678,
+            "a DSP data write publishes status 0x4"
+        );
+    }
+
+    #[test]
+    fn start_stop_clears_the_accumulator_only_on_a_stopped_to_running_edge() {
+        let mut dsp = Dsp::new();
+        assert!(!dsp.running);
+        dsp.accumulator = 0x1234_0000;
+        dsp.set_running(false);
+        assert_eq!(
+            dsp.accumulator, 0x1234_0000,
+            "a stop does not touch the accumulator"
+        );
+        dsp.set_running(true);
+        assert!(dsp.running);
+        assert_eq!(dsp.accumulator, 0, "start clears the accumulator");
+        dsp.accumulator = 7;
+        dsp.set_running(true);
+        assert_eq!(dsp.accumulator, 7, "already running keeps it");
+        dsp.set_running(false);
+        assert!(!dsp.running);
+    }
+
+    #[test]
+    fn stopped_dsp_emits_silent_samples_at_the_same_cadence() {
+        let mut dsp = Dsp::new();
+        dsp.tick(284 * 4);
+        let mut out = Vec::new();
+        dsp.drain_samples(&mut out, 16);
+        assert_eq!(out, vec![0; 8], "four stereo frames of silence");
+        assert_eq!(dsp.stats.samples, 4);
+        assert_eq!(dsp.stats.instructions, 0, "no program is fabricated");
+    }
+
+    #[test]
+    fn the_sample_phase_does_not_drift_when_ticked_in_small_steps() {
+        let mut dsp = Dsp::new();
+        for _ in 0..1000 {
+            dsp.tick(TICK_CLOCK_HZ / 1000);
+        }
+        assert_eq!(
+            dsp.stats.samples, SAMPLE_RATE as u64,
+            "exact rational period: no truncation drift over a second"
+        );
+    }
+
+    #[test]
+    fn looping_program_produces_non_silent_stereo_pcm_that_changes_over_time() {
+        let mut dsp = Dsp::new();
+        dsp.running = true;
+        dsp.dmem_write(0x10, 0); // left counter
+        dsp.dmem_write(0x11, 0x0100); // fixed right value
+
+        let move_left = 0x8000 | (32 << 7) | REG_DAC_LEFT;
+        let move_right = 0x8000 | (32 << 7) | REG_DAC_RIGHT;
+        let add_alu1_alu2 = (2 << 4) | (2 << 8) | (1 << 10); // ADD ALU1 + ALU2
+        let jump0 = 0x8000 | (8 << 7);
+        let program = [
+            move_left,
+            nrof(0x10),
+            move_right,
+            nrof(0x11),
+            add_alu1_alu2,
+            nrof(0x10) | 0x800, // ALU1 = counter, write result back
+            imm(1),             // ALU2 = 1 << 16
+            jump0,
+        ];
+        for (i, &tag) in program.iter().enumerate() {
+            dsp.dmem_write(i as u16, tag);
+        }
+
+        // Eight sample periods: 64 tags each is exactly eight passes of the
+        // eight-tag loop, so the counter advances by eight per sample.
+        dsp.tick(284 * 8);
+        let mut out = Vec::new();
+        dsp.drain_samples(&mut out, 64);
+        assert_eq!(out.len(), 16, "eight stereo frames");
+        let left: Vec<i16> = out.iter().step_by(2).copied().collect();
+        let right: Vec<i16> = out.iter().skip(1).step_by(2).copied().collect();
+        assert!(
+            left.iter().all(|&s| s != 0),
+            "left channel is not silent: {left:?}"
+        );
+        assert!(
+            left.windows(2).all(|w| w[1] > w[0]),
+            "left channel changes over time: {left:?}"
+        );
+        assert_eq!(right, vec![0x0100; 8], "right channel holds its DAC write");
     }
 }

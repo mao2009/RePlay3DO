@@ -482,7 +482,13 @@ impl Arm60 {
                     self.mul_long(insn);
                 } else if insn & 0x0FB0_0FF0 == 0x0100_0090 {
                     self.swap(bus, insn);
-                } else if insn & 0x0E00_0090 == 0x0000_0090 && (insn >> 5) & 3 != 0 {
+                } else if insn & 0x0E00_0090 == 0x0000_0090
+                    && (insn >> 5) & 3 != 0
+                    && (insn & (1 << 20) != 0 || (insn >> 5) & 3 == 1)
+                {
+                    // Extra load/store. SH=10 and SH=11 exist only as loads
+                    // (LDRSB/LDRSH); with L=0 they are undefined on ARMv3 and
+                    // fall through to the reserved-space check below.
                     self.halfword_transfer(bus, insn);
                 } else if insn & 0x0200_0090 == 0x0000_0090 {
                     // Reserved multiply/swap encoding space (bits 7-4 = 1001
