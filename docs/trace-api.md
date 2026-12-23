@@ -8,8 +8,11 @@ implementation lives in `replay3do-trace` (machine independent) and
 
 * Rich event schema: `schema_version = 1` (`replay3do.trace.v1`).
 * Portable event schema: Trace Event v1 (BiosDevKit).
-* Save state version is unchanged; tracing state is **not** part of a save
-  state.
+* Save state version: **v5** (partial-frame progress included). v4 states are
+  explicitly rejected: the CD device gained serialized fields after v4 and
+  postcard has no field boundaries, so an old payload cannot be mapped safely.
+  Debugger state (breakpoints, watches, trace rings, SWI frames, CD request
+  IDs) is **not** part of a save state; a restore starts a new trace session.
 
 Breaking changes to either trace schema require a new version and a migration
 note in this document.
@@ -85,15 +88,21 @@ One event per line:
 
 `kind.type` is one of:
 
-`swi_call`, `swi_return`, `swi_discarded`, `exception`, `exception_return`,
+`swi_call`, `swi_return`, `swi_discarded`, `swi_unmatched`, `exception`, `exception_return`,
 `mode_change`, `irq`, `fiq`, `mmio`, `dma`, `cd_command`, `cd_status`, `timer`,
-`module_load`, `module_entry`, `pc_reach`, `memory_write`, `value_seen`,
+`module_load`, `module_entry`, `module_entry_executed`, `module_unload`,
+`cd_trace`, `pc_reach`, `memory_write`, `value_seen`,
 `breakpoint`, `watchpoint`, `reset`, `disc`, `nvram`, `xbus_select`, `marker`.
 
 SWI frames carry an `id` and a `depth`. A `swi_return` is emitted only when the
-exception return matches the frame's caller mode *and* return address; a
-mismatched Supervisor return is reported as `swi_discarded` with a reason, and
-a reset discards every open frame. IRQ/FIQ returns never pop a SWI frame.
+exception return matches a frame's caller mode *and* return address (and task
+identity when both sides know it). A unique PC/mode match without task identity
+is reported as `context_verified: false` (CONTEXT_UNVERIFIED_MATCH), never as
+an exact match. Returns with no candidate are `swi_unmatched`; several
+candidates are counted as ambiguous. Frames are matched non-LIFO and other
+tasks' frames are kept. A reset or trace-session restart discards open frames
+with `swi_discarded`/session-boundary accounting. IRQ/FIQ returns never pop a
+SWI frame.
 
 `reset` events carry a `scope` (`begin`, `machine`, `cpu`, `cd`, `xbus`,
 `complete`) and a `cause` (`explicit`, `clio`, `disc_swap`). `disc` events

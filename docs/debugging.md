@@ -147,10 +147,15 @@ replay3do aif module.bin --address 0x36500
 | `irq` / `fiq` | Interrupt delivered, with the CLIO pending cause |
 | `mmio` | MMIO read/write with address and value |
 | `dma` | XBUS DMA into RAM |
-| `cd_command` | CD command byte accepted by the drive |
+| `cd_command` | CD command byte accepted by the drive (raw MMIO view) |
+| `cd_trace` | Device-level CD/XBUS event with request id and explicit units |
+| `fifo_drained` | CD data FIFO for a READ emptied (not OS I/O completion) |
 | `timer` | CLIO timer event |
 | `module_load` | AIF header discovered at a DMA target or by scan |
-| `module_entry` | PC entered a registered module region |
+| `module_entry` | PC reached a registered module region |
+| `module_entry_executed` | The entry instruction actually retired |
+| `module_unload` | Module region replaced, unloaded or invalidated |
+| `swi_unmatched` | Supervisor return with no matching frame |
 | `pc_reach` | Watched PC reached |
 | `memory_write` | Watched memory write |
 | `value_seen` | Watched value appeared in a register or memory write |

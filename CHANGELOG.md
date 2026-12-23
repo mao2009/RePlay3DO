@@ -2,6 +2,31 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 23 B
+
+### Added
+
+* Unified frame clock serviced by every execution API, with frame progress
+  persisted in save state v5.
+* Task and trace-session identity on SWI frames, non-LIFO frame matching and
+  separated frame/return statistics.
+* Device-level CD semantic events (request/completion/media/reset
+  generations) and explicit trace units.
+
+### Fixed
+
+* Frame progress is validated with checked arithmetic before restore.
+* A non-LIFO SWI return no longer discards other tasks' pending frames.
+* PC/mode-only SWI matches are reported as context-unverified.
+* File disassembly and AIF parsing read only the requested range.
+* A halted CPU no longer completes a frame.
+
+### Changed
+
+* Save-state version 5; version 4 states are explicitly rejected with an
+  explanation.
+* `ReadComplete` CD event renamed `fifo_drained` to match its meaning.
+
 ## [Unreleased] - Round 22 B
 
 ### Added
