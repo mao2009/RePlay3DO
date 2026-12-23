@@ -300,7 +300,8 @@ impl Cdrom {
             disc_id: DiscId::default(),
             last_read_error: false,
             last_status: None,
-            ctrl_poll: 0,
+            // The controller poll mirrors the drive's power-on bit.
+            ctrl_poll: POLL_POWER_ON,
             ctrl_poldev: 0,
             ctrl_cmd: [0; PACKET_LEN],
             ctrl_cmd_len: 0,
@@ -328,7 +329,7 @@ impl Cdrom {
         // The previous command outcome is no longer meaningful; `0x82` falls
         // back to the current drive status until a command completes.
         self.last_status = None;
-        self.ctrl_poll = 0;
+        self.ctrl_poll = POLL_POWER_ON;
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
         self.ctrl_status.clear();
@@ -504,7 +505,7 @@ impl Cdrom {
     /// Poll register of the XBUS controller: guest enable bits in the low
     /// nibble, device condition bits in the high nibble.
     fn controller_poll(&self) -> u32 {
-        (self.ctrl_poll & 0x0F) | (self.ctrl_poldev & 0xF0)
+        (self.ctrl_poll & (POLL_POWER_ON | 0x0F)) | (self.ctrl_poldev & 0xF0)
     }
 
     fn controller_write_poll(&mut self, value: u32) {
@@ -514,9 +515,9 @@ impl Cdrom {
             self.ctrl_poldev &= !0xF0;
         }
         if value & POLL_POWER_ON != 0 {
-            self.ctrl_poldev &= !POLL_POWER_ON;
+            self.ctrl_poll &= !POLL_POWER_ON;
         }
-        self.ctrl_poll = (self.ctrl_poll & 0xF0) | (value & 0x07);
+        self.ctrl_poll = (self.ctrl_poll & POLL_POWER_ON) | (value & 0x07);
     }
 
     fn controller_write_command(&mut self, byte: u8) {
@@ -547,7 +548,11 @@ impl Cdrom {
     pub fn read(&mut self, offset: u32, media: &mut MediaManager) -> u32 {
         if self.controller_selected() {
             return match offset {
-                0x500..=0x53F => 0,
+                // 0x500 is the bus-level device-select register, not a
+                // device register: it reads back the last written selection
+                // for the controller and absent devices too (see
+                // `selected_device`).
+                0x500..=0x53F => self.selected,
                 0x540..=0x57F => self.controller_poll(),
                 0x580..=0x5BF => self.controller_read_status(),
                 _ => 0,
@@ -1419,6 +1424,48 @@ mod tests {
         }
         // ACK alone does not re-notify once the condition is gone.
         assert!(!cd.take_interrupt());
+    }
+
+    #[test]
+    fn xbus_selection_reads_back_and_gates_the_device_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        // 0x500 is the bus-level select register: it reads back the written
+        // value for the CD-ROM, the controller and an absent device alike.
+        for device in [0u32, XBUS_CONTROLLER, 1] {
+            cd.write(0x500, device, &mut media);
+            assert_eq!(cd.read(0x500, &mut media), device);
+            assert_eq!(cd.selected_device(), device);
+        }
+        // Only device 0 owns the FIFO window.
+        cd.write(0x500, 0, &mut media);
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(cd.read(0x580, &mut media), 0);
+        for device in [XBUS_CONTROLLER, 1] {
+            cd.write(0x500, device, &mut media);
+            assert_eq!(cd.read(0x580, &mut media), 0, "device {device} has no FIFO");
+        }
+    }
+
+    #[test]
+    fn xbus_controller_poll_and_read_id_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        // Power-on poll carries the same 0x80 bit as the drive poll.
+        assert_eq!(cd.read(0x540, &mut media), POLL_POWER_ON);
+        cd.write(0x540, POLL_POWER_ON, &mut media);
+        assert_eq!(cd.read(0x540, &mut media), 0);
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        assert_eq!(cd.read(0x540, &mut media), POLL_RESPONSE);
+        for expected in XBUS_CONTROLLER_READ_ID {
+            assert_eq!(cd.read(0x580, &mut media), expected as u32);
+        }
+        assert_eq!(cd.read(0x540, &mut media), 0, "response drained");
     }
 
     #[test]

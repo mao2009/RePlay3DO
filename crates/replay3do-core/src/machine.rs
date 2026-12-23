@@ -552,17 +552,25 @@ impl Machine {
         // Reopen media first: it is the only fallible step, so a failure
         // leaves the current machine untouched.
         let policy = SwapPolicy::parse(&state.swap_policy).unwrap_or(SwapPolicy::AutoReset);
+        // `select_media` needs a live disc backend, so reopen the saved image
+        // when a media selection must be restored even though the tray was
+        // open at save time. The tray is ejected again below so the restored
+        // manager keeps the saved state.
+        let restore_selection = state.media_selection > 0;
         let mut media = MediaManager::from_paths(
             state.media_paths.clone(),
             state.media_index,
-            state.media_ejected,
+            state.media_ejected && !restore_selection,
             policy,
             self.bus.media.allowed_root().cloned(),
         )?;
-        if media.has_disc() && state.media_selection > 0 {
+        if restore_selection {
             // Restore the ZMD media selection before touching the machine so
             // a failure leaves the current state intact.
             media.select_media(state.media_selection)?;
+            if state.media_ejected {
+                media.eject();
+            }
         }
 
         if state.rom_crc32 != self.bios.crc32 {
@@ -605,6 +613,28 @@ mod tests {
 
     fn machine() -> Machine {
         Machine::new(MachineConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn ejected_state_still_restores_the_media_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(iso),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        m.eject_disc();
+        // The ISO has one media object: restoring selection 1 must be
+        // attempted even with the tray open and fail on the disc backend.
+        // Before the fix the ejected branch skipped the selection and loaded.
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.media_selection = 1;
+        assert!(matches!(
+            m.load_state_bytes(&state.encode()),
+            Err(MachineError::Media(_))
+        ));
     }
 
     #[test]

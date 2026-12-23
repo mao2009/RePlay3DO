@@ -1412,9 +1412,6 @@ impl Madam {
         let mut row_hdx = hdx as i64;
         let mut row_hdy = hdy as i64;
         for sy in 0..src_h {
-            if work >= CEL_WORK_BUDGET {
-                return;
-            }
             let rx = xvert + sy * vdx as i64;
             let ry = yvert + sy * vdy as i64;
             let next_hdx = row_hdx + hddx as i64;
@@ -1426,6 +1423,24 @@ impl Madam {
                 let b = (ax + row_hdx, ay + row_hdy);
                 let d = (ax + vdx as i64, ay + vdy as i64);
                 let c = (d.0 + next_hdx, d.1 + next_hdy);
+                // Charge every texel, drawn or transparent, plus the scanline
+                // rows its quad spans: the source fetch, the decode and the
+                // four-edge row loop all run before a pixel can be charged.
+                if !self.charge_cel_work(&mut work) {
+                    return;
+                }
+                let top = [a.1, b.1, c.1, d.1].into_iter().min().unwrap() >> 16;
+                let bottom = ([a.1, b.1, c.1, d.1].into_iter().max().unwrap() + 0xFFFF) >> 16;
+                let rows = if bottom < 0 || top >= MAX_HEIGHT as i64 {
+                    0
+                } else {
+                    (bottom.min(MAX_HEIGHT as i64 - 1) - top.max(0) + 1).clamp(0, MAX_HEIGHT as i64)
+                };
+                for _ in 0..rows {
+                    if !self.charge_cel_work(&mut work) {
+                        return;
+                    }
+                }
                 let raw = self.source_pixel(ram, source, row_bytes, bpp, lrform, sx + skipx, sy);
                 let dec = self.pdec(cel.flags, pre0, tllsb, raw);
                 if dec.transparent {
@@ -3023,6 +3038,60 @@ mod tests {
         assert_eq!(m.stats.cel_perspective, 1);
         assert_eq!(m.stats.cel_budget_exceeded, 1);
         assert!(m.stats.cel_work <= CEL_WORK_BUDGET);
+    }
+
+    #[test]
+    fn cel_perspective_charges_transparent_texels_against_budget() {
+        // Fully transparent source (all zero, no CCB_BGND) with HDDX = 1.
+        // Before the fix a transparent texel was never charged, so a
+        // 1024x1024 CEL ran ~1M uncharged iterations and the per-CEL budget
+        // never fired.
+        let run = |vcount: u32| {
+            let mut m = Madam::new();
+            let mut ram = vec![0u8; 0x1000];
+            let flags = CCB_YOXY | CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_LDSIZE | CCB_LDPRS;
+            write_words(
+                &mut ram,
+                0x200,
+                &[
+                    flags,
+                    0,
+                    0x400,
+                    0,
+                    0,
+                    0,
+                    (1 << 16) << 4,
+                    0,
+                    0,
+                    1 << 16,
+                    (1 << 16) << 4,
+                    0,
+                    6 | PRE0_LINEAR | (vcount << PRE0_VCNT_SHIFT),
+                    1023,
+                ],
+            );
+            m.poke(REG_SPRSTRT, 0x200);
+            m.run_pending_cel(&mut ram);
+            (
+                m.stats.cel_perspective,
+                m.stats.cel_work,
+                m.stats.cel_budget_exceeded,
+                m.stats.cel_pixels,
+            )
+        };
+
+        let (perspective, small_work, small_bail, _) = run(1);
+        assert_eq!(perspective, 1);
+        assert_eq!(small_bail, 0);
+        // 1024 texels in two rows are charged (texel plus two scanline rows
+        // each) even though none is drawn.
+        assert_eq!(small_work, 2048 * 3);
+
+        let (_, large_work, large_bail, pixels) = run(1023);
+        assert!(large_work > small_work, "work grows with texel count");
+        assert!(large_work <= CEL_WORK_BUDGET);
+        assert_eq!(large_bail, 1, "the budget stops the uncharged-cost cel");
+        assert_eq!(pixels, 0, "every texel is transparent");
     }
 
     #[test]

@@ -944,7 +944,9 @@ impl Arm60 {
         let count = list.count_ones();
 
         if list == 0 {
-            // ARMv3 quirk: an empty list transfers PC and the base register.
+            // ARMv3 documents an empty list as transferring PC and the base
+            // register. That quirk is not implemented: the encoding is
+            // recorded as undefined rather than silently moving 64 bytes.
             self.stats.undefined += 1;
             self.stats.last_undefined = insn;
             return;

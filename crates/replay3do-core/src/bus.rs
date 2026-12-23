@@ -371,11 +371,15 @@ impl DeviceBus {
     /// A short transfer (the FIFO runs dry or a sector read fails) is counted
     /// in [`BusStats::xbus_dma_underruns`], never padded with fabricated zero
     /// bytes, and leaves the length register at the remaining byte count
-    /// instead of the completion sentinel. Completion still clears the XBUS
-    /// enable bit, sets the XBUS done bit in CLIO 0x400 and raises the FIQ, so
-    /// a short transfer does not leave the guest waiting. A full transfer
-    /// writes `0xFFFFFFFC` to the length register. Completion is also reported
-    /// for a zero-word transfer.
+    /// instead of the completion sentinel. A transfer truncated by the RAM
+    /// window (or with an out-of-range target) also keeps the remaining-length
+    /// encoding rather than claiming completion; it is not a FIFO underrun.
+    /// Completion still clears the XBUS enable bit, sets the XBUS done bit in
+    /// CLIO 0x400 and raises the FIQ, so a short transfer does not leave the
+    /// guest waiting. Only a transfer that delivered every requested word
+    /// writes `0xFFFFFFFC` to the length register. A zero-word request is not
+    /// a completion: the length register keeps its value (which is the
+    /// sentinel only for the canonical `-4` zero-word encoding).
     fn xbus_dma(&mut self) {
         let target = self.madam.peek(MADAM_DMA_ADDRESS) & 0x00FF_FFFF;
         let length = self.madam.peek(MADAM_DMA_LENGTH) as i32;
@@ -393,9 +397,12 @@ impl DeviceBus {
             (length as u32).wrapping_add(4) / 4
         };
         let words = requested_words.min(max_words);
+        // A transfer clamped by the RAM window did not deliver everything the
+        // length register asked for, even though the FIFO may be untouched.
+        let truncated = words < requested_words;
         let mut addr = target;
         let mut transferred_bytes = 0u32;
-        let mut short = false;
+        let mut underrun = false;
         for _ in 0..words {
             let mut word = [0u8; 4];
             let mut got = 0usize;
@@ -406,7 +413,7 @@ impl DeviceBus {
                         got += 1;
                     }
                     None => {
-                        short = true;
+                        underrun = true;
                         break;
                     }
                 }
@@ -417,14 +424,18 @@ impl DeviceBus {
             self.ram[a..a + got].copy_from_slice(&word[..got]);
             addr += got as u32;
             transferred_bytes += got as u32;
-            if short {
+            if underrun {
                 break;
             }
         }
-        if short {
+        if underrun {
             self.stats.xbus_dma_underruns += 1;
+        }
+        if underrun || truncated || requested_words == 0 {
             // length counts bytes minus four, so subtracting the consumed
-            // bytes leaves the remaining count in the same encoding.
+            // bytes leaves the remaining count in the same encoding. For a
+            // zero-word request this preserves the value (the sentinel only
+            // for the canonical -4 encoding).
             let remaining = (length as u32).wrapping_sub(transferred_bytes);
             self.madam.poke(MADAM_DMA_LENGTH, remaining);
         } else {
@@ -1061,7 +1072,12 @@ mod tests {
             2048 - 8,
             "only those words are popped"
         );
-        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x100 - 8,
+            "the remaining count is kept, not the completion sentinel"
+        );
+        assert_eq!(b.stats.xbus_dma_underruns, 0, "the FIFO did not run dry");
         assert_eq!(
             b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
             CLIO_XBUS_DMA_DONE
@@ -1076,12 +1092,37 @@ mod tests {
         b.madam.poke(MADAM_DMA_LENGTH, 0x7FFF_FFFF);
         b.xbus_dma();
 
-        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x7FFF_FFFF,
+            "nothing was transferred, so the request is not complete"
+        );
         assert_eq!(
             b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
             CLIO_XBUS_DMA_DONE
         );
         // The sector is still queued: the first data byte is the first byte.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[0] as u32);
+    }
+
+    #[test]
+    fn xbus_dma_invalid_negative_length_does_not_claim_completion() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // -8 is below the canonical zero-word encoding (-4), so it is invalid.
+        b.madam.poke(MADAM_DMA_LENGTH, 0xFFFF_FFF8);
+        b.xbus_dma();
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0xFFFF_FFF8,
+            "an invalid length is left untouched"
+        );
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // Nothing was consumed: the sector is still queued for the guest.
         assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[0] as u32);
     }
 
