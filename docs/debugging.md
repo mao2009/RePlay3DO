@@ -84,6 +84,16 @@ replay3do trace-diff reference.txt replay3do.txt \
 The comparison is streaming: only the context ring and the look-ahead window
 are held in memory.
 
+`scripts/compare-5do.sh` automates the whole cycle (5DO reference trace,
+RePlay3DO trace, diff) when `BIOS`, `DISC` and `FIVE_DO` are set:
+
+```sh
+BIOS=boot-rom.bin DISC=game.cue FIVE_DO=/path/to/FiveDo.Cli \
+  scripts/compare-5do.sh --ignore-field cpsr
+```
+
+It writes the traces to a temporary directory and deletes them on exit.
+
 ## Debugger
 
 `debug` runs the machine, then prints the register snapshot and optional
