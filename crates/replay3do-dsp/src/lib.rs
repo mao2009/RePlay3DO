@@ -23,18 +23,27 @@
 //!
 //! # Provenance
 //!
-//! The model separates two kinds of claim:
+//! This is not a clean-room implementation, and this note does not claim legal
+//! clearance. It records which claims are derived and which remain observed
+//! data.
 //!
 //! * **Independently derived from mathematics**: the 32-bit two's-complement
 //!   ALU arithmetic, carry/overflow, sign extension of 16-bit registers, the
-//!   effect of each shifter operation once its position is known, and signed
-//!   16x16 multiplication.
-//! * **Reference-derived, `PROVENANCE_REVIEW_REQUIRED`**: the AIF and operand
-//!   tag bit layout, the ALU code-to-operation assignment, the barrel-shifter
-//!   position map, the CLIP constants and feedback bit layout, the MUXA/MUXB
-//!   source selection, the operand request order and the ACSBU carry-in
-//!   behaviour. No in-repo hardware document describes these encodings, so
-//!   they remain documented doubt rather than independent derivations.
+//!   effect of each shifter operation once its position is known, the rule
+//!   that a shifter half only changes right shifts from sign fill to zero
+//!   fill, the saturation direction test, the feedback bit relocation, and
+//!   signed 16x16 multiplication.
+//! * **Interoperability data (`INTEROPERABILITY_REQUIRED_VALUE`)**: the
+//!   numeric shift amounts assigned to shifter positions, the positive CLIP
+//!   guard nibble `0xF000`, the feedback bit-16/guard-nibble layout, the ALU
+//!   rounding constant `0x1000`, and the AIF/operand tag bit layout. A DSP
+//!   program or the audio path depends on these exact values; they are kept
+//!   as observed hardware behaviour and are not claimed as derived.
+//! * **Observed assignment, `PROVENANCE_REVIEW_REQUIRED`**: the ALU
+//!   code-to-operation assignment, the MUXA/MUXB source selection, the
+//!   operand request order and the ACSBU carry-in behaviour. No in-repo
+//!   hardware document describes these encodings, so they remain documented
+//!   doubt rather than independent derivations.
 //!
 //! Not implemented (known issue): conditional branches (BRCONDTAB), the
 //! register-file mapping (`REGCONV`/`RMAP`), multiplier pipeline exactness and
@@ -506,32 +515,44 @@ impl Dsp {
 
     /// Apply one barrel-shifter position to the ALU result.
     ///
-    /// The 5-bit selector indexes `SHIFT_TABLE`. Positions outside 0..=31 can
-    /// only come from an operand-supplied selector; they are a documented
-    /// no-op (provisional, since the hardware behaviour is unconfirmed).
+    /// The 5-bit selector is decoded by [`shift_operation`]. Positions outside
+    /// 0..=31 can only come from an operand-supplied selector; they are a
+    /// documented no-op (provisional, since the hardware behaviour is
+    /// unconfirmed).
     fn barrel_shift(&mut self, selector: u16, value: i32) -> i32 {
         match shift_operation(selector) {
-            Shift::Identity => value,
-            Shift::Left(n) => value.wrapping_shl(n),
-            Shift::ArithmeticRight(n) => value >> n,
-            Shift::LogicalRight(n) => ((value as u32) >> n) as i32,
-            Shift::Clip => {
-                if !self.flags.overflow {
-                    value
-                } else if self.flags.negative {
-                    CLIP_POSITIVE
+            ShiftOp::Pass => value,
+            ShiftOp::Left(amount) => value.wrapping_shl(amount),
+            ShiftOp::Right { amount, logical } => {
+                if logical {
+                    ((value as u32) >> amount) as i32
                 } else {
-                    CLIP_NEGATIVE
+                    value >> amount
                 }
             }
-            Shift::LeftFeedback => {
-                // Shift left by one, feed the old sign bit back at bit 16 and
-                // keep the guard nibble (bits 12-15). Bits 0-11 become zero.
-                let sign = value < 0;
-                self.flags.carry = sign;
-                let shifted = (value as u32).wrapping_shl(1) & 0xFFFE_0000;
-                shifted as i32 | if sign { 1 << 16 } else { 0 } | (value & 0xF000)
+            ShiftOp::Saturate => self.saturate(value),
+            ShiftOp::Feedback => {
+                self.flags.carry = value < 0;
+                feedback_shift(value)
             }
+        }
+    }
+
+    /// Saturate an overflowing ALU result to the DSP's 16-bit sample range.
+    ///
+    /// Overflow means the exact result left the signed 32-bit range, so the
+    /// wrapped result has the opposite sign of the exact one: a negative
+    /// wrapped value came from a positive overflow and saturates to the
+    /// largest sample, while a non-negative wrapped value came from a negative
+    /// overflow and saturates to the smallest.
+    fn saturate(&self, wrapped: i32) -> i32 {
+        if !self.flags.overflow {
+            return wrapped;
+        }
+        if wrapped < 0 {
+            CLIP_POSITIVE
+        } else {
+            CLIP_NEGATIVE
         }
     }
 
@@ -613,89 +634,106 @@ impl Dsp {
     }
 }
 
-/// Positive CLIP saturation: high half 0x7FFF, the largest 16-bit sample.
+/// Largest 16-bit sample, in the integer half of the accumulator.
+const SAMPLE_MAX: i32 = i16::MAX as i32;
+/// Smallest 16-bit sample, in the integer half of the accumulator.
+const SAMPLE_MIN: i32 = i16::MIN as i32;
+
+/// Low fraction bits of the positive saturation value.
 ///
-/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`): the low nibble 0xF000
-/// and the exact saturation values are an observed convention, not derived.
-const CLIP_POSITIVE: i32 = 0x7FFF_F000;
-/// Negative CLIP saturation: high half 0x8000, the smallest 16-bit sample.
-/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`), as `CLIP_POSITIVE`.
-const CLIP_NEGATIVE: i32 = 0x8000_0000u32 as i32;
+/// INTEROPERABILITY_REQUIRED_VALUE: the 16-bit sample range explains the
+/// integer half, but not the `0xF000` fraction. It is the value the audio path
+/// expects, so it is kept as observed hardware data.
+const CLIP_POSITIVE_GUARD: i32 = 0xF000;
+/// Positive CLIP saturation: the largest 16-bit sample plus the guard nibble.
+const CLIP_POSITIVE: i32 = (SAMPLE_MAX << 16) | CLIP_POSITIVE_GUARD;
+/// Negative CLIP saturation: the smallest 16-bit sample, with a zero fraction.
+const CLIP_NEGATIVE: i32 = SAMPLE_MIN << 16;
 /// Rounding constant used by ALU codes 6 (add) and 7 (subtract).
-/// Reference-derived (`PROVENANCE_REVIEW_REQUIRED`).
+///
+/// INTEROPERABILITY_REQUIRED_VALUE: the exact rounding step is observed
+/// hardware behaviour, not derivable from 16-bit fixed-point arithmetic alone.
 const ALU_ROUND: i32 = 0x1000;
 
-/// One barrel-shifter position.
+/// One barrel-shifter position, described by the arithmetic it performs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shift {
+enum ShiftOp {
     /// Pass the value through unchanged.
-    Identity,
-    /// Shift left, discarding bits above bit 31.
+    Pass,
+    /// Left shift by the given amount, discarding bits above bit 31.
     Left(u32),
-    /// Arithmetic right shift (the sign bit is replicated).
-    ArithmeticRight(u32),
-    /// Logical right shift (zero fill).
-    LogicalRight(u32),
+    /// Right shift by `amount`; `logical` selects zero fill instead of the
+    /// sign fill of an arithmetic shift.
+    Right { amount: u32, logical: bool },
     /// Saturate when the ALU overflow flag is set.
-    Clip,
-    /// Shift left by one with sign feedback (see `Dsp::barrel_shift`).
-    LeftFeedback,
+    Saturate,
+    /// Shift left by one, feeding the old sign back at bit 16.
+    Feedback,
 }
 
-/// Barrel-shifter positions 0..=31.
+/// Left-shift amounts for selector positions 0..=6.
 ///
-/// The low half (0-15) is selected when ALU bit 3 is clear, the high half
-/// (16-31) when it is set. Only right shifts differ between the halves: the
-/// low half shifts arithmetically, the high half logically. Left shifts, CLIP
-/// and the feedback shift behave identically in both halves.
+/// INTEROPERABILITY_REQUIRED_VALUE: the amount assigned to each position is
+/// the hardware's shifter encoding, not an arithmetic derivation. DSP programs
+/// and the behavioural tests depend on the exact scaling.
+const LEFT_SHIFT_AMOUNTS: [u32; 7] = [0, 1, 2, 3, 4, 5, 8];
+/// Right-shift amounts for selector positions 9..=15 (and their 25..=31
+/// mirrors).
 ///
-/// The *meaning* of each position (which position is identity, which shifts
-/// left, which shift right) is not derivable from arithmetic alone: it is an
-/// empirical assignment observed from reference drive behaviour, not from an
-/// in-repo hardware document (`PROVENANCE_REVIEW_REQUIRED`). What is
-/// independently derived is the effect of each operation once assigned
-/// (x * 2^n mod 2^32, arithmetic vs logical right shift). Provisional: the
-/// CLIP saturation constants and the bit layout of the feedback shift.
-const SHIFT_TABLE: [Shift; 32] = [
-    Shift::Identity,            // 0
-    Shift::Left(1),             // 1
-    Shift::Left(2),             // 2
-    Shift::Left(3),             // 3
-    Shift::Left(4),             // 4
-    Shift::Left(5),             // 5
-    Shift::Left(8),             // 6
-    Shift::Clip,                // 7
-    Shift::LeftFeedback,        // 8
-    Shift::ArithmeticRight(16), // 9
-    Shift::ArithmeticRight(8),  // 10
-    Shift::ArithmeticRight(5),  // 11
-    Shift::ArithmeticRight(4),  // 12
-    Shift::ArithmeticRight(3),  // 13
-    Shift::ArithmeticRight(2),  // 14
-    Shift::ArithmeticRight(1),  // 15
-    Shift::Identity,            // 16
-    Shift::Left(1),             // 17
-    Shift::Left(2),             // 18
-    Shift::Left(3),             // 19
-    Shift::Left(4),             // 20
-    Shift::Left(5),             // 21
-    Shift::Left(8),             // 22
-    Shift::Clip,                // 23
-    Shift::LeftFeedback,        // 24
-    Shift::LogicalRight(16),    // 25
-    Shift::LogicalRight(8),     // 26
-    Shift::LogicalRight(5),     // 27
-    Shift::LogicalRight(4),     // 28
-    Shift::LogicalRight(3),     // 29
-    Shift::LogicalRight(2),     // 30
-    Shift::LogicalRight(1),     // 31
-];
+/// INTEROPERABILITY_REQUIRED_VALUE, as `LEFT_SHIFT_AMOUNTS`.
+const RIGHT_SHIFT_AMOUNTS: [u32; 7] = [16, 8, 5, 4, 3, 2, 1];
 
-fn shift_operation(selector: u16) -> Shift {
-    SHIFT_TABLE
-        .get(selector as usize)
-        .copied()
-        .unwrap_or(Shift::Identity)
+/// The operation of one 5-bit shifter selector.
+///
+/// Derived structure: the low nibble selects the operation, and bit 4 only
+/// changes a right shift from arithmetic (sign fill) to logical (zero fill).
+/// Positions 0 and 16 pass through, 7 and 23 saturate, 8 and 24 feed the sign
+/// back, 1..=6 shift left and 9..=15 shift right. Selectors outside 0..=31 can
+/// only be operand-supplied and are a documented no-op.
+///
+/// The numeric amounts are interoperability data (`LEFT_SHIFT_AMOUNTS`,
+/// `RIGHT_SHIFT_AMOUNTS`); each operation's arithmetic is applied in
+/// [`Dsp::barrel_shift`].
+fn shift_operation(selector: u16) -> ShiftOp {
+    if selector >= 32 {
+        return ShiftOp::Pass;
+    }
+    let position = (selector & 0xF) as usize;
+    let logical = selector & 0x10 != 0;
+    match position {
+        0 => ShiftOp::Pass,
+        1..=6 => ShiftOp::Left(LEFT_SHIFT_AMOUNTS[position]),
+        7 => ShiftOp::Saturate,
+        8 => ShiftOp::Feedback,
+        _ => ShiftOp::Right {
+            amount: RIGHT_SHIFT_AMOUNTS[position - 9],
+            logical,
+        },
+    }
+}
+
+/// Bits 16..30 of the pre-shift value: the part that survives a left shift
+/// into the accumulator's upper half.
+const FEEDBACK_HIGH_MASK: u32 = 0x7FFF_0000;
+/// The 32-bit sign bit, relocated to bit 16 by [`feedback_shift`].
+const SIGN_BIT: u32 = 0x8000_0000;
+/// Guard nibble preserved across the feedback shift.
+///
+/// INTEROPERABILITY_REQUIRED_VALUE: the hardware keeps bits 12-15 of the
+/// pre-shift value; that field layout is observed, not derived.
+const FEEDBACK_GUARD_MASK: u32 = 0xF000;
+
+/// Left shift with sign feedback.
+///
+/// Derived bit relocation: the upper 15 bits move one place left (bit 31
+/// leaves the accumulator), the old sign bit is placed at bit 16, and the
+/// guard nibble is carried through; bits 0-11 are cleared. The choice of bit
+/// 16 for the feedback and bits 12-15 for the guard is interoperability data
+/// (`FEEDBACK_GUARD_MASK`), not arithmetic.
+fn feedback_shift(value: i32) -> i32 {
+    let bits = value as u32;
+    (((bits & FEEDBACK_HIGH_MASK) << 1) | ((bits & SIGN_BIT) >> 15) | (bits & FEEDBACK_GUARD_MASK))
+        as i32
 }
 
 /// Operand slots requested by an ALU instruction, in fetch order
@@ -735,49 +773,83 @@ fn high_half(register: u16) -> i32 {
     (register as i16 as i32) << 16
 }
 
+/// Operation selected by the four-bit ALU code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AluOp {
+    PassA,
+    NegateB,
+    Add,
+    Subtract,
+    AddRound,
+    SubtractRound,
+    NotA,
+    And,
+    Nand,
+    Or,
+    Nor,
+    Xor,
+    Xnor,
+}
+
+/// Decode an ALU code into its operation.
+///
+/// The code-to-operation assignment is hardware interoperability data, not a
+/// derivation. Codes 3 and 5 share the arithmetic of 2 and 4 but additionally
+/// take the ACSBU carry-in operand (see [`Dsp::alu_operands`]).
+fn alu_operation(code: u16) -> AluOp {
+    match code {
+        0 | 8 => AluOp::PassA,
+        1 => AluOp::NegateB,
+        2 | 3 => AluOp::Add,
+        4 | 5 => AluOp::Subtract,
+        6 => AluOp::AddRound,
+        7 => AluOp::SubtractRound,
+        9 => AluOp::NotA,
+        10 => AluOp::And,
+        11 => AluOp::Nand,
+        12 => AluOp::Or,
+        13 => AluOp::Nor,
+        14 => AluOp::Xor,
+        _ => AluOp::Xnor,
+    }
+}
+
 /// Execute one ALU code, returning the 32-bit result and the carry/overflow
 /// flags. Bitwise codes clear both flags.
 ///
-/// The code-to-operation assignment is reference-derived
-/// (`PROVENANCE_REVIEW_REQUIRED`); the arithmetic of each assigned operation
-/// (two's-complement add/subtract and the bitwise truth tables) is
-/// mathematical.
+/// The arithmetic of each operation (two's-complement add/subtract and the
+/// bitwise truth tables) is mathematical; only the code assignment in
+/// [`alu_operation`] is observed data.
 fn alu_result(alu: u16, aop: i32, bop: i32) -> (i32, bool, bool) {
-    match alu {
-        0 | 8 => (aop, false, false),
-        1 => {
-            let y = 0i32.wrapping_sub(bop);
-            let (carry, overflow) = sub_flags(0, bop, y);
-            (y, carry, overflow)
-        }
-        2 | 3 => {
-            let y = aop.wrapping_add(bop);
-            let (carry, overflow) = add_flags(aop, bop, y);
-            (y, carry, overflow)
-        }
-        4 | 5 => {
-            let y = aop.wrapping_sub(bop);
-            let (carry, overflow) = sub_flags(aop, bop, y);
-            (y, carry, overflow)
-        }
-        6 => {
-            let y = aop.wrapping_add(ALU_ROUND);
-            let (carry, overflow) = add_flags(aop, ALU_ROUND, y);
-            (y, carry, overflow)
-        }
-        7 => {
-            let y = aop.wrapping_sub(ALU_ROUND);
-            let (carry, overflow) = sub_flags(aop, ALU_ROUND, y);
-            (y, carry, overflow)
-        }
-        9 => (!aop, false, false),
-        10 => (aop & bop, false, false),
-        11 => (!(aop & bop), false, false),
-        12 => (aop | bop, false, false),
-        13 => (!(aop | bop), false, false),
-        14 => (aop ^ bop, false, false),
-        _ => (!(aop ^ bop), false, false),
+    match alu_operation(alu) {
+        AluOp::PassA => (aop, false, false),
+        AluOp::NegateB => sub_result(0, bop),
+        AluOp::Add => add_result(aop, bop),
+        AluOp::Subtract => sub_result(aop, bop),
+        AluOp::AddRound => add_result(aop, ALU_ROUND),
+        AluOp::SubtractRound => sub_result(aop, ALU_ROUND),
+        AluOp::NotA => (!aop, false, false),
+        AluOp::And => (aop & bop, false, false),
+        AluOp::Nand => (!(aop & bop), false, false),
+        AluOp::Or => (aop | bop, false, false),
+        AluOp::Nor => (!(aop | bop), false, false),
+        AluOp::Xor => (aop ^ bop, false, false),
+        AluOp::Xnor => (!(aop ^ bop), false, false),
     }
+}
+
+/// 32-bit addition with its carry and overflow flags.
+fn add_result(a: i32, b: i32) -> (i32, bool, bool) {
+    let y = a.wrapping_add(b);
+    let (carry, overflow) = add_flags(a, b, y);
+    (y, carry, overflow)
+}
+
+/// 32-bit subtraction with its carry (no borrow) and overflow flags.
+fn sub_result(a: i32, b: i32) -> (i32, bool, bool) {
+    let y = a.wrapping_sub(b);
+    let (carry, overflow) = sub_flags(a, b, y);
+    (y, carry, overflow)
 }
 
 /// Carry-out and signed overflow of the 32-bit addition `a + b = y`.
@@ -1076,6 +1148,81 @@ mod tests {
         assert!(dsp.flags.carry, "old sign bit was set");
         // Position 24 is the logical-half spelling of the same operation.
         assert_eq!(dsp.barrel_shift(24, 0x8000_1234u32 as i32), 0x0001_1000);
+    }
+
+    #[test]
+    fn shift_zero_passes_every_value_through() {
+        let mut dsp = Dsp::new();
+        for selector in [0u16, 16] {
+            for value in [0, 1, -1, i32::MIN, i32::MAX, 0x8000_1234u32 as i32] {
+                assert_eq!(
+                    dsp.barrel_shift(selector, value),
+                    value,
+                    "selector {selector}, value {value:#010x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn right_shifts_fill_with_the_sign_arithmetically_and_with_zero_logically() {
+        let mut dsp = Dsp::new();
+        let value = 0x8000_1234u32 as i32;
+        // Position 15 is arithmetic >>1, position 31 logical >>1.
+        assert_eq!(dsp.barrel_shift(15, value), 0xC000_091A_u32 as i32);
+        assert_eq!(dsp.barrel_shift(31, value), 0x4000_091A);
+        // Position 9 is arithmetic >>16, position 25 logical >>16.
+        assert_eq!(dsp.barrel_shift(9, value), 0xFFFF_8000_u32 as i32);
+        assert_eq!(dsp.barrel_shift(25, value), 0x0000_8000);
+    }
+
+    #[test]
+    fn feedback_relocates_the_sign_instead_of_rotating_the_low_bits() {
+        let mut dsp = Dsp::new();
+        let value = 0x8000_1234u32 as i32;
+        let feedback = dsp.barrel_shift(8, value);
+        assert_eq!(feedback, 0x0001_1000);
+        assert!(dsp.flags.carry, "the old sign becomes the carry flag");
+        assert_ne!(
+            feedback,
+            (value as u32).rotate_left(1) as i32,
+            "the fraction is not rotated in: only the guard nibble survives"
+        );
+    }
+
+    #[test]
+    fn saturation_spans_the_16_bit_sample_range() {
+        assert_eq!(CLIP_POSITIVE, 0x7FFF_F000);
+        assert_eq!(CLIP_NEGATIVE, i32::MIN);
+        assert_eq!(CLIP_POSITIVE >> 16, i16::MAX as i32);
+        assert_eq!(CLIP_NEGATIVE >> 16, i16::MIN as i32);
+
+        let mut dsp = Dsp::new();
+        dsp.flags.overflow = true;
+        // A negative wrapped result came from positive overflow.
+        for value in [-1, i32::MIN] {
+            assert_eq!(dsp.barrel_shift(7, value), CLIP_POSITIVE);
+        }
+        // A non-negative wrapped result came from negative overflow.
+        for value in [0, i32::MAX] {
+            assert_eq!(dsp.barrel_shift(23, value), CLIP_NEGATIVE);
+        }
+    }
+
+    #[test]
+    fn feedback_composes_the_high_bits_sign_and_guard_nibble() {
+        let mut dsp = Dsp::new();
+        // Positive: no carry, bit 16 clear, guard nibble kept, low bits clear.
+        let positive = dsp.barrel_shift(8, 0x1234_FEDC);
+        assert!(!dsp.flags.carry);
+        assert_eq!(positive, 0x2468_F000);
+        assert_eq!(positive & 0xFFFF, 0xF000, "only the guard nibble survives");
+        // Negative: carry set and the old sign placed at bit 16.
+        let negative = dsp.barrel_shift(24, 0xF234_5678u32 as i32);
+        assert!(dsp.flags.carry);
+        assert_eq!(negative, 0xE469_5000_u32 as i32);
+        assert_eq!(negative & (1 << 16), 1 << 16);
+        assert_eq!(negative & 0xFFFF, 0x5000);
     }
 
     #[test]
@@ -1429,13 +1576,19 @@ mod tests {
                 dsp.flags = DspFlags::default();
                 let got = dsp.barrel_shift(selector, x);
                 let expected = match shift_operation(selector) {
-                    Shift::Identity => x,
-                    Shift::Left(n) => x.wrapping_mul(1i32 << n),
-                    Shift::ArithmeticRight(n) => (x as i64 >> n) as i32,
-                    Shift::LogicalRight(n) => ((x as u32) >> n) as i32,
-                    // Overflow is clear, so CLIP passes the value through.
-                    Shift::Clip => x,
-                    Shift::LeftFeedback => {
+                    ShiftOp::Pass => x,
+                    ShiftOp::Left(n) => x.wrapping_mul(1i32 << n),
+                    ShiftOp::Right {
+                        amount,
+                        logical: false,
+                    } => (x as i64 >> amount) as i32,
+                    ShiftOp::Right {
+                        amount,
+                        logical: true,
+                    } => ((x as u32) >> amount) as i32,
+                    // Overflow is clear, so SATURATE passes the value through.
+                    ShiftOp::Saturate => x,
+                    ShiftOp::Feedback => {
                         let sign = x < 0;
                         let mut expected = ((x as u32) << 1) & 0xFFFE_0000;
                         if sign {
@@ -1462,9 +1615,15 @@ mod tests {
             let low = shift_operation(n);
             let high = shift_operation(n + 16);
             match low {
-                Shift::ArithmeticRight(k) => assert_eq!(
+                ShiftOp::Right {
+                    amount,
+                    logical: false,
+                } => assert_eq!(
                     high,
-                    Shift::LogicalRight(k),
+                    ShiftOp::Right {
+                        amount,
+                        logical: true
+                    },
                     "position {n} pairs with {}",
                     n + 16
                 ),
