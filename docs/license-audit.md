@@ -811,3 +811,39 @@ Round-17 result at `mao2009/bullhead-r17` with the development build:
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Recording a
 finding in the baseline is not an exemption; only an Owner approval clears a
 blocker in `gate` mode.
+
+## 16.10 Round 19: independent re-derivation of the CD disc-info and TOC responses
+
+Round 19 starts from `5ad981a` on `mao2009/r19-c-provenance`. Unlike rounds
+16-18, this round replaces product code. It is a technical provenance result,
+not a legal decision.
+
+### 16.10.1 Provenance ledger entries
+
+| Field | `0x8B` READ_DISC_INFO | `0x8C` READ_TOC |
+|---|---|---|
+| Target file / function | `crates/replay3do-core/src/cdrom.rs`, `Cdrom::execute_packet`, arm `0x8B` | same, arm `0x8C` |
+| Old implementation origin | Fixed byte array captured from observed drive behaviour in round 6; no specification in this repository | same |
+| Suspicion | The payload was a constant `[0,1,1,0x47,0x0C,0x34]`; `0x47:0x0C:0x34` is exactly the absolute MSF of Psychic Detective Disc 1's physical lead-out, so it was disc-specific data, not a drive property | The payload was the constant track-1 TOC entry; it described one disc's geometry |
+| New specification basis | CD absolute addressing: a CD address is the LBA plus the 150-frame (two-second) lead-in. The drive's `disc_data` holds `msf_total` = lead-out in absolute MSF, `msf_current` = current sector in absolute MSF, and the first/last track numbers | The same `disc_data` holds the TOC entry array; entry 1 is `res0, CDCTL, track, res1, MSF, res2`, with `CDCTL = 0x14` for a data track (ADR 1 | data bit) and the track start in absolute MSF |
+| Evidence | Runtime save states written by the reference core (`~/opera-verify/**/*.state`, measured in this round): Psychic Detective Disc 1 `msf_total = 71:12:52` -> lead-out LBA 320302; Disc 2 `68:22:02` -> 307502; Disc 3 `70:38:42` -> 317742; another disc `59:15:65` -> 266540. In every state `msf_current = current_sector + 150`, which fixes the absolute-MSF convention. Disc 1's `0x8B` value is exactly the old constant, which confirms the old constant's meaning | The track-1 entry in the same states is `[0,0x14,1,0,0,2,0,0]`, i.e. start MSF 00:02:00 = LBA 0 + 150, exactly the old `0x8C` payload |
+| New implementation | `lba_to_msf` (inverse of `msf_to_lba`, saturating at 99:59:74) and the `0x8B` arm built from `MediaManager`'s TOC: `[0x8B, disc_id, first_track, last_track, total MSF, status]` | The `0x8C` arm built from the first TOC entry: `[0x8C, 0, CDCTL, track, 0, start MSF, 0, status]` |
+| Reference material | No external document was needed. CD MSF/LBA addressing and the Q-subchannel control/ADR byte are standard CD conventions (ECMA-130 / MMC); the media TOC is the repository's own `replay3do_media::DiscToc` | same |
+| Specification investigation | This session's agent, from the reference save states (SubQ Savant 1.4 Free, `opencode-go/subq-savant-1.4-free`) | same |
+| Implementation | Same agent and session | same |
+| Independence limit | The specification evidence comes from the reference core's saved runtime data, not from hardware documentation, and the same agent did both the investigation and the implementation. This is not a certified clean-room implementation. The measurements are reproducible by parsing the state files (chunk `XBUS`, CD-ROM payload `CDRM` v2) | same |
+| Tests | `disc_info_follows_the_inserted_media_geometry` (two image sizes give different MSF), `toc_response_is_the_first_track_entry`, `absolute_msf_matches_the_confirmed_disc_geometry` (the three confirmed lead-outs, round trip with `msf_to_lba`, saturation); the existing identification test now expects the derived 20-sector value. `cargo test --workspace`: 387 passed, 0 failed | same run |
+| Remaining legal / technical issues | The disc-id byte is still 0 (no source in the TOC); `0x8D`, `0x83` and `0x82` payloads remain observed data; no real disc image is present on this host in this session, so a boot-level regression could not be measured. The 5DO difference of about 300 sectors is still unexplained: the physical TOC lead-out for Disc 1 is confirmed as 320302, but 5DO's value could not be reproduced here | same |
+
+### 16.10.2 Result
+
+* Newly resolved provenance items: **2** (`0x8B`, `0x8C` fixed payloads
+  replaced by TOC-derived values).
+* The `0x8B` constant was not copied logic in the usual sense, but it was
+  disc-specific observed data embedded in the drive model; it now follows the
+  inserted media.
+* No license verdict changes. `0x8D`, `0x83`, `0x82`, the READ_ID persona, the
+  DSP encodings, the ROM wait figure and the MADAM width table remain
+  `PROVENANCE_REVIEW_REQUIRED` or interoperability data.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**
