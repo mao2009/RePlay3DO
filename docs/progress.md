@@ -71,6 +71,28 @@ sequentially in one agent. No independent review is claimed.
 | Tests | `cargo test --workspace`: see the final report. |
 
 Updated: 2026-12-23 (round 22 B)
+Updated: 2026-12-23 (round 21 A integration)
+
+## Round 21 A results (all-lane integration, PARTIAL / CHECKPOINT)
+
+Integration branch `mao2009/r21-a-integrated-boot`, created from the latest
+round 19/20 B head (`02b779f`) and merged with A (`276f0fe`), C (`9e5a573`) and
+D (`c7125c3`) in that order; each lane is based on `5ad981a`. Integration is
+not an official merge and no lane branch was modified.
+
+| Item | Result |
+|---|---|
+| A/B convergence (CR20A-01) | Kept B's frame model (frame id, depth, caller mode, call/return PC, LR, CPSR/SPSR, EXACT pairing by mode+PC, `AMBIGUOUS`/`DISCARDED` classification) over A's return-PC-only pairing. |
+| Session boundary (CR20A-05) | Added on top: `start_event_trace` discards pending frames (counted in `swi_frames_discarded`) and resets the module entry cursor. Regression test `a_new_trace_session_discards_pending_swi_frames`. |
+| SWI measurement at the integration head | 3000 frames: 337 calls, 309 paired returns, 28 discarded (all `mismatched_return`), 0 unmatched. |
+| CR20A-03 evidence | Round 21 A section in `docs/evidence-manifest.md` with the integration head, binary hash, trace settings and artifact hashes. |
+| CR20A-04 | B's bounded frame stack plus `swi_discarded` events and discard counters; no silent drop remains in the SWI path. |
+| CR20A-06/07 | A's tests are named for what they prove; the same-PC cross-task limit stays documented as `AMBIGUOUS`, not as general correctness. |
+| Operator / PrivServer | Not resolved. At the integration head the Operamath `OpenFolio` still blocks and returns `0xD13D1014`; the PrivServer item identity remains undecoded (KI-039). |
+| Tests | `cargo test --workspace`: 494 passed, 0 failed. |
+| Review follow-up (R21A-01) | A save-state restore now discards open SWI frames like a reset (`discard_swi_frames`, shared by reset/restore; session start separately resets the per-session counters and cursor) with a machine-level regression test. |
+| Review follow-up (R21A-02) | The evidence manifest distinguishes the measurement commit from later documentation/debugger-bookkeeping commits. |
+| Game boot | Not reached; no title-screen claim. |
 
 ## Round 21 B results
 
@@ -145,13 +167,15 @@ startup failure.
 | Unfinished | Timing differences make frame boundaries differ from 5DO; 5DO instruction traces carry no per-instruction registers, so register comparison is limited to RePlay3DO-to-RePlay3DO traces. The root cause of the Operator failure is not claimed. |
 
 Updated: 2026-12-23 (round 19 B)
+Updated: 2026-12-23 (round 20 A)
 
 ## Current phase
 
-The in-disc 3DO OS boots through FileSystem startup, but the Operator cannot
-start the private folios (Operamath/graphics/audio) or the shell. The round-20
-work is on `mao2009/r20-a-privserver`, stacked on the round-19 B analysis
-platform (`2057d27`).
+The in-disc 3DO OS boots through FileSystem startup (M01-M05), but the Operator
+cannot start the private folios (Operamath/graphics/audio) or the shell. The
+current integration work is on `mao2009/r21-a-integrated-boot` (lanes A/B/C/D);
+`mao2009/r20-a-privserver` holds the round-20 A evidence. No title screen is
+reached.
 
 ## Round 20 A results (PrivServer / game boot, PARTIAL / CHECKPOINT)
 

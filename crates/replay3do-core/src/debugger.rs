@@ -359,10 +359,6 @@ impl SwiPairingStats {
     }
 }
 
-/// Upper bound on pending SWI frames. A task can be destroyed while inside a
-/// SWI, so unmatched frames are possible; the oldest is dropped beyond this.
-const MAX_PENDING_SWIS: usize = 256;
-
 /// Debugger state owned by [`crate::Machine`].
 pub struct Debugger {
     pub trace: TraceBuffer,
@@ -1228,6 +1224,30 @@ impl Debugger {
         media: &Option<String>,
         reason: &str,
     ) {
+        self.discard_swi_frames(&format!("reset ({reason})"), cpu, frame, bios_crc32, media);
+        self.clear_modules_with_reason("reset", cpu, frame, bios_crc32, media);
+        self.stop_reason = None;
+        self.steps_remaining = None;
+    }
+
+    /// Discard every open SWI frame, reporting each one as `swi_discarded`.
+    ///
+    /// Used wherever execution is discontinuous (reset, save-state restore):
+    /// a frame from before the discontinuity can never return, and pairing it
+    /// with a later return would attribute another context's number/value.
+    ///
+    /// The emitted event's register snapshot is `cpu`, the state at the
+    /// discontinuity. On restore that is the restored state, not the state
+    /// the discarded frame ran in; `call_pc` and the frame fields identify
+    /// the old context.
+    pub fn discard_swi_frames(
+        &mut self,
+        reason: &str,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
         let frames: Vec<SwiFrame> = std::mem::take(&mut self.swi_stack);
         self.trace_session = self.trace_session.wrapping_add(1);
         for swi in frames {
@@ -1247,9 +1267,6 @@ impl Debugger {
                 swi.call_pc,
             );
         }
-        self.clear_modules_with_reason("reset", cpu, frame, bios_crc32, media);
-        self.stop_reason = None;
-        self.steps_remaining = None;
     }
 
     /// Apply CPU events (exception entry/return, mode changes) to the trace.
@@ -2306,12 +2323,17 @@ mod tests {
         cpu.r[15] = 0x1040;
         debugger.before_step(&cpu, &mut bus, 0, 0, &None);
         debugger.before_step(&cpu, &mut bus, 0, 0, &None);
-        let entries = debugger
-            .trace
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::ModuleEntry { .. }))
-            .count();
-        assert_eq!(entries, 1);
+        let count_entries = |d: &Debugger| {
+            d.trace
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ModuleEntry { .. }))
+                .count()
+        };
+        assert_eq!(count_entries(&debugger), 1);
+        // A new session re-arms the entry cursor: the same PC reports again.
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert_eq!(count_entries(&debugger), 1);
     }
 
     #[test]
@@ -2424,6 +2446,78 @@ mod tests {
         debugger.start_event_trace(64, TraceFilter::default());
         debugger.handle_cpu_events(events, &bus, &cpu, 0, 0, &None, 0x100);
         debugger
+    }
+
+    #[test]
+    fn a_new_trace_session_discards_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        // The machine drains CPU events even while tracing is off, so a frame
+        // can be pending before the session starts.
+        debugger.handle_cpu_events(
+            &[swi_event(0x42, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert_eq!(debugger.swi_frames_open(), 1);
+        // Counters from an earlier session are not carried over.
+        debugger.swi_frames_discarded = 7;
+        debugger.swi_returns_ambiguous = 3;
+        debugger.swi_returns_unmatched = 2;
+        debugger.start_event_trace(16, TraceFilter::default());
+        assert_eq!(debugger.swi_frames_open(), 0);
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        assert_eq!(debugger.swi_returns_ambiguous, 0);
+        assert_eq!(debugger.swi_returns_unmatched, 0);
+        // The matching return must not resurrect the pre-session call.
+        debugger.handle_cpu_events(
+            &[return_event(Mode::Supervisor, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert_eq!(trace_names(&debugger), vec!["exception_return"]);
+    }
+
+    #[test]
+    fn a_state_restore_discards_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.handle_cpu_events(
+            &[swi_event(0x42, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert_eq!(debugger.swi_frames_open(), 1);
+        // A restored machine is a different execution: the frame can never
+        // return, and a later return to the same PC must not claim it.
+        debugger.discard_swi_frames("state restore", &cpu, 0, 0, &None);
+        assert_eq!(debugger.swi_frames_open(), 0);
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        debugger.handle_cpu_events(
+            &[return_event(Mode::Supervisor, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        assert!(!trace_names(&debugger).contains(&"swi_return"));
     }
 
     #[test]
