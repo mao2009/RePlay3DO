@@ -830,6 +830,7 @@ impl Bus for DeviceBus {
     }
 
     fn tick(&mut self, cycles: u32) {
+        self.cdrom.tick(cycles);
         self.clio.tick(cycles);
     }
 }

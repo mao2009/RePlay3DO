@@ -147,6 +147,8 @@ pub const INT_VINT1: u32 = 1 << 1;
 /// The reference xbus CD-ROM plugin reports `XBP_FIQ`, and the CLIO maps that
 /// to INT0 bit 2 (`opera_clio_fiq_generate(4, 0)` in opera_xbus.c).
 pub const INT_CDROM: u32 = 1 << 2;
+/// AudioFIQ source, INT0 bit 11. Raised when the DSP writes its INT register.
+pub const INT_AUDIO: u32 = 1 << 11;
 /// XBUS DMA completion in the INT0 (FIQ) pending register.
 ///
 /// Matches the reference (`opera_clio_fiq_generate(1 << 29, 0)` after the
@@ -497,6 +499,13 @@ impl Clio {
     pub fn tick(&mut self, ticks: u32) {
         self.cpu_ticks += ticks as u64;
         self.dsp.tick(ticks);
+        if self.dsp.audio_fiq {
+            // The DSP asked for audio service. One FIQ per request: the flag
+            // is cleared here and set again only by another DSP INT write, so
+            // a masked or unacknowledged request cannot flood the line.
+            self.dsp.audio_fiq = false;
+            self.raise_interrupt(INT_AUDIO);
+        }
         // Scanline timing: the display counters the boot ROM polls.
         self.hcnt = self.hcnt.saturating_add(ticks);
         // A zero period cannot advance; the guard keeps a corrupt device
@@ -852,6 +861,22 @@ mod tests {
         assert!(!c.irq_line(), "the CLIO has no separate IRQ output");
         c.poke(REG_INT1_MASK_CLEAR, 0x1);
         assert!(!c.fiq_line());
+    }
+
+    #[test]
+    fn dsp_audio_request_raises_int0_bit_11_once() {
+        let mut c = Clio::new();
+        c.dsp.audio_fiq = true;
+        c.tick(1);
+        assert_eq!(c.peek_raw(REG_INT0_PENDING) & INT_AUDIO, INT_AUDIO);
+        assert!(!c.dsp.audio_fiq, "the request is consumed");
+        let pending = c.peek_raw(REG_INT0_PENDING);
+        c.tick(1);
+        assert_eq!(
+            c.peek_raw(REG_INT0_PENDING),
+            pending,
+            "no new request without a DSP INT write"
+        );
     }
 
     #[test]
