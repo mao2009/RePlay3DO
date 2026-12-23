@@ -819,11 +819,11 @@ after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
 
 | Item | Value |
 |---|---|
-| Analyzer | `license-analyzer` 0.1.0, commit `74d0f0f29b2ccb3e4a55ca4947d16e306b99c08c` (Draft PR `mao2009/license-analyzer-rs#6`) |
-| Binary SHA-256 | `07f4435a12f2209d153dbec580e6c15ff90f11a86fb487d28305980316c41086` (release profile, clean tree) |
+| Analyzer | `license-analyzer` 0.1.0, commit `06ed44747c86e5c891f710d885c72eee39271d54` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `55284656008b03a5556ef0e5fd93867f0b826eab0c5e59b2f08a527c3162731a` (release profile, clean tree) |
 | Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
 | Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
-| Gate self-tests | `scripts/test_license_gate.py` (10 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
+| Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
 
 Measured with the pinned binary at `mao2009/r19-d-quality`:
 

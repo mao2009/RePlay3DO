@@ -90,12 +90,12 @@ CONTRACT_ARGS=()
 if [ -f "$CONTRACT" ]; then
   CONTRACT_ARGS=(--contract "$CONTRACT")
 fi
-run_report scan 1 scan "${CONTRACT_ARGS[@]}"
-run_report dependencies 1 dependencies "${CONTRACT_ARGS[@]}"
+run_report scan 1 scan ${CONTRACT_ARGS[@]+"${CONTRACT_ARGS[@]}"}
+run_report dependencies 1 dependencies ${CONTRACT_ARGS[@]+"${CONTRACT_ARGS[@]}"}
 
 CHECK_ARGS=()
 if [ -f "$CONTRACT" ]; then
-  run_report check 2 check "${CONTRACT_ARGS[@]}"
+  run_report check 2 check ${CONTRACT_ARGS[@]+"${CONTRACT_ARGS[@]}"}
   CHECK_ARGS=(--check "$OUT/check.json")
 else
   echo "contract: $CONTRACT not found; check is NOT run (this is not a pass)"
@@ -118,6 +118,6 @@ GATE_ARGS=(
   --expect-tool-sha256 "${LICENSE_ANALYZER_EXPECT_SHA256:-}"
   --expect-tool-profile "${LICENSE_ANALYZER_EXPECT_PROFILE:-}"
 )
-python3 scripts/license_gate.py "${GATE_ARGS[@]}" "${CHECK_ARGS[@]}"
+python3 scripts/license_gate.py "${GATE_ARGS[@]}" ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"}
 
 echo "license analysis written to $OUT (mode $MODE)"

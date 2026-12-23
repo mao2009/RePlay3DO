@@ -825,11 +825,15 @@ def head_is_ancestor(root, old, new):
         r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(new)
     ):
         return False
-    result = subprocess.run(
-        ["git", "-C", root, "merge-base", "--is-ancestor", old, new],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", root, "merge-base", "--is-ancestor", old, new],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        # Without git the ancestry cannot be verified; treat it as stale.
+        return False
     return result.returncode == 0
 
 
