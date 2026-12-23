@@ -275,6 +275,46 @@ class GateTest(unittest.TestCase):
         self.assertIn("absence of a contract is not a compliance pass", out)
         self.assertNotIn("PASS", out.splitlines()[-1])
 
+    def build_manifest(self, **overrides):
+        manifest = {
+            "schema_version": "1",
+            "repository": "https://example.com/repo",
+            "git": {
+                "commit": TOOL_COMMIT,
+                "head_before": TOOL_COMMIT,
+                "head_after": TOOL_COMMIT,
+                "dirty_after": False,
+            },
+            "source": {"input_digest": "sha256:" + "d" * 64},
+            "build": {"profile": "release"},
+            "artifact": {
+                "sha256": SHA,
+                "version_stamp": (
+                    f"license-analyzer 0.1.0 (commit {TOOL_COMMIT}, dirty false, "
+                    "profile release)"
+                ),
+            },
+        }
+        for path, value in overrides.items():
+            node = manifest
+            parts = path.split(".")
+            for part in parts[:-1]:
+                node = node[part]
+            node[parts[-1]] = value
+        return write_json(self.dir, "build-manifest.json", manifest)
+
+    def test_build_manifest_is_required_and_validated_in_gate_mode(self):
+        path = self.build_manifest()
+        gate.validate_build_manifest(path, args("gate", self.baseline_path))
+        for bad in (
+            {"artifact.sha256": "sha256:" + "0" * 64},
+            {"git.commit": "e" * 40},
+            {"git.dirty_after": True},
+            {"build.profile": "debug"},
+        ):
+            with self.assertRaises(SystemExit):
+                gate.validate_build_manifest(self.build_manifest(**bad), args("gate", self.baseline_path))
+
     def test_fingerprint_version_mismatch_is_rejected(self):
         doc = report()
         doc["analysis"]["fingerprint_version"] = 1

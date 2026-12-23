@@ -6,20 +6,20 @@
       "name": "license-analyzer",
       "version": "0.1.0",
       "schema_version": "1",
-      "commit": "22dee2438ee6b33861ba8e018c0a1ba1a99ab897",
+      "commit": "3435b43b0dd6d741c324718df71df096166ae9b8",
       "dirty": "false",
       "profile": "release",
-      "binary_sha256": "e2700d195247537a1e928e8716f24e0b66858fdc5e2851329a80c8d09c7e19fe"
+      "binary_sha256": "97d9942c3d8b4d786b6bb798b6efb2b6de2a0f1b81d56ad5c80b5b544baa827e"
     },
     "source": {
-      "head": "53c799b89d71fdf0bc10b5ef003bd35dcad843f6",
+      "head": "f6c5edd64e431f307cbabe00cf0ee378cca58148",
       "repository": "https://github.com/mao2009/RePlay3DO.git",
       "prefix": ""
     },
     "config_digest": null,
     "sessions": {
-      "scan": "sha256:a4e364e2b8af2bbf93e677e0f43570ec43ef69b02731328999c7367a6cae7021",
-      "dependencies": "sha256:70f0fe5b4a767e8d6b6ee5c19e3dd770b9e4903a37f1b4547a5fb2c6d497d0ef"
+      "scan": "sha256:2fdd2b800171294e6624af3e4a7b2d66310887402a49c5aaecbd61ffe4c639c4",
+      "dependencies": "sha256:0d128f7cb3e0b63eb5580ac5c21f1ba831a7b9042c4b1ccdaeac79619eaccc8d"
     }
   },
   "entries": [

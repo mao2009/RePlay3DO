@@ -376,6 +376,66 @@ def validate_analysis(path, analysis, expected_kind):
             expect(is_str(analysis[key]), f"{path}: analysis.{key} is not a string")
 
 
+def validate_build_manifest(path, args):
+    """The formal gate accepts only an artifact with a verified provenance
+    manifest (see license-analyzer-rs scripts/build-provenance.py)."""
+    doc = load_json(path)
+    expect(isinstance(doc, dict), f"{path}: build manifest is not an object")
+    expect(
+        doc.get("schema_version") == "1",
+        f"{path}: unsupported build manifest schema {doc.get('schema_version')!r}",
+    )
+    git = doc.get("git")
+    source = doc.get("source")
+    build = doc.get("build")
+    artifact = doc.get("artifact")
+    for name, value in (("git", git), ("source", source), ("build", build), ("artifact", artifact)):
+        expect(isinstance(value, dict), f"{path}: build manifest has no {name} object")
+    commit = git.get("commit")
+    expect(
+        is_str(commit) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit),
+        f"{path}: build manifest commit is not a full SHA",
+    )
+    expect(
+        git.get("head_before", "").lower() == commit.lower()
+        and git.get("head_after", "").lower() == commit.lower(),
+        f"{path}: HEAD moved during the recorded build",
+    )
+    expect(git.get("dirty_after") is False, f"{path}: the recorded build was dirty")
+    stamp = artifact.get("version_stamp")
+    expect(is_str(stamp), f"{path}: the artifact has no build stamp")
+    match = TOOL_STAMP.search(stamp)
+    expect(match is not None, f"{path}: unreadable artifact build stamp {stamp!r}")
+    expect(
+        match.group("commit").lower() == commit.lower(),
+        f"{path}: the artifact stamp commit is not the manifest commit",
+    )
+    expect(match.group("dirty") == "false", f"{path}: the artifact stamp is dirty")
+    if args.tool_commit:
+        expect(
+            commit.lower() == args.tool_commit.lower(),
+            f"{path}: manifest commit {commit} is not the binary commit {args.tool_commit}",
+        )
+    if args.tool_profile:
+        expect(
+            build.get("profile") == args.tool_profile,
+            f"{path}: manifest profile {build.get('profile')!r} is not {args.tool_profile!r}",
+        )
+        expect(
+            match.group("profile") == args.tool_profile,
+            f"{path}: artifact profile is not {args.tool_profile!r}",
+        )
+    if args.tool_sha256:
+        expect(
+            artifact.get("sha256", "").removeprefix("sha256:").lower()
+            == args.tool_sha256.removeprefix("sha256:").lower(),
+            f"{path}: manifest artifact SHA-256 is not the binary's",
+        )
+    # The manifest repository is the analyzer's own source repository, not the
+    # analyzed project; it is recorded in the manifest but not compared here.
+    return doc
+
+
 @dataclass(frozen=True)
 class Report:
     path: str
@@ -1123,6 +1183,7 @@ def main():
     parser.add_argument("--tool-dirty")
     parser.add_argument("--tool-profile")
     parser.add_argument("--tool-sha256")
+    parser.add_argument("--build-manifest")
     parser.add_argument("--expect-head")
     parser.add_argument("--expect-tool-commit")
     parser.add_argument("--expect-tool-sha256")
@@ -1148,6 +1209,7 @@ def main():
                 ("--tool-sha256", args.tool_sha256),
                 ("--tool-profile", args.tool_profile),
                 ("--head", args.head),
+                ("--build-manifest", args.build_manifest),
             )
             if not value
         ]
@@ -1172,6 +1234,8 @@ def main():
             args.tool_dirty == "false",
             f"the analyzing binary was built from a dirty tree ({args.tool_dirty})",
         )
+    if args.build_manifest:
+        validate_build_manifest(args.build_manifest, args)
     return run(args, reports)
 
 
