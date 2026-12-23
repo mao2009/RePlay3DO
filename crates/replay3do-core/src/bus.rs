@@ -78,6 +78,23 @@ pub enum ResetKind {
     Dipir,
 }
 
+/// One access or device action observed during a single CPU step.
+///
+/// The log exists only for debuggers and tracers: it is cleared every step and
+/// is empty (and allocation free) unless explicitly enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusEvent {
+    /// CPU memory access. `op` is 0 for read, 1 for write; `width` is 1, 2 or 4.
+    Access {
+        op: u8,
+        address: u32,
+        value: u32,
+        width: u8,
+    },
+    /// XBUS DMA transfer into RAM.
+    Dma { address: u32, length: u32 },
+}
+
 /// Bus diagnostics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BusStats {
@@ -116,6 +133,9 @@ pub struct DeviceBus {
     /// PC of the instruction currently being executed (for MMIO tracing).
     pub current_pc: u32,
     pub mmio_log_limit: usize,
+    /// Per-step access log used by the debugger (empty when disabled).
+    pub step_events: Vec<BusEvent>,
+    pub step_event_limit: usize,
     pub stats: BusStats,
 }
 
@@ -144,6 +164,8 @@ impl DeviceBus {
             mmio_log: Vec::new(),
             current_pc: 0,
             mmio_log_limit: 0,
+            step_events: Vec::new(),
+            step_event_limit: 0,
             stats: BusStats::default(),
         }
     }
@@ -286,6 +308,40 @@ impl DeviceBus {
         self.mmio_log_limit = limit;
     }
 
+    /// Enable the per-step access log, keeping at most `limit` events per
+    /// step. Zero disables it and releases the buffer.
+    pub fn enable_step_events(&mut self, limit: usize) {
+        self.step_event_limit = limit;
+        self.step_events.clear();
+        if limit == 0 {
+            self.step_events.shrink_to_fit();
+        }
+    }
+
+    /// Take the events of the step that just ran, leaving the log empty.
+    pub fn take_step_events(&mut self) -> Vec<BusEvent> {
+        std::mem::take(&mut self.step_events)
+    }
+
+    /// Drop the events of the previous step (called before each CPU step).
+    pub fn clear_step_events(&mut self) {
+        self.step_events.clear();
+    }
+
+    fn record_access(&mut self, op: u8, address: u32, value: u32, width: u8) {
+        if self.step_event_limit == 0 {
+            return;
+        }
+        if self.step_events.len() < self.step_event_limit {
+            self.step_events.push(BusEvent::Access {
+                op,
+                address,
+                value,
+                width,
+            });
+        }
+    }
+
     fn log_mmio(&mut self, op: u8, addr: u32, value: u32) {
         if self.mmio_log_limit > 0 && self.mmio_log.len() < self.mmio_log_limit {
             self.mmio_log.push((op, addr, value, self.current_pc));
@@ -294,6 +350,7 @@ impl DeviceBus {
 
     fn read_word(&mut self, addr: u32) -> u32 {
         let value = self.read_word_inner(addr);
+        self.record_access(0, addr, value, 4);
         if addr >= 0x0300_0000 {
             self.log_mmio(0, addr, value);
         }
@@ -453,6 +510,12 @@ impl DeviceBus {
         self.clio.regs[(0x400 / 4) as usize] |= CLIO_XBUS_DMA_DONE;
         self.clio.raise_interrupt(CLIO_FIQ_XBUS_DMA);
         self.stats.xbus_dmas += 1;
+        if self.step_event_limit > 0 && self.step_events.len() < self.step_event_limit {
+            self.step_events.push(BusEvent::Dma {
+                address: target,
+                length: transferred_bytes,
+            });
+        }
     }
 
     /// Write a CLIO register, running the XBUS DMA when the write newly
@@ -477,6 +540,7 @@ impl DeviceBus {
         if addr >= 0x0300_0000 {
             self.log_mmio(1, addr, value);
         }
+        self.record_access(1, addr, value, 4);
         self.write_word_inner(addr, value)
     }
 
@@ -543,10 +607,7 @@ impl DeviceBus {
             }
         }
     }
-}
-
-impl Bus for DeviceBus {
-    fn read8(&mut self, addr: u32) -> u32 {
+    fn read8_inner(&mut self, addr: u32) -> u32 {
         if self.rom_overlay && addr < ROM_BASE {
             let w = self.rom_word(addr & !3);
             return (w >> ((3 - (addr & 3)) * 8)) & 0xFF;
@@ -591,7 +652,50 @@ impl Bus for DeviceBus {
         }
     }
 
-    fn read16(&mut self, addr: u32) -> u32 {
+    fn write8_inner(&mut self, addr: u32, value: u32) {
+        if (addr as usize) < DRAM_SIZE && self.rom_overlay {
+            self.rom_overlay = false;
+            self.stats.overlay_disabled_by_pc = Some(addr);
+        }
+        if (addr as usize) < RAM_SIZE {
+            self.ram[addr as usize] = value as u8;
+            return;
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            self.nvram.write(i, value as u8);
+            return;
+        }
+        match addr >> 20 {
+            0x032 => self.input.write(addr - SPORT_BASE, value),
+            0x033 => {
+                let off = addr - MADAM_BASE;
+                let shift = (3 - (addr & 3)) * 8;
+                let old = self.madam.peek(off & !3);
+                let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                self.madam_write(off, new);
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                match off {
+                    0x580..=0x5BF => self.cdrom.write_command(&[value as u8], &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&[value as u8], &mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.write(off & !3, value, &mut self.media)
+                    }
+                    _ => {
+                        let shift = (3 - (addr & 3)) * 8;
+                        let old = self.clio.peek_raw(off & !3);
+                        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                        self.clio_write(off & !3, new);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn read16_inner(&mut self, addr: u32) -> u32 {
         if self.rom_overlay && addr < ROM_BASE {
             let w = self.rom_word(addr & !3);
             return (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF;
@@ -636,54 +740,7 @@ impl Bus for DeviceBus {
         }
     }
 
-    fn read32(&mut self, addr: u32) -> u32 {
-        self.read_word(addr)
-    }
-
-    fn write8(&mut self, addr: u32, value: u32) {
-        if (addr as usize) < DRAM_SIZE && self.rom_overlay {
-            self.rom_overlay = false;
-            self.stats.overlay_disabled_by_pc = Some(addr);
-        }
-        if (addr as usize) < RAM_SIZE {
-            self.ram[addr as usize] = value as u8;
-            return;
-        }
-        if let Some(i) = Self::nvram_index(addr) {
-            self.stats.nvram_accesses += 1;
-            self.nvram.write(i, value as u8);
-            return;
-        }
-        match addr >> 20 {
-            0x032 => self.input.write(addr - SPORT_BASE, value),
-            0x033 => {
-                let off = addr - MADAM_BASE;
-                let shift = (3 - (addr & 3)) * 8;
-                let old = self.madam.peek(off & !3);
-                let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-                self.madam_write(off, new);
-            }
-            0x034 => {
-                let off = addr - CLIO_BASE;
-                match off {
-                    0x580..=0x5BF => self.cdrom.write_command(&[value as u8], &mut self.media),
-                    0x5C0..=0x5FF => self.cdrom.write_param(&[value as u8], &mut self.media),
-                    _ if (0x500..0x600).contains(&off) => {
-                        self.cdrom.write(off & !3, value, &mut self.media)
-                    }
-                    _ => {
-                        let shift = (3 - (addr & 3)) * 8;
-                        let old = self.clio.peek_raw(off & !3);
-                        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-                        self.clio_write(off & !3, new);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn write16(&mut self, addr: u32, value: u32) {
+    fn write16_inner(&mut self, addr: u32, value: u32) {
         if (addr as usize) < DRAM_SIZE && self.rom_overlay {
             self.rom_overlay = false;
             self.stats.overlay_disabled_by_pc = Some(addr);
@@ -722,6 +779,34 @@ impl Bus for DeviceBus {
             _ => {}
         }
     }
+}
+
+impl Bus for DeviceBus {
+    fn read8(&mut self, addr: u32) -> u32 {
+        let value = self.read8_inner(addr);
+        self.record_access(0, addr, value, 1);
+        value
+    }
+
+    fn write8(&mut self, addr: u32, value: u32) {
+        self.record_access(1, addr, value, 1);
+        self.write8_inner(addr, value);
+    }
+
+    fn read16(&mut self, addr: u32) -> u32 {
+        let value = self.read16_inner(addr);
+        self.record_access(0, addr, value, 2);
+        value
+    }
+
+    fn write16(&mut self, addr: u32, value: u32) {
+        self.record_access(1, addr, value, 2);
+        self.write16_inner(addr, value);
+    }
+
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.read_word(addr)
+    }
 
     fn write32(&mut self, addr: u32, value: u32) {
         self.write_word(addr, value);
@@ -745,6 +830,7 @@ impl Bus for DeviceBus {
     }
 
     fn tick(&mut self, cycles: u32) {
+        self.cdrom.tick(cycles);
         self.clio.tick(cycles);
     }
 }
@@ -984,6 +1070,32 @@ mod tests {
             "completion is still signalled"
         );
         assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
+    }
+
+    #[test]
+    fn xbus_dma_stops_at_a_pacing_boundary_and_keeps_the_remainder() {
+        let (mut b, _dir, _image) = iso_bus();
+        // A two-sector READ: the first sector is released immediately, the
+        // second only after a pacing period, which a zero-time DMA burst
+        // cannot cover.
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 2] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // Length is bytes minus four: 4092 requests 4096 bytes (two sectors).
+        b.madam.poke(MADAM_DMA_LENGTH, 4092);
+        b.xbus_dma();
+        assert_eq!(b.cdrom.queued_bytes(), 0, "the first sector was delivered");
+        assert_eq!(
+            b.stats.xbus_dma_underruns, 1,
+            "the second sector was not yet paced in"
+        );
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x7FC,
+            "the remainder keeps the bytes-minus-four encoding"
+        );
+        assert_ne!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
     }
 
     #[test]

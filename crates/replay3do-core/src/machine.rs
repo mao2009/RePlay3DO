@@ -7,9 +7,11 @@ use replay3do_media::{DiscToc, MediaManager, ResetAction, SwapPolicy, SwapReport
 use serde::Serialize;
 
 use crate::bios::BiosImage;
-use crate::bus::{DeviceBus, ResetKind, RAM_SIZE};
+use crate::bus::{DeviceBus, ResetKind, DRAM_SIZE, RAM_SIZE};
+use crate::debugger::{memory_map, BreakCondition, Debugger, MemoryRegion, WatchAccess};
 use crate::nvram::Nvram;
 use crate::savestate::{read_state, write_state, SaveState, StateError};
+use replay3do_trace::{AifHeader, TraceEvent, TraceFilter};
 
 /// ARM60 clock in the NTSC 3DO (25 MHz master / 2).
 pub const ARM_CLOCK_HZ: u64 = 12_500_000;
@@ -130,7 +132,14 @@ pub struct Machine {
     /// Every distinct PC executed (bounded by the address space).
     pub pc_set: std::collections::BTreeSet<u32>,
     pub pc_set_enabled: bool,
+    /// Structured tracing, breakpoints and watchpoints (observation only).
+    pub debugger: Debugger,
     last_frame_cycles: u64,
+    /// Partial frame in progress: (start cycle, target cycle, instructions
+    /// executed so far). A debugger stop keeps it so resuming does not grant
+    /// a fresh frame budget. It is not part of the save state; loading a state
+    /// starts a new frame.
+    frame_progress: Option<(u64, u64, u64)>,
 }
 
 impl Machine {
@@ -163,8 +172,14 @@ impl Machine {
             pc_trace_limit: 0,
             pc_set: std::collections::BTreeSet::new(),
             pc_set_enabled: false,
+            debugger: Debugger::new(),
             last_frame_cycles: 0,
+            frame_progress: None,
         };
+        // A small CPU event log lets the debugger see exceptions and mode
+        // changes even when structured tracing is off (it is drained every
+        // step). Standalone CPU users keep it disabled by default.
+        machine.cpu.enable_event_log(64);
         machine.log(format!("RePlay3DO {}", env!("CARGO_PKG_VERSION")));
         machine.log(machine.bios.describe());
         if machine.bus.media.has_disc() {
@@ -195,6 +210,196 @@ impl Machine {
         self.pc_set_enabled = true;
     }
 
+    // ---- debugger ------------------------------------------------------
+
+    /// Start bounded structured event tracing.
+    ///
+    /// The per-step bus log is sized for one instruction's accesses; the
+    /// event ring itself is bounded by `limit` (see [`crate::debugger`]).
+    pub fn start_event_trace(&mut self, limit: usize, filter: TraceFilter) {
+        self.debugger.start_event_trace(limit, filter);
+        self.debugger.set_auto_module_detect(true);
+        self.bus.enable_step_events(4096);
+    }
+
+    /// Start structured tracing with the default filter.
+    pub fn enable_event_trace(&mut self, limit: usize) {
+        self.start_event_trace(limit, TraceFilter::default());
+    }
+
+    pub fn stop_event_trace(&mut self) {
+        self.debugger.stop_event_trace();
+        self.bus.enable_step_events(0);
+    }
+
+    pub fn start_instruction_trace(&mut self, limit: usize) {
+        self.debugger.start_instruction_trace(limit);
+    }
+
+    pub fn stop_instruction_trace(&mut self) {
+        self.debugger.stop_instruction_trace();
+    }
+
+    /// Canonical text of the retained instruction trace (one line each).
+    pub fn instruction_trace_text(&self) -> String {
+        let mut text = String::new();
+        for record in &self.debugger.instruction_trace {
+            text.push_str(&record.to_canonical());
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Rich JSONL for every retained structured event.
+    pub fn trace_jsonl(&self) -> String {
+        let mut text = String::new();
+        for event in self.debugger.trace.iter() {
+            text.push_str(&event.to_json());
+            text.push('\n');
+        }
+        text
+    }
+
+    pub fn trace_counts(&self) -> std::collections::BTreeMap<String, u64> {
+        self.debugger.trace.counts()
+    }
+
+    pub fn query_events(
+        &self,
+        filter: &TraceFilter,
+        limit: usize,
+        after_sequence: Option<u64>,
+    ) -> Vec<&TraceEvent> {
+        self.debugger.query_events(filter, limit, after_sequence)
+    }
+
+    pub fn set_breakpoint(
+        &mut self,
+        address: u32,
+        condition: Option<BreakCondition>,
+    ) -> Option<usize> {
+        self.debugger.add_breakpoint(address, condition)
+    }
+
+    pub fn clear_breakpoints(&mut self) {
+        self.debugger.clear_breakpoints();
+    }
+
+    pub fn set_watchpoint(
+        &mut self,
+        address: u32,
+        end_address: u32,
+        access: WatchAccess,
+        value: Option<u32>,
+    ) -> Option<usize> {
+        self.debugger
+            .add_watchpoint(address, end_address, access, value)
+    }
+
+    pub fn clear_watchpoints(&mut self) {
+        self.debugger.clear_watchpoints();
+    }
+
+    /// Record (without stopping) every write in an address range.
+    pub fn add_write_trace(&mut self, start: u32, end: u32) -> Option<usize> {
+        self.debugger.add_write_watch(start, end)
+    }
+
+    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> Option<usize> {
+        self.debugger.add_value_watch(value, registers, memory)
+    }
+
+    /// Value watch restricted to selected registers (bit 0 = r0).
+    pub fn add_value_watch_masked(
+        &mut self,
+        value: u32,
+        registers: bool,
+        memory: bool,
+        register_mask: u32,
+    ) -> Option<usize> {
+        self.debugger
+            .add_value_watch_masked(value, registers, memory, register_mask)
+    }
+
+    /// Run exactly `count` instructions, stopping on the last one even if a
+    /// breakpoint is at the current PC.
+    pub fn debugger_step(&mut self, count: u64) {
+        self.debugger.set_steps_at(count, self.cpu.pc());
+        self.resume();
+    }
+
+    pub fn stop_reason(&self) -> Option<&crate::debugger::StopReason> {
+        self.debugger.stop_reason.as_ref()
+    }
+
+    pub fn clear_stop(&mut self) {
+        self.debugger.clear_stop();
+    }
+
+    /// Register a module region for entry detection.
+    pub fn add_module(&mut self, base: u32, size: u32, entry: u32, name: Option<String>) {
+        self.debugger
+            .add_module(base, size, entry, name, "registered");
+    }
+
+    /// Scan DRAM for AIF headers and register the modules found.
+    ///
+    /// This reads RAM directly (no device access) and is meant to be called at
+    /// a stop point, not every frame.
+    pub fn scan_modules(&mut self) -> usize {
+        let ram = &self.bus.ram[..DRAM_SIZE];
+        let mut found = Vec::new();
+        let mut base = 0usize;
+        while base + 0x100 <= ram.len() {
+            let magic = u32::from_be_bytes(ram[base + 0x10..base + 0x14].try_into().unwrap());
+            if magic == replay3do_trace::AIF_MAGIC {
+                if let Some(header) = AifHeader::parse(base as u32, &ram[base..base + 0x100]) {
+                    if header.image_size > 0
+                        && (base as u32).saturating_add(header.image_size) <= RAM_SIZE as u32
+                    {
+                        found.push(header);
+                    }
+                }
+            }
+            base += 4;
+        }
+        let count = found.len();
+        for header in found {
+            self.debugger.add_module(
+                header.base,
+                header.image_size,
+                header.entry,
+                header.name,
+                "aif_scan",
+            );
+        }
+        count
+    }
+
+    /// Disassemble guest memory without changing device state.
+    pub fn disassemble(
+        &mut self,
+        address: u32,
+        count: usize,
+    ) -> Result<Vec<String>, crate::debugger::DebuggerError> {
+        self.debugger.disassemble(&mut self.bus, address, count)
+    }
+
+    /// Banked r13/r14/SPSR per mode plus the FIQ r8-r12 bank.
+    pub fn banked_registers(&self) -> Vec<(String, u32)> {
+        self.cpu.banked_registers()
+    }
+
+    pub fn memory_map(&self) -> Vec<MemoryRegion> {
+        memory_map()
+    }
+
+    /// Update an instruction trace PC filter while running, without
+    /// reallocating the ring.
+    pub fn set_trace_filter(&mut self, filter: TraceFilter) {
+        self.debugger.trace.set_filter(filter);
+    }
+
     pub fn log(&mut self, message: String) {
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.remove(0);
@@ -207,17 +412,58 @@ impl Machine {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_cause("explicit");
+    }
+
+    /// Reset and record why it happened (`explicit`, `clio`, `disc_swap`).
+    pub fn reset_with_cause(&mut self, cause: &str) {
+        self.frame_progress = None;
+        self.record_event(replay3do_trace::EventKind::Reset {
+            scope: "begin".to_string(),
+            cause: cause.to_string(),
+            synthetic: true,
+        });
         self.cpu.reset();
         self.bus.reset();
-        self.log("machine reset".to_string());
+        let media = self.bus.media.current_label();
+        let bios_crc32 = self.bios.crc32;
+        let frame = self.frames;
+        self.debugger
+            .on_reset(&self.cpu, frame, bios_crc32, &media, cause);
+        // Every reset is the same synchronous path in this model; the scopes
+        // make the affected units explicit for trace consumers.
+        for scope in ["machine", "cpu", "cd", "xbus", "complete"] {
+            self.record_event(replay3do_trace::EventKind::Reset {
+                scope: scope.to_string(),
+                cause: cause.to_string(),
+                synthetic: true,
+            });
+        }
+        self.log(format!("machine reset ({cause})"));
+    }
+
+    /// Record an out-of-band event (no instruction executed).
+    fn record_event(&mut self, kind: replay3do_trace::EventKind) {
+        let media = self.bus.media.current_label();
+        let pc = self.cpu.pc();
+        self.debugger
+            .emit(kind, &self.cpu, self.frames, self.bios.crc32, &media, pc);
     }
 
     pub fn insert_disc(&mut self, path: impl AsRef<Path>) -> Result<SwapReport, MachineError> {
         let report = self.bus.media.insert_path(path)?;
-        if report.reset_action() == ResetAction::Reset && !report.same_disc {
-            self.reset();
+        let reset = report.reset_action() == ResetAction::Reset && !report.same_disc;
+        if reset {
+            self.reset_with_cause("disc_swap");
         }
         self.bus.cdrom.notify_disc_change(true);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: if report.same_disc { "reinsert" } else { "swap" }.to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: report.same_disc,
+            reset,
+        });
         self.log(format!(
             "disc insert: {} -> {} (policy {}, reset {:?})",
             report.from.clone().unwrap_or_else(|| "none".into()),
@@ -230,16 +476,31 @@ impl Machine {
 
     pub fn insert_disc_index(&mut self, index: usize) -> Result<SwapReport, MachineError> {
         let report = self.bus.media.insert_index(index)?;
-        if report.reset_action() == ResetAction::Reset && !report.same_disc {
-            self.reset();
+        let reset = report.reset_action() == ResetAction::Reset && !report.same_disc;
+        if reset {
+            self.reset_with_cause("disc_swap");
         }
         self.bus.cdrom.notify_disc_change(true);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: if report.same_disc { "reinsert" } else { "swap" }.to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: report.same_disc,
+            reset,
+        });
         Ok(report)
     }
 
     pub fn eject_disc(&mut self) -> SwapReport {
         let report = self.bus.media.eject();
         self.bus.cdrom.notify_disc_change(false);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: "eject".to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: false,
+            reset: false,
+        });
         report
     }
 
@@ -264,6 +525,62 @@ impl Machine {
         self.bus.media.toc()
     }
 
+    /// Execute one instruction with the debugger hooks.
+    ///
+    /// Returns `None` when a breakpoint/watchpoint stopped the machine before
+    /// the instruction ran. The caller decides whether to end the frame.
+    fn step_hooked(&mut self, media: &Option<String>) -> Option<StepResult> {
+        let pc_before = self.cpu.pc();
+        // Trace addresses use the physical ROM address while the boot overlay
+        // maps the BIOS at 0, so traces line up with reference emulators that
+        // report the ROM view. Breakpoints and memory access still use the
+        // logical address the CPU sees.
+        let trace_pc = if self.bus.rom_overlay && pc_before < crate::bus::ROM_BASE {
+            pc_before + crate::bus::ROM_BASE
+        } else {
+            pc_before
+        };
+        let cpsr_before = self.cpu.cpsr;
+        let registers_before = if self.debugger.instruction_trace_enabled {
+            self.cpu.r
+        } else {
+            [0u32; 16]
+        };
+        if self.debugger.event_trace_enabled() {
+            self.bus.clear_step_events();
+        }
+        self.debugger.before_step(
+            &self.cpu,
+            &mut self.bus,
+            self.frames,
+            self.bios.crc32,
+            media,
+        );
+        if self.debugger.stop_requested() {
+            self.paused = true;
+            return None;
+        }
+        let result = self.cpu.step(&mut self.bus);
+        let insn = self.cpu.last_insn;
+        let insn_valid = self.cpu.last_insn_valid;
+        self.debugger.after_step(
+            &mut self.cpu,
+            &mut self.bus,
+            self.frames,
+            self.bios.crc32,
+            media,
+            trace_pc,
+            cpsr_before,
+            registers_before,
+            insn,
+            insn_valid,
+        );
+        if self.debugger.stop_requested() {
+            self.paused = true;
+        }
+        Some(result)
+    }
+
     pub fn run_frame(&mut self) -> Result<FrameResult, MachineError> {
         if self.paused || !self.running {
             return Ok(FrameResult {
@@ -272,14 +589,28 @@ impl Machine {
                 ..Default::default()
             });
         }
-        let start = self.cpu.cycles;
-        let mut target = start + CYCLES_PER_FRAME;
-        let mut executed = 0u64;
+        let (start, mut target, mut executed) = match self.frame_progress.take() {
+            Some(progress) => progress,
+            None => {
+                let start = self.cpu.cycles;
+                (start, start + CYCLES_PER_FRAME, 0)
+            }
+        };
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
+        let mut stopped = false;
         while self.cpu.cycles < target {
             if let Some(kind) = self.bus.reset_request.take() {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
-                self.reset();
-                target = self.cpu.cycles + CYCLES_PER_FRAME;
+                self.reset_with_cause("clio");
+                // A hardware reset restarts the frame budget from the reset
+                // point; the pre-reset progress is deliberately discarded.
+                let restart = self.cpu.cycles;
+                target = restart + CYCLES_PER_FRAME;
+                executed = 0;
             }
             if self.pc_set_enabled {
                 self.pc_set.insert(self.cpu.pc());
@@ -293,14 +624,36 @@ impl Machine {
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
-            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+            match self.step_hooked(&media) {
+                None => {
+                    stopped = true;
+                    break;
+                }
+                Some(StepResult::Halted) => break,
+                Some(StepResult::Executed) => executed += 1,
+            }
+            if self.debugger.stop_requested() {
+                stopped = true;
                 break;
             }
-            executed += 1;
             if executed >= MAX_INSTRUCTIONS_PER_FRAME {
                 self.log("frame instruction limit reached".to_string());
                 break;
             }
+        }
+        if stopped {
+            // Keep the partial frame so a resume continues the same budget
+            // instead of starting a new one. The frame is not counted as
+            // completed.
+            self.frame_progress = Some((start, target, executed));
+            let cycles = self.cpu.cycles.saturating_sub(start);
+            self.last_frame_cycles = cycles;
+            return Ok(FrameResult {
+                frame: self.frames,
+                cycles,
+                instructions: executed,
+                paused: true,
+            });
         }
         self.end_frame();
         let cycles = self.cpu.cycles.saturating_sub(start);
@@ -354,6 +707,11 @@ impl Machine {
     pub fn run_cycles(&mut self, cycles: u64) -> u64 {
         let target = self.cpu.cycles + cycles;
         let mut executed = 0;
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
         while self.cpu.cycles < target {
             if let Some(_kind) = self.bus.reset_request.take() {
                 self.reset();
@@ -371,10 +729,13 @@ impl Machine {
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
-            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+            match self.step_hooked(&media) {
+                None | Some(StepResult::Halted) => break,
+                Some(StepResult::Executed) => executed += 1,
+            }
+            if self.debugger.stop_requested() {
                 break;
             }
-            executed += 1;
         }
         executed
     }
@@ -382,8 +743,15 @@ impl Machine {
     pub fn step_instruction(&mut self) -> u64 {
         self.bus.current_pc = self.cpu.pc();
         self.update_interrupt_lines();
-        self.cpu.step(&mut self.bus);
-        1
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
+        match self.step_hooked(&media) {
+            Some(StepResult::Executed) => 1,
+            _ => 0,
+        }
     }
 
     pub fn pause(&mut self) {
@@ -456,13 +824,42 @@ impl Machine {
     }
 
     pub fn save_nvram(&mut self, path: impl AsRef<Path>) -> Result<(), MachineError> {
-        self.bus.nvram.save(path)?;
+        let result = self.bus.nvram.save(path);
+        self.record_nvram_persistence(if result.is_ok() {
+            "flush_ok"
+        } else {
+            "flush_error"
+        });
+        result?;
         Ok(())
     }
 
     pub fn save_nvram_if_dirty(&mut self) -> Result<(), MachineError> {
-        self.bus.nvram.save_if_dirty()?;
+        if !self.bus.nvram.dirty {
+            return Ok(());
+        }
+        if self.bus.nvram.path.is_none() {
+            self.record_nvram_persistence("flush_skipped");
+            return Ok(());
+        }
+        let result = self.bus.nvram.save_if_dirty();
+        self.record_nvram_persistence(if result.is_ok() {
+            "flush_ok"
+        } else {
+            "flush_error"
+        });
+        result?;
         Ok(())
+    }
+
+    fn record_nvram_persistence(&mut self, op: &str) {
+        // The checksum identifies the image without disclosing its contents.
+        let hash = crc32fast::hash(&self.bus.nvram.data);
+        self.record_event(replay3do_trace::EventKind::Nvram {
+            op: op.to_string(),
+            address: 0,
+            value: hash,
+        });
     }
 
     pub fn performance(&self) -> Performance {
@@ -611,6 +1008,17 @@ impl Machine {
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
         self.bus.media = media;
+        let media_label = self.bus.media.current_label();
+        let bios_crc32 = self.bios.crc32;
+        let frame = self.frames;
+        self.debugger.clear_modules_with_reason(
+            "state restore",
+            &self.cpu,
+            frame,
+            bios_crc32,
+            &media_label,
+        );
+        self.record_nvram_persistence("restore");
         self.log("save state loaded".to_string());
         Ok(())
     }
@@ -651,10 +1059,217 @@ mod tests {
         // Before the fix the ejected branch skipped the selection and loaded.
         let mut state = SaveState::decode(&m.state_bytes()).unwrap();
         state.media_selection = 1;
+        let before = m.state_bytes();
         assert!(matches!(
             m.load_state_bytes(&state.encode()),
             Err(MachineError::Media(_))
         ));
+        // A failed restore must leave the machine untouched.
+        assert_eq!(before, m.state_bytes());
+    }
+
+    #[test]
+    fn multi_disc_state_restores_the_selected_disc() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("disc1.iso");
+        let second = dir.path().join("disc2.iso");
+        std::fs::write(&first, vec![0u8; 2048 * 20]).unwrap();
+        std::fs::write(&second, vec![1u8; 2048 * 20]).unwrap();
+        let mut m = Machine::new(MachineConfig {
+            disc_path: Some(first.clone()),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        // The selection belongs to the disc at media_index, not to the
+        // playlist length.
+        state.media_paths = vec![first, second];
+        state.media_index = Some(1);
+        state.media_ejected = false;
+        state.media_selection = 0;
+        m.load_state_bytes(&state.encode()).unwrap();
+        assert_eq!(m.bus.media.current_index(), Some(1));
+        assert!(m.bus.media.has_disc());
+    }
+
+    #[test]
+    fn reset_records_every_affected_scope() {
+        let mut m = machine();
+        m.enable_event_trace(100);
+        m.reset();
+        let scopes: Vec<String> = m
+            .debugger
+            .trace
+            .iter()
+            .filter_map(|event| match &event.kind {
+                replay3do_trace::EventKind::Reset { scope, .. } => Some(scope.clone()),
+                _ => None,
+            })
+            .collect();
+        for scope in ["begin", "machine", "cpu", "cd", "xbus", "complete"] {
+            assert!(scopes.contains(&scope.to_string()), "missing {scope}");
+        }
+    }
+
+    #[test]
+    fn disc_insert_and_eject_record_media_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 4]).unwrap();
+        let mut m = machine();
+        m.enable_event_trace(100);
+        m.insert_disc(&iso).unwrap();
+        m.eject_disc();
+        let actions: Vec<String> = m
+            .debugger
+            .trace
+            .iter()
+            .filter_map(|event| match &event.kind {
+                replay3do_trace::EventKind::Disc { action, .. } => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, vec!["swap".to_string(), "eject".to_string()]);
+    }
+
+    #[test]
+    fn nvram_persistence_records_a_checksum_not_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("save.nvram");
+        let mut m = Machine::new(MachineConfig {
+            nvram_path: Some(path),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        m.enable_event_trace(100);
+        m.bus.nvram.write(0, 0x42);
+        m.save_nvram_if_dirty().unwrap();
+        let event = m
+            .debugger
+            .trace
+            .iter()
+            .find(|event| matches!(event.kind, replay3do_trace::EventKind::Nvram { .. }))
+            .unwrap();
+        match &event.kind {
+            replay3do_trace::EventKind::Nvram { op, address, value } => {
+                assert_eq!(op, "flush_ok");
+                assert_eq!(*address, 0);
+                assert_eq!(*value, crc32fast::hash(&m.bus.nvram.data));
+                assert_ne!(*value, 0x42);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stopping_and_resuming_mid_frame_is_deterministic() {
+        let mut normal = machine();
+        normal.run_frames(3).unwrap();
+        let normal_snapshot = (
+            normal.cpu.r,
+            normal.cpu.cpsr,
+            normal.cpu.cycles,
+            normal.cpu.stats.instructions,
+            normal.frames,
+            normal.bus.clio.vcnt,
+            normal.bus.cdrom.stats.commands,
+            normal.bus.ram.clone(),
+        );
+
+        let mut stopped = machine();
+        stopped.set_breakpoint(0x10, None);
+        let mut completed = 0;
+        while completed < 3 {
+            let result = stopped.run_frame().unwrap();
+            if result.paused {
+                stopped.clear_stop();
+                stopped.debugger.clear_breakpoints();
+                stopped.resume();
+            } else {
+                completed += 1;
+            }
+        }
+        let stopped_snapshot = (
+            stopped.cpu.r,
+            stopped.cpu.cpsr,
+            stopped.cpu.cycles,
+            stopped.cpu.stats.instructions,
+            stopped.frames,
+            stopped.bus.clio.vcnt,
+            stopped.bus.cdrom.stats.commands,
+            stopped.bus.ram.clone(),
+        );
+        assert_eq!(normal_snapshot, stopped_snapshot);
+    }
+
+    #[test]
+    fn halted_cpu_is_not_counted_as_progress() {
+        let mut m = machine();
+        m.cpu.halted = true;
+        let result = m.run_frame().unwrap();
+        assert_eq!(result.instructions, 0);
+        assert_eq!(m.frames, 1, "the frame still completes at the target cycle");
+    }
+
+    #[test]
+    fn breakpoint_pauses_before_executing() {
+        let mut m = machine();
+        m.set_breakpoint(0, None);
+        let result = m.run_frame().unwrap();
+        assert!(result.paused);
+        assert_eq!(m.cpu.stats.instructions, 0);
+    }
+
+    #[test]
+    fn step_executes_exactly_the_requested_instructions() {
+        let mut m = machine();
+        m.debugger_step(3);
+        m.run_cycles(10_000);
+        assert_eq!(m.cpu.stats.instructions, 3);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::StepLimit)
+        );
+    }
+
+    #[test]
+    fn instruction_trace_is_bounded() {
+        let mut m = machine();
+        m.start_instruction_trace(5);
+        m.run_cycles(1000);
+        assert_eq!(m.debugger.instruction_trace.len(), 5);
+        assert!(m.instruction_trace_text().lines().count() == 5);
+    }
+
+    #[test]
+    fn tracing_and_watchpoints_do_not_change_guest_state() {
+        let mut traced = machine();
+        let mut plain = machine();
+        traced.enable_event_trace(1000);
+        traced.start_instruction_trace(1000);
+        traced.set_watchpoint(0x100, 0x200, crate::debugger::WatchAccess::ReadWrite, None);
+        for _ in 0..2 {
+            traced.run_frame().unwrap();
+            plain.run_frame().unwrap();
+        }
+        assert_eq!(traced.cpu.r, plain.cpu.r);
+        assert_eq!(traced.cpu.cycles, plain.cpu.cycles);
+        assert_eq!(traced.cpu.stats.instructions, plain.cpu.stats.instructions);
+        assert_eq!(traced.bus.ram, plain.bus.ram);
+    }
+
+    #[test]
+    fn mmio_accesses_become_structured_events() {
+        let mut m = machine();
+        m.enable_event_trace(100);
+        // One MMIO word read through the bus interface.
+        use replay3do_cpu::Bus;
+        m.bus.current_pc = 0x1234;
+        m.bus.clear_step_events();
+        let _ = m.bus.read32(crate::bus::CLIO_BASE);
+        let events = m.bus.take_step_events();
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

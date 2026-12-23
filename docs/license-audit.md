@@ -980,3 +980,80 @@ broke early BIOS boot and was rejected. The root cause is still open.
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The technical
 work does not decide the license, and Owner approval is still required for
 MIT adoption, LICENSE, copyright changes, merge and release.
+
+## 16.12 Round 19 D: hardened gate, pinned analyzer, resolved review findings
+
+Round 19 processes the nine license-related review findings that stayed open
+after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
+
+| Item | Value |
+|---|---|
+| Analyzer | `license-analyzer` 0.1.0, commit `06ed44747c86e5c891f710d885c72eee39271d54` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `55284656008b03a5556ef0e5fd93867f0b826eab0c5e59b2f08a527c3162731a` (release profile, clean tree) |
+| Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
+| Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
+| Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
+
+Measured with the pinned binary at `mao2009/r19-d-quality`:
+
+| Metric | Value |
+|---|---|
+| Findings | 22 (LIC012 x1, LIC016 x1, LIC023 x9, LIC024 x11) |
+| Blocking | 7, all LIC024 MAJOR on first-party crates without a license field |
+| Third-party license violations | 0 |
+| `gate` | FAILED: 7 unapproved LIC024 blockers + no contract check (8 failures) |
+| `diff` vs baseline | 0 added, 0 resolved, 0 changed |
+| `cargo deny check licenses` | FAILED on the same unlicensed first-party crates (not exempted) |
+
+What changed in the evidence chain:
+
+* The gate validates the report JSON strictly and rejects unknown
+  severity/disposition as a format error.
+* Reports are bound to their command kind, repository, source HEAD/prefix,
+  configuration digest, tool build and session; mixing reports is rejected.
+* The tool is pinned by full commit, binary SHA-256 and profile; a dirty build
+  is rejected in gate mode.
+* Approvals are bound to the finding fingerprint and all recorded content;
+  changed findings lose the approval.
+* The contract check runs when a contract exists, and its absence is a gate
+  failure, not a pass.
+* Upstream, build provenance is rebuilt on HEAD changes, license carriers are
+  classified as documents (structured license documents included, explicit
+  `license-file` honored), and ledger error classes are preserved.
+
+Fuzzing: `savestate_decode` ran 220,549,487 executions in 901 s without a
+crash (peak RSS 587 MB, 29 edges covered). Coverage is limited by the
+magic/version header; corpus seeding is follow-up work.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** No blocker was
+exempted, no license was changed, and no approval was granted.
+
+## 16.13 Round 21: integrated validation and CD pacing
+
+Branch `mao2009/r21-c-integrated-validation` from `8fd6bde`, merging the
+quality (#8 `53c799b`), analysis (#9 `02b779f`), gameplay/Operator (#10
+`276f0fe`) and round-20 C (#11 `8fd6bde`) lanes. This is a technical
+integration record, not a legal decision.
+
+| Item | State |
+|---|---|
+| CD `0x8C` track selection / `0xAA` / error | implemented; `BEHAVIORAL_EVIDENCE_AVAILABLE`, `INDEPENDENT_SPEC_PENDING` |
+| CD sector pacing | implemented from the CD 75 sectors/s frame rate and the ARM clock; `BEHAVIORAL_EVIDENCE_AVAILABLE` (reference schedule model), timing not hardware-measured |
+| AudioFIQ (INT0 bit 11) | implemented from the reference DSP INT-write semantics; one FIQ per request, no flooding. `BEHAVIORAL_EVIDENCE_AVAILABLE` |
+| READ 24-bit count | `INDEPENDENT_SPEC_PENDING`: the reference reads 24 bits, but the Boot ROM deadlocks with a 65536-sector transfer while it polls POLL_RESPONSE. The one-byte interpretation is retained and documented, not claimed correct |
+| Operamath module entry | runs at `0x36500`/`0x38230` (frame 337); folio registration / SWI `0x10025` completion still fails |
+| 5DO ~300-sector difference | origin explained (ISO volume 320000 vs TOC lead-out 320302); hardware choice unresolved |
+| `0x82`, `0x83`, `0x8D`, `0x85`, READ_ID persona, DSP encodings, ROM wait, MADAM width table | unchanged, `LEGAL_REVIEW_PENDING` / `PROVENANCE_REVIEW_REQUIRED` |
+
+The Operamath folio files exist on the disc
+(`$boot/System/Folios/OPERAMATH.PRIVFOLIO` and the graphics/audio equivalents),
+so the failure is not missing media. The error literal `0xD13D1014` is
+kernel-family data returned through the folio path; replacing it with success
+was explicitly not done.
+
+Tests on the integration branch: `cargo test --workspace` 501 passed, 0
+failed; `cargo fmt --all --check`, `cargo check --workspace --all-targets`,
+clippy (0 errors) and the release workspace build pass. Real-ROM 10-minute
+gameplay is not verified.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**

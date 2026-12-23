@@ -13,9 +13,18 @@
       ]
     },
     {
+      "name": "analysis",
+      "description": "Reusable analysis libraries (tracing, normalization, disassembly) with no dependency on the machine or front ends.",
+      "crates": [
+        "replay3do-trace"
+      ]
+    },
+    {
       "name": "core",
       "description": "Machine integration; may depend on device models.",
-      "crates": ["replay3do-core"]
+      "crates": [
+        "replay3do-core"
+      ]
     },
     {
       "name": "frontends",
@@ -31,15 +40,37 @@
     {
       "name": "tests",
       "description": "Integration tests.",
-      "crates": ["replay3do-test"]
+      "crates": [
+        "replay3do-test"
+      ]
     }
   ],
   "rules": {
     "allow": [
-      { "from": "core", "to": "devices" },
-      { "from": "frontends", "to": "core" },
-      { "from": "tests", "to": "core" },
-      { "from": "tests", "to": "devices" }
+      {
+        "from": "core",
+        "to": "devices"
+      },
+      {
+        "from": "core",
+        "to": "analysis"
+      },
+      {
+        "from": "frontends",
+        "to": "analysis"
+      },
+      {
+        "from": "frontends",
+        "to": "core"
+      },
+      {
+        "from": "tests",
+        "to": "core"
+      },
+      {
+        "from": "tests",
+        "to": "devices"
+      }
     ],
     "deny": [
       {
@@ -47,7 +78,10 @@
         "to": "core",
         "reason": "Device models must stay independent of the machine."
       },
-      { "from": "devices", "to": "frontends" },
+      {
+        "from": "devices",
+        "to": "frontends"
+      },
       {
         "from": "core",
         "to": "frontends",
@@ -56,7 +90,11 @@
     ],
     "banned_apis": [],
     "denied_external_crates": [],
-    "unsafe_policy": { "mode": "warn" }
+    "unsafe_policy": {
+      "mode": "warn"
+    }
   },
-  "unclassified": { "mode": "deny" }
+  "unclassified": {
+    "mode": "deny"
+  }
 }

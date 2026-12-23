@@ -137,6 +137,14 @@ pub struct Dsp {
     pub dac_left: i16,
     pub dac_right: i16,
     pub int: u16,
+    /// The DSP wrote its INT register, requesting an AudioFIQ (INT0 bit 11).
+    /// Consumed by CLIO after the DSP quantum. Any write raises, including a
+    /// write of 0 (the reference sets its request flag unconditionally), and
+    /// writes before the next tick coalesce into one request because the INT0
+    /// pending bit is level-like. Runtime only: a restored state starts with
+    /// no request pending.
+    #[serde(skip)]
+    pub audio_fiq: bool,
     pub audio_status: u16,
     pub program_count: i16,
     pub program_reload: i16,
@@ -212,6 +220,7 @@ impl Dsp {
             dac_left: 0,
             dac_right: 0,
             int: 0,
+            audio_fiq: false,
             audio_status: 0,
             program_count: 0,
             program_reload: 0,
@@ -322,7 +331,12 @@ impl Dsp {
                 self.dsp_semaphore = value as u32;
                 self.set_semaphore_status(0x04);
             }
-            REG_DSP_INT => self.int = value,
+            REG_DSP_INT => {
+                self.int = value;
+                // The DSP requests the audio interrupt by writing its INT
+                // register; CLIO raises INT0 bit 11 and the ARM acknowledges.
+                self.audio_fiq = true;
+            }
             REG_PROGRAM_COUNT => self.program_count = value as i16,
             REG_DAC_LEFT => self.dac_left = value as i16,
             REG_DAC_RIGHT => self.dac_right = value as i16,
@@ -941,6 +955,15 @@ mod tests {
         }
         dsp.pc = 0;
         dsp.execute_one();
+    }
+
+    #[test]
+    fn dsp_int_write_requests_one_audio_fiq() {
+        let mut dsp = Dsp::new();
+        assert!(!dsp.audio_fiq);
+        dsp.dsp_write(REG_DSP_INT, 0x1234);
+        assert_eq!(dsp.int, 0x1234);
+        assert!(dsp.audio_fiq, "the INT write requests audio service");
     }
 
     #[test]

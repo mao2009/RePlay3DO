@@ -83,6 +83,13 @@ use replay3do_media::{MediaManager, TrackKind};
 use serde::{Deserialize, Serialize};
 
 pub const SECTOR_SIZE: u32 = 2048;
+/// CPU cycles per CD sector at double speed.
+///
+/// Derived from the CD frame rate (75 sectors/s at 1x, 150 at 2x) and the
+/// 12.5 MHz ARM clock: `12_500_000 / (75 * 2) = 83_333` cycles. The reference
+/// subtracts a measured per-sector overhead compensation; this model does not
+/// yet, so it is slightly slower than the reference and never faster.
+pub const SECTOR_CYCLES_2X: u64 = replay3do_clio::ARM_CLOCK_HZ / (75 * 2);
 /// Command packet length in bytes.
 pub const PACKET_LEN: usize = 7;
 /// Drive status byte observed at boot: READY | DOUBLE_SPEED | SPIN_UP |
@@ -244,6 +251,67 @@ pub struct CdromStats {
     pub response_overflows: u64,
 }
 
+/// Semantic CD/XBUS event recorded at the device processing point.
+///
+/// Events carry the request id of the command packet they belong to, so a
+/// command can be followed from its first byte to its sectors, error or
+/// interrupt. Raw MMIO accesses are a separate (bus-level) trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdEvent {
+    CommandByte {
+        request: u64,
+        value: u8,
+    },
+    PacketComplete {
+        request: u64,
+        command: u8,
+    },
+    CommandAccepted {
+        request: u64,
+        command: u8,
+        read: bool,
+    },
+    ReadBegin {
+        request: u64,
+        lba: u32,
+        sectors: u32,
+    },
+    SectorReady {
+        request: u64,
+        lba: u32,
+        queued: u32,
+    },
+    ReadError {
+        request: u64,
+        status: u32,
+    },
+    Interrupt {
+        request: u64,
+        delivered: bool,
+    },
+    Reset,
+    DiscChange {
+        inserted: bool,
+    },
+}
+
+impl CdEvent {
+    /// Stable short name for trace output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CommandByte { .. } => "command_byte",
+            Self::PacketComplete { .. } => "packet_complete",
+            Self::CommandAccepted { .. } => "command_accepted",
+            Self::ReadBegin { .. } => "read_begin",
+            Self::SectorReady { .. } => "sector_ready",
+            Self::ReadError { .. } => "read_error",
+            Self::Interrupt { .. } => "interrupt",
+            Self::Reset => "reset",
+            Self::DiscChange { .. } => "disc_change",
+        }
+    }
+}
+
 /// CD-ROM device state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cdrom {
@@ -288,6 +356,22 @@ pub struct Cdrom {
     out: VecDeque<u8>,
     response: VecDeque<u8>,
     pub stats: CdromStats,
+    /// Bounded semantic event log for the debugger (not saved).
+    #[serde(skip)]
+    pub events: std::collections::VecDeque<CdEvent>,
+    #[serde(skip)]
+    pub event_limit: usize,
+    /// Id of the current command packet; increments at its first byte.
+    #[serde(skip)]
+    pub request_id: u64,
+    /// CPU cycles since power-on, advanced by the bus. Runtime only: the
+    /// pacing phase is not part of a save state (it restarts on load).
+    #[serde(skip)]
+    pub clock: u64,
+    /// CPU cycle at which the next sector of the active READ may be loaded.
+    /// Runtime only, like `clock`.
+    #[serde(skip)]
+    next_sector_cycle: u64,
 }
 
 impl Default for Cdrom {
@@ -327,6 +411,11 @@ impl Cdrom {
             out: VecDeque::new(),
             response: VecDeque::new(),
             stats: CdromStats::default(),
+            events: std::collections::VecDeque::new(),
+            event_limit: 0,
+            request_id: 0,
+            clock: 0,
+            next_sector_cycle: 0,
         }
     }
 
@@ -392,6 +481,30 @@ impl Cdrom {
         Ok(())
     }
 
+    /// Enable the bounded semantic event log (`0` disables and frees it).
+    pub fn enable_events(&mut self, limit: usize) {
+        self.event_limit = limit;
+        self.events.clear();
+        if limit == 0 {
+            self.events.shrink_to_fit();
+        }
+    }
+
+    /// Take the events recorded since the last drain.
+    pub fn take_events(&mut self) -> Vec<CdEvent> {
+        self.events.drain(..).collect()
+    }
+
+    fn push_event(&mut self, event: CdEvent) {
+        if self.event_limit == 0 {
+            return;
+        }
+        if self.events.len() == self.event_limit {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
     pub fn reset(&mut self) {
         self.status = 0;
         self.poll = 0x0F;
@@ -411,6 +524,7 @@ impl Cdrom {
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
         self.ctrl_status.clear();
+        self.push_event(CdEvent::Reset);
     }
 
     /// Called by the machine when a disc is inserted or ejected.
@@ -443,6 +557,7 @@ impl Cdrom {
         self.last_read_error = false;
         self.last_status = None;
         self.stats.disc_changes += 1;
+        self.push_event(CdEvent::DiscChange { inserted });
     }
 
     /// Raise the media-change notification on both representations at once.
@@ -472,6 +587,15 @@ impl Cdrom {
     /// assertions are re-evaluated every step and are deliberately not
     /// counted, which would otherwise inflate the counter per instruction.
     pub fn take_interrupt(&mut self) -> bool {
+        let delivered = self.take_interrupt_inner();
+        self.push_event(CdEvent::Interrupt {
+            request: self.request_id,
+            delivered,
+        });
+        delivered
+    }
+
+    fn take_interrupt_inner(&mut self) -> bool {
         // The interrupt request is a device-level line, not an MMIO window
         // view: the XBUS selection only chooses which register bank a load
         // or store addresses. A pending drive or controller condition keeps
@@ -497,11 +621,28 @@ impl Cdrom {
         level
     }
 
-    /// Physical drive data availability (FIFO bytes or sectors still to
-    /// fetch). This is device state, not a window view: the XBUS DMA uses it
-    /// regardless of which slot is selected.
+    /// Physical drive data availability: FIFO bytes, or a pending sector that
+    /// the pacing clock has released. This is device state, not a window
+    /// view: the XBUS DMA uses it regardless of which slot is selected.
+    ///
+    /// A DMA burst runs in zero emulated time, so it can only consume sectors
+    /// already released. A burst longer than one sector therefore stops at
+    /// the next pacing boundary, keeps the remaining length in the MADAM DMA
+    /// length register and is counted in `xbus_dma_underruns`; it is not a
+    /// silent success. Retriggering after the next sector is ready continues
+    /// the transfer.
     pub fn has_data(&self) -> bool {
-        !self.out.is_empty() || self.pending_sectors > 0
+        self.data_available()
+    }
+
+    /// Advance the CD clock by `cycles` CPU cycles.
+    ///
+    /// Sector delivery is paced by the drive speed: one sector every
+    /// [`SECTOR_CYCLES_2X`] cycles at double speed (75 sectors/s at 1x,
+    /// derived from the CD frame rate and the ARM clock). The clock is
+    /// runtime state and is not saved.
+    pub fn tick(&mut self, cycles: u32) {
+        self.clock = self.clock.saturating_add(cycles as u64);
     }
 
     /// Status bytes readable through the selected MMIO window (`0x580`):
@@ -545,7 +686,10 @@ impl Cdrom {
 
     /// True when sector data can be read from the data FIFO now.
     fn data_available(&self) -> bool {
-        !self.out.is_empty() || (self.last_command == CMD_READ && self.pending_sectors > 0)
+        !self.out.is_empty()
+            || (self.last_command == CMD_READ
+                && self.pending_sectors > 0
+                && self.clock >= self.next_sector_cycle)
     }
 
     /// Drive (XBUS) status byte reported as the last byte of a tagged
@@ -745,7 +889,13 @@ impl Cdrom {
             return b as u32;
         }
         if self.pending_sectors > 0 {
+            if self.clock < self.next_sector_cycle {
+                // The next sector is not on the data line yet. The guest
+                // polls POLL_DATA; a read in between returns an empty FIFO.
+                return 0;
+            }
             self.fetch_sector(media);
+            self.next_sector_cycle = self.next_sector_cycle.saturating_add(SECTOR_CYCLES_2X);
             return self.out.pop_front().unwrap_or(0) as u32;
         }
         0
@@ -760,15 +910,25 @@ impl Cdrom {
                 self.status &= !STATUS_ERROR;
                 self.last_read_error = false;
                 self.out.extend(buf.iter().copied());
+                let lba = self.current_lba;
                 self.current_lba = self.current_lba.wrapping_add(1);
                 self.pending_sectors -= 1;
                 self.stats.sectors_read += 1;
+                self.push_event(CdEvent::SectorReady {
+                    request: self.request_id,
+                    lba,
+                    queued: self.out.len() as u32,
+                });
                 true
             }
             Ok(false) | Err(_) => {
                 // A failed sector must not leave the normal READ completion
                 // as the final status; replace it with the error status.
                 self.fail_read();
+                self.push_event(CdEvent::ReadError {
+                    request: self.request_id,
+                    status: self.status,
+                });
                 false
             }
         }
@@ -845,6 +1005,11 @@ impl Cdrom {
             return;
         }
         for &b in bytes {
+            if self.packet.is_empty() {
+                self.request_id = self.request_id.wrapping_add(1);
+            }
+            let request = self.request_id;
+            self.push_event(CdEvent::CommandByte { request, value: b });
             // ABORT is executed on its opcode byte alone (the reference
             // parser checks `cmd[0] == 0x08` before the seven-byte count).
             // Without this a one-byte ABORT would consume the next six bytes
@@ -858,6 +1023,10 @@ impl Cdrom {
                 let packet: [u8; PACKET_LEN] =
                     self.packet.as_slice().try_into().expect("length checked");
                 self.packet.clear();
+                self.push_event(CdEvent::PacketComplete {
+                    request,
+                    command: packet[0],
+                });
                 self.execute_packet(packet, media);
             }
         }
@@ -892,6 +1061,12 @@ impl Cdrom {
         self.stats.last_command = packet[0];
         self.last_command = packet[0];
         self.refresh_disc_info(media);
+        let request = self.request_id;
+        self.push_event(CdEvent::CommandAccepted {
+            request,
+            command: packet[0],
+            read: packet[0] == 0x10,
+        });
         match packet[0] {
             0x00 => {
                 // Legacy form of the 0x82 query. The observed first byte is
@@ -904,20 +1079,24 @@ impl Cdrom {
             0x10 => {
                 // READ: `[0x10, minutes, seconds, frames, .., count]`.
                 //
-                // The reference reads the count as a 24-bit field
-                // (`cmd[4]<<16 | cmd[5]<<8 | cmd[6]`). This model uses the
-                // low byte (zero means one sector) because the data path is
-                // unpaced: adopting the full field made the Boot ROM over-read
-                // a 0x010000-sector request and fail before the label read
-                // (round-19 experiment). Matching the reference needs paced
-                // sector delivery first; until then the narrower count is the
-                // behaviour the boot path was verified with.
+                // The Opera reference reads the count as a 24-bit field
+                // (`cmd[4]<<16 | cmd[5]<<8 | cmd[6]`), which would make
+                // `[10,00,02,00,01,00,00]` a 65536-sector request. The Boot
+                // ROM then polls POLL_RESPONSE at 0x3003FB4..0x3003FC4 while
+                // the transfer is active, and a transfer of that size keeps
+                // POLL_RESPONSE suppressed until it completes: measured
+                // deadlock and "label read failed". The 24-bit reading is
+                // therefore not adopted. This model uses the last byte (zero
+                // means one sector), the interpretation the boot path was
+                // verified with; the exact field layout stays an open
+                // question in the MSF/count contract.
                 self.command_name = "READ".into();
                 let (minutes, seconds, frames) = (packet[1], packet[2], packet[3]);
                 let count = (packet[6] as u32).max(1);
                 // A new READ replaces any unconsumed transfer.
                 self.out.clear();
                 self.pending_sectors = 0;
+                self.next_sector_cycle = 0;
                 // An MSF address is invalid when its seconds or frames field
                 // is out of range (minutes have no field limit).
                 if seconds >= 60 || frames >= 75 {
@@ -932,10 +1111,24 @@ impl Cdrom {
                 if !self.read_range_valid(lba, count) {
                     self.command_name = "READ (error)".into();
                     self.fail_read();
+                    self.push_event(CdEvent::ReadError {
+                        request,
+                        status: self.status,
+                    });
                     return;
                 }
                 self.current_lba = lba;
                 self.pending_sectors = count;
+                // The first sector is available at once; later sectors are
+                // paced. The reference schedules the first sector one period
+                // later, but that latency is not independently measured here
+                // and making it immediate keeps the command handshake simple.
+                self.next_sector_cycle = self.clock;
+                self.push_event(CdEvent::ReadBegin {
+                    request,
+                    lba,
+                    sectors: count,
+                });
                 self.push_response(&[CMD_READ, self.drive_status()]);
             }
             0x80 => {
@@ -1686,7 +1879,12 @@ mod tests {
             cd.read_status_byte();
         }
         let mut data = Vec::new();
-        for _ in 0..4096 {
+        for n in 0..4096 {
+            if n == 2048 {
+                // The second sector is paced one sector period after the
+                // first (the first is available at command time).
+                cd.tick(SECTOR_CYCLES_2X as u32);
+            }
             data.push(cd.read_data_byte(&mut media) as u8);
         }
         let first: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
