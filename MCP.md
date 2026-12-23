@@ -73,6 +73,30 @@ not registered otherwise.
 * ROM/BIOS/NVRAM contents are only reachable through the emulated address
   space and the sandboxed paths.
 
+### Path confinement and TOCTOU (residual risk)
+
+`check_path` canonicalizes the requested path (or its parent when the last
+component does not exist yet) and requires a strict descendant of the
+canonical `--allowed-root`. This rejects `..`, absolute escapes and symlinks
+that point outside the root at check time.
+
+Residual risk: between the check and the actual open/write, another process
+that can write inside the allowed root could replace a path component with a
+symlink (classic time-of-check/time-of-use). The server does not yet use
+`openat2(RESOLVE_BENEATH)` or dirfd-relative opens, which would close this
+window atomically. Current mitigations:
+
+* `--allowed-root` is an operator choice; do not point it at a directory
+  writable by untrusted users.
+* Save states are written through an exclusively created random temp file in
+  the destination directory and renamed, so the final component is never
+  followed as a symlink.
+* Disc images are opened through the media crate's `allowed_root`
+  confinement, which re-checks CUE/M3U references.
+
+Closing the race fully (openat2 on Linux, `O_NOFOLLOW` plus directory handles
+elsewhere) is tracked as follow-up work; it is not claimed as fixed.
+
 ## Example session
 
 ```json
