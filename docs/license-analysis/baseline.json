@@ -1,223 +1,488 @@
 {
-  "schema": "replay3do-license-baseline/1",
+  "schema": "replay3do-license-baseline/2",
+  "metadata": {
+    "tool": {
+      "name": "license-analyzer",
+      "version": "0.1.0",
+      "schema_version": "1",
+      "commit": "30f6fe2283efc46d431e2c03cfeab5cf54c3f787",
+      "dirty": "false",
+      "profile": "release",
+      "binary_sha256": "7f783b0e3a996a197dd080a119b2d25b858b8cbb5e96be744ccd00de6db9138a"
+    },
+    "source": {
+      "head": "184167d30a5c6bcb0d8c9c977d3eb8331e0a6471",
+      "repository": "https://github.com/mao2009/RePlay3DO.git",
+      "prefix": ""
+    },
+    "config_digest": null,
+    "sessions": {
+      "scan": "sha256:f99e2625ce351fc7c5b6640dd0a034331f0c6cc97cc95d91def4b798a08fc13c",
+      "dependencies": "sha256:a994d9e3d5bf10f6625be7ed218d98e920e2cf98c78ee5f0d154bf58e1148c44"
+    }
+  },
   "entries": [
     {
-      "key": "LIC012:Cargo.toml",
+      "key": "scan:LIC012:sha256:7a39d64b6584aaee08ead6ed2feab2655985754005a9e79dc943c493bd859c56",
+      "report": "scan",
       "id": "LIC012",
+      "fingerprint": "sha256:7a39d64b6584aaee08ead6ed2feab2655985754005a9e79dc943c493bd859c56",
       "severity": "MINOR",
       "disposition": "FOLLOW_UP",
       "subject": "Cargo.toml",
       "message": "No package.license or workspace.package.license was found in the root manifest.",
+      "detected": "",
+      "location": {
+        "path": "Cargo.toml"
+      },
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC016:53 files",
+      "key": "scan:LIC016:sha256:202d5bb7f0e8345f7bb8203f366c097c0acb18aa5518ece409ee576ef74850ef",
+      "report": "scan",
       "id": "LIC016",
+      "fingerprint": "sha256:202d5bb7f0e8345f7bb8203f366c097c0acb18aa5518ece409ee576ef74850ef",
       "severity": "INFO",
       "disposition": "OPTIONAL",
-      "subject": "53 files",
-      "message": "53 of 53 source files have no SPDX-License-Identifier header",
+      "subject": "55 files",
+      "message": "55 of 55 source files have no SPDX-License-Identifier header",
+      "detected": "55 files",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:bitflags: 1.3.2, 2.13.2",
+      "key": "dependencies:LIC023:sha256:086274027f114aff39af66e6890c01c0ef0251ddf73f01a4b34b2cd15209b682",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:086274027f114aff39af66e6890c01c0ef0251ddf73f01a4b34b2cd15209b682",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "bitflags: 1.3.2, 2.13.2",
       "message": "bitflags is resolved at 2 versions: 1.3.2, 2.13.2",
+      "detected": "bitflags: 1.3.2, 2.13.2",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:block-buffer: 0.10.4, 0.12.3",
+      "key": "dependencies:LIC023:sha256:bbdd6153acbb4616ee88bbe42c55ac4540fb2efdee53f25e122684356f3f61c2",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:bbdd6153acbb4616ee88bbe42c55ac4540fb2efdee53f25e122684356f3f61c2",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "block-buffer: 0.10.4, 0.12.3",
       "message": "block-buffer is resolved at 2 versions: 0.10.4, 0.12.3",
+      "detected": "block-buffer: 0.10.4, 0.12.3",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:cpufeatures: 0.2.17, 0.3.2",
+      "key": "dependencies:LIC023:sha256:301b040ecb6eed37550a52cf945ee98f87681a48934e0447421dc62ba990c59a",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:301b040ecb6eed37550a52cf945ee98f87681a48934e0447421dc62ba990c59a",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "cpufeatures: 0.2.17, 0.3.2",
       "message": "cpufeatures is resolved at 2 versions: 0.2.17, 0.3.2",
+      "detected": "cpufeatures: 0.2.17, 0.3.2",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:crypto-common: 0.1.7, 0.2.2",
+      "key": "dependencies:LIC023:sha256:938076d16841c5a0a4f81e989a5f7b4b8a76ba4f72957ff47e59c48adcaf6dd0",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:938076d16841c5a0a4f81e989a5f7b4b8a76ba4f72957ff47e59c48adcaf6dd0",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "crypto-common: 0.1.7, 0.2.2",
       "message": "crypto-common is resolved at 2 versions: 0.1.7, 0.2.2",
+      "detected": "crypto-common: 0.1.7, 0.2.2",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:digest: 0.10.7, 0.11.3",
+      "key": "dependencies:LIC023:sha256:7dbd4da8f57e3cfdcb01400f6733c847c2eef5819094133cf19c2a207edff1e6",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:7dbd4da8f57e3cfdcb01400f6733c847c2eef5819094133cf19c2a207edff1e6",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "digest: 0.10.7, 0.11.3",
       "message": "digest is resolved at 2 versions: 0.10.7, 0.11.3",
+      "detected": "digest: 0.10.7, 0.11.3",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:embedded-io: 0.4.0, 0.6.1",
+      "key": "dependencies:LIC023:sha256:1e32b58ed0989a6b6f1084765881fd75fc61823f6a077b66b446b1d3d36a1491",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:1e32b58ed0989a6b6f1084765881fd75fc61823f6a077b66b446b1d3d36a1491",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "embedded-io: 0.4.0, 0.6.1",
       "message": "embedded-io is resolved at 2 versions: 0.4.0, 0.6.1",
+      "detected": "embedded-io: 0.4.0, 0.6.1",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:syn: 2.0.119, 3.0.10",
+      "key": "dependencies:LIC023:sha256:5429dc06159204b908853bc56c354dda89b6fb9806b7721a3a660ac7d9bd62b6",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:5429dc06159204b908853bc56c354dda89b6fb9806b7721a3a660ac7d9bd62b6",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "syn: 2.0.119, 3.0.10",
       "message": "syn is resolved at 2 versions: 2.0.119, 3.0.10",
+      "detected": "syn: 2.0.119, 3.0.10",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:windows-link: 0.101.0, 0.2.1",
+      "key": "dependencies:LIC023:sha256:142a16598704d564e7b156c6236addcf6443e2f8f8a8c21f280a748190915a29",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:142a16598704d564e7b156c6236addcf6443e2f8f8a8c21f280a748190915a29",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "windows-link: 0.101.0, 0.2.1",
       "message": "windows-link is resolved at 2 versions: 0.101.0, 0.2.1",
+      "detected": "windows-link: 0.101.0, 0.2.1",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC023:windows-sys: 0.101.0, 0.61.2",
+      "key": "dependencies:LIC023:sha256:1dd0d831562460343c8c19cc0895788774b0006fc70dbb29133745777089433d",
+      "report": "dependencies",
       "id": "LIC023",
+      "fingerprint": "sha256:1dd0d831562460343c8c19cc0895788774b0006fc70dbb29133745777089433d",
       "severity": "INFO",
       "disposition": "OPTIONAL",
       "subject": "windows-sys: 0.101.0, 0.61.2",
       "message": "windows-sys is resolved at 2 versions: 0.101.0, 0.61.2",
+      "detected": "windows-sys: 0.101.0, 0.61.2",
+      "location": {},
+      "evidence": [],
+      "package": null,
+      "license_expression": null,
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-cli@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:322a1b39f7bb1f701d85dd00ac41265a3d89855566c3491606beba3372df5a35",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:322a1b39f7bb1f701d85dd00ac41265a3d89855566c3491606beba3372df5a35",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-cli@0.1.0-alpha.1",
       "message": "replay3do-cli 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-cli@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-cli@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cli/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-cli",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cli/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-clio@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:b5ef2b6d99fe03f15032a3423e26a89131c6699b5bd44bd306a05f782ef56ea0",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:b5ef2b6d99fe03f15032a3423e26a89131c6699b5bd44bd306a05f782ef56ea0",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-clio@0.1.0-alpha.1",
       "message": "replay3do-clio 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-clio@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-clio@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-clio/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-clio",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-clio/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-core@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:f9c0ae926701717a60a0696d837219e4c879b144c637a912157f9f705323a743",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:f9c0ae926701717a60a0696d837219e4c879b144c637a912157f9f705323a743",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-core@0.1.0-alpha.1",
       "message": "replay3do-core 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-core@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-core@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-core/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-core",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-core/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-cpu@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:4025485bfb20a89970954608da3998bb4a390187176e454df9ede19b3e04f347",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:4025485bfb20a89970954608da3998bb4a390187176e454df9ede19b3e04f347",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-cpu@0.1.0-alpha.1",
       "message": "replay3do-cpu 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-cpu@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-cpu@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cpu/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-cpu",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-cpu/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-dsp@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:7210898ca84eab82c98321d2cce5529cd391253298de36d27cd63976a9692ff8",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:7210898ca84eab82c98321d2cce5529cd391253298de36d27cd63976a9692ff8",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-dsp@0.1.0-alpha.1",
       "message": "replay3do-dsp 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-dsp@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-dsp@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-dsp/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-dsp",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-dsp/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-gui@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:6beda55f03ce15ee3a626995c7f3d1361ec2e987823d33e4441f8e158e1f272b",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:6beda55f03ce15ee3a626995c7f3d1361ec2e987823d33e4441f8e158e1f272b",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-gui@0.1.0-alpha.1",
       "message": "replay3do-gui 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-gui@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-gui@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-gui/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-gui",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-gui/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-libretro@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:357fdefdc793fc0cfb3e79bce8030696d63cd3063bd3e93d24c7e77fefe75553",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:357fdefdc793fc0cfb3e79bce8030696d63cd3063bd3e93d24c7e77fefe75553",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-libretro@0.1.0-alpha.1",
       "message": "replay3do-libretro 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-libretro@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-libretro@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-libretro/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-libretro",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-libretro/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-madam@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:2b77cd23ef0d891312e471544d1fca9ec306c011fe7328ef36117c51b33800a2",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:2b77cd23ef0d891312e471544d1fca9ec306c011fe7328ef36117c51b33800a2",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-madam@0.1.0-alpha.1",
       "message": "replay3do-madam 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-madam@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-madam@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-madam/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-madam",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-madam/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-mcp@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:c53dfca0cc9433f8eb6ff27de682351d82e9cd28a30bb6c22d91af75716054da",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:c53dfca0cc9433f8eb6ff27de682351d82e9cd28a30bb6c22d91af75716054da",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-mcp@0.1.0-alpha.1",
       "message": "replay3do-mcp 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-mcp@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-mcp@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-mcp/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-mcp",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-mcp/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-media@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:95a380294775971fbc2f6a02d7651e8eb1f9f80aa23598bc156a1aa08d26d9c6",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:95a380294775971fbc2f6a02d7651e8eb1f9f80aa23598bc156a1aa08d26d9c6",
       "severity": "MAJOR",
       "disposition": "MERGE_BLOCKER",
       "subject": "replay3do-media@0.1.0-alpha.1",
       "message": "replay3do-media 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-media@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-media@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-media/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-media",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-media/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     },
     {
-      "key": "LIC024:replay3do-test@0.1.0-alpha.1",
+      "key": "dependencies:LIC024:sha256:bbbd1b95ca24b5c5ad0cfcaa732652bed526aec2c6614cba08289acc8fb1b965",
+      "report": "dependencies",
       "id": "LIC024",
+      "fingerprint": "sha256:bbbd1b95ca24b5c5ad0cfcaa732652bed526aec2c6614cba08289acc8fb1b965",
       "severity": "MEDIUM",
       "disposition": "FOLLOW_UP",
       "subject": "replay3do-test@0.1.0-alpha.1",
       "message": "replay3do-test 0.1.0-alpha.1 declares neither license nor license-file",
+      "detected": "replay3do-test@0.1.0-alpha.1",
+      "location": {},
+      "evidence": [
+        "package:replay3do-test@0.1.0-alpha.1",
+        "origin:path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-test/Cargo.toml",
+        "license-expression:none"
+      ],
+      "package": {
+        "name": "replay3do-test",
+        "origin": "path:/home/loach/orca/workspaces/RePlay3DO/r19-d/crates/replay3do-test/Cargo.toml",
+        "version": "0.1.0-alpha.1"
+      },
+      "license_expression": "none",
       "reason": "Triage pending",
       "approval": "pending"
     }
