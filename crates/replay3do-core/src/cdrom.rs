@@ -718,7 +718,10 @@ impl Cdrom {
     /// silent success. Retriggering after the next sector is ready continues
     /// the transfer.
     pub fn has_data(&self) -> bool {
-        self.data_available()
+        // Physical availability for DMA/backpressure: unlike the POLL_DATA
+        // view it does not depend on the last command being READ, but it does
+        // respect the pacing clock.
+        !self.out.is_empty() || (self.pending_sectors > 0 && self.clock >= self.next_sector_cycle)
     }
 
     /// Advance the CD clock by `cycles` CPU cycles.
@@ -1002,8 +1005,17 @@ impl Cdrom {
                 // polls POLL_DATA; a read in between returns an empty FIFO.
                 return 0;
             }
+            if self.next_sector_cycle == 0 {
+                // Restored state: the phase is not saved, start it now.
+                self.next_sector_cycle = self.clock;
+            }
             self.fetch_sector(media);
-            self.next_sector_cycle = self.next_sector_cycle.saturating_add(SECTOR_CYCLES_2X);
+            // Do not bank credit while the guest was idle: the next sector is
+            // at least one period after the sector just delivered.
+            self.next_sector_cycle = self
+                .next_sector_cycle
+                .saturating_add(SECTOR_CYCLES_2X)
+                .max(self.clock);
             return self.out.pop_front().unwrap_or(0) as u32;
         }
         0
@@ -1969,6 +1981,51 @@ mod tests {
         assert_eq!(toc[1] & DRIVE_STATUS_ERROR, DRIVE_STATUS_ERROR);
         assert_eq!(toc[1] & DRIVE_STATUS_READY, 0);
         assert_eq!(toc[1] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP), 0);
+    }
+
+    #[test]
+    fn idle_time_does_not_bank_sector_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 100));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 4]);
+        // Idle for four sector periods: still only one sector may be taken
+        // before the next period, so a zero-time DMA cannot consume a burst.
+        cd.tick(SECTOR_CYCLES_2X as u32 * 4);
+        for _ in 0..2048 {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        assert_eq!(cd.pending_sectors, 3);
+        assert!(!cd.has_data(), "no credit was banked while idle");
+        cd.tick(SECTOR_CYCLES_2X as u32);
+        assert!(cd.has_data());
+    }
+
+    #[test]
+    fn data_window_and_physical_availability_differ_after_a_non_read_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 20));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x10, 0, 2, 0x12, 0, 0, 2]);
+        for _ in 0..2048 {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        cd.tick(SECTOR_CYCLES_2X as u32);
+        // A query does not stop the already-accepted transfer.
+        send(&mut cd, &mut media, [0x00, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            cd.has_data(),
+            "the pending sector is still physically there"
+        );
+        assert_eq!(
+            cd.read(0x540, &mut media) & POLL_DATA,
+            0,
+            "the poll view no longer reports data for a non-READ command"
+        );
+        for _ in 0..2048 {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        assert!(!cd.has_data());
     }
 
     #[test]

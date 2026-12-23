@@ -1,6 +1,6 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 23 B)
+Updated: 2026-12-23 (round 22 C checkpoint replayed on the round-23 B base)
 
 ## Round 22 C hardware checkpoint
 
@@ -15,7 +15,8 @@ Branch `mao2009/r22-c-hardware`, started from the common integration base #14 `e
 | AudioFIQ | DSP INT write (0x3EE) -> CLIO INT0 bit 11, one request at a time. |
 | Performance | Controlled 600-frame runs (same host/BIOS/disc/release/no-audio): `8fd6bde` 356-378 fps, `e81642b` 158-161 fps, this branch 169-174 fps. The 2.1-2.3x regression is in the merged A/B/D analysis path, not CD pacing. `perf` is blocked by `perf_event_paranoid`; debugger-inactivity and frame-boundary micro-optimizations were measured, did not recover the time, and were discarded. RSS 10.0-10.8 MB. |
 | Operator | No progress: the Operamath entry runs, SWI `0x10025` still completes via a task switch, `0xD13D1014` remains. No game boot claim. |
-| Tests | `cargo test --workspace`: 521 passed, 0 failed. |
+| Tests | `cargo test --workspace`: 525 passed, 0 failed. |
+| Independent review | Delta `e81642b..e32c605`: MERGE_BLOCKER 0, P2 x5. Fixed after review: `has_data` keeps physical semantics while the poll view stays READ-only; pacing no longer banks credit after idle; AudioFIQ mask/coalescing/zero-write tests were added. Unverified: the reference's zero-write semantics (reference source not in the worktree) and the DSP-program store path. |
 | Status | Condition D `PARTIAL / CHECKPOINT`; no external blocker. |
 
 

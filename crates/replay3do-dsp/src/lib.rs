@@ -967,6 +967,22 @@ mod tests {
     }
 
     #[test]
+    fn dsp_int_writes_coalesce_and_zero_still_requests() {
+        let mut dsp = Dsp::new();
+        dsp.dsp_write(REG_DSP_INT, 0);
+        assert_eq!(dsp.int, 0);
+        assert!(
+            dsp.audio_fiq,
+            "a zero write still requests, like the reference"
+        );
+        // The flag is a latch: later writes before CLIO consumes it coalesce.
+        dsp.dsp_write(REG_DSP_INT, 1);
+        dsp.dsp_write(REG_DSP_INT, 2);
+        assert_eq!(dsp.int, 2);
+        assert!(dsp.audio_fiq);
+    }
+
+    #[test]
     fn dac_registers_are_dsp_side_registers_not_arm_window_memory() {
         let mut dsp = Dsp::new();
         // The ARM memory window is plain data memory: it must not latch the

@@ -880,6 +880,19 @@ mod tests {
     }
 
     #[test]
+    fn audio_fiq_request_latches_while_masked() {
+        let mut c = Clio::new();
+        c.dsp.audio_fiq = true;
+        c.tick(1);
+        assert_eq!(c.peek_raw(REG_INT0_PENDING) & INT_AUDIO, INT_AUDIO);
+        assert!(!c.fiq_line(), "the source is latched but masked");
+        c.poke(REG_INT0_MASK, INT_AUDIO);
+        assert!(c.fiq_line(), "unmasking delivers the latched request");
+        c.poke(REG_INT0_CLEAR, INT_AUDIO);
+        assert!(!c.fiq_line());
+    }
+
+    #[test]
     fn dma_enable_ors_and_clear_register_clears() {
         let mut c = Clio::new();
         c.poke(REG_DMA_ENABLE, 0x4000_0000);
