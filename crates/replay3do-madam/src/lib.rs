@@ -405,13 +405,36 @@ impl Default for Madam {
     }
 }
 
+/// Hardware MSYSBITS encoding: VRAM size at bit 0, DRAM size fields at
+/// bits 3 and 5, plus the fixed RED base bit 0x20.
+fn sysbits_for(dram_mb: u32, vram_mb: u32) -> u32 {
+    let vram = match vram_mb {
+        2 => 2,
+        0 => 0,
+        _ => 1,
+    };
+    let (set0, set1) = match dram_mb {
+        0 | 1 => (0, 0),
+        2 => (1, 1),
+        4 => (2, 0),
+        8 => (2, 2),
+        14 => (0, 4),
+        16 => (0, 4),
+        _ => (1, 1),
+    };
+    0x20 | vram | (set0 << 5) | (set1 << 3)
+}
+
 impl Madam {
     pub fn new() -> Self {
         let mut regs = vec![0u32; MADAM_REGISTER_COUNT];
         regs[(REG_ID / 4) as usize] = MADAM_ID_GREEN_HARDWARE;
-        // Memory configuration: high nibble DRAM MiB, low nibble VRAM MiB.
-        // The boot ROM derives its stack pointer from these bits.
-        regs[(REG_MSYSBITS / 4) as usize] = (2 << 4) | 1;
+        // Memory configuration bits use the hardware encoding: a VRAM size
+        // field at bit 0 and two DRAM size fields at bits 3 and 5.  A boot
+        // ROM decodes them as
+        //   ((1 << ((v >> 4) & 6)) >> 2) + ((1 << ((v >> 2) & 6)) >> 2)
+        // in MiB, so 2 MiB DRAM + 1 MiB VRAM is 0x29, not a plain nibble pair.
+        regs[(REG_MSYSBITS / 4) as usize] = sysbits_for(2, 1);
         Self {
             regs,
             plut: vec![0; PLUT_ENTRIES],
@@ -428,9 +451,9 @@ impl Madam {
         }
     }
 
-    /// Set the memory-size bits reported in `MSYSBITS`.
+    /// Set the memory-size bits reported in `MSYSBITS` (hardware encoding).
     pub fn set_memory_config(&mut self, dram_mb: u32, vram_mb: u32) {
-        self.regs[(REG_MSYSBITS / 4) as usize] = ((dram_mb & 0xF) << 4) | (vram_mb & 0xF);
+        self.regs[(REG_MSYSBITS / 4) as usize] = sysbits_for(dram_mb, vram_mb);
     }
 
     pub fn reset(&mut self) {
@@ -1826,7 +1849,7 @@ mod tests {
         m.poke(REG_MCTL, 0x1234_5678);
         assert_eq!(m.peek(REG_MCTL), 0x1234_5678);
         // 2 MiB DRAM + 1 MiB VRAM.
-        assert_eq!(m.peek(REG_MSYSBITS), 0x21);
+        assert_eq!(m.peek(REG_MSYSBITS), 0x29);
     }
 
     #[test]
@@ -1849,7 +1872,7 @@ mod tests {
     fn memory_size_bits_survive_reset() {
         let mut m = Madam::new();
         m.reset();
-        assert_eq!(m.peek(REG_MSYSBITS), 0x21);
+        assert_eq!(m.peek(REG_MSYSBITS), 0x29);
     }
 
     /// Configure MADAM so the VDL walker and bitmap DMA run.

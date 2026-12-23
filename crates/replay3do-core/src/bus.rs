@@ -252,7 +252,16 @@ impl DeviceBus {
     fn madam_write(&mut self, off: u32, value: u32) {
         let off = off & !3;
         match off {
-            replay3do_madam::REG_ID | replay3do_madam::REG_MSYSBITS => {}
+            // The MADAM ID register is read-only.  A write is the reference's
+            // debug character channel (kprint), so capture the byte instead of
+            // storing it.
+            replay3do_madam::REG_ID => {
+                self.diag_out.push(value as u8);
+                if self.diag_out.len() > 4096 {
+                    self.diag_out.remove(0);
+                }
+            }
+            replay3do_madam::REG_MSYSBITS => {}
             _ => {
                 self.madam.poke(off, value);
                 if off == REG_SPRSTRT {

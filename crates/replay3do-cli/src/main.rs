@@ -474,6 +474,7 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         "xbus_dmas": perf.xbus_dmas,
         "registers": machine.registers(),
         "logs": machine.logs.iter().rev().take(10).collect::<Vec<_>>(),
+        "diag": String::from_utf8_lossy(&machine.bus.diag_out),
     });
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
