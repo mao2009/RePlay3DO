@@ -1647,7 +1647,11 @@ mod tests {
         assert_eq!(cd.request_id, 2);
         assert_eq!(cd.accepted_id, 2);
         assert_eq!(cd.read_id, 1, "the active READ keeps its identity");
-        while cd.has_data() {
+        // Two sectors: the first is immediate, the second is paced.
+        for n in 0..(2 * 2048) {
+            if n == 2048 {
+                cd.tick(SECTOR_CYCLES_2X as u32);
+            }
             let _ = cd.read_data_byte(&mut media);
         }
         let events = cd.take_events();
