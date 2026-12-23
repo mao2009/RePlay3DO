@@ -9,22 +9,32 @@ Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 
 ## Round 14 results
 
-Documentation and audit round at HEAD `a93a109`; no source change.
+Round 14 ran large parallel development at HEAD `6e5ee23` on
+`mao2009/bullhead` (Draft PR #1).
 
 | Item | Result |
 |---|---|
-| License audit re-verification | `docs/license-audit.md` §16.6 added: open provenance items re-checked against the code at `a93a109` |
-| Stale READ_ID text | Corrected: §16.1 said `0x83` was unsupported; `cdrom.rs` now implements it with the reference-observed persona |
-| Stale locations | `SHIFT_TABLE`, CLIP constants, CLIO CSTAT, ROM fetch cost and MADAM line table paths/lines recorded at HEAD |
-| License state | No LICENSE file and no `license` field in any of the 11 crates; still an Owner decision |
-| Dependency inventory | No dependency incompatible with MIT distribution (closest: `r-efi` with MIT elected) |
-| Contribution rules | `CONTRIBUTING.md` and `DCO` (Developer Certificate of Origin 1.1) added |
-| MIT verdict | Unchanged: `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; MIT eligibility is not resolved |
+| XBUS device gating | The CD-ROM answers only for XBUS device 0; device `0x0F` is the controller with its own poll/status/READ_ID path; other devices are absent. Before this the OS device table held 14 phantom drives (the reference holds only device 0). |
+| R-01 / R-02 | One documented CD status-byte rule; `0x82`/`0x00` replay the last command status; explicit media presence; media-change raise/clear unified. |
+| R-03 | Per-CEL work budget covers perspective texels and scanline rows, not only drawn pixels. |
+| R-05 | `d-a.out` / `pd-diag.out` run logs removed and ignored. |
+| R-06 | DSP registers decode only in the low 1 KiB window; semaphore handshake modelled. |
+| R-07 | CD sub-word byte lanes; width-independent XBUS DMA trigger; short DMA no longer padded with zeros and no longer claims completion. |
+| Security | Save-state media paths confined to the allowed root; MCP memory-tool address truncation rejected; ZMD MODE1/2048 sector shift fixed; CEL denial-of-service bounded. |
+| CPU | ARMv3 halfword-store encodings trap as undefined; spec-derived differential and semantics tests. |
+| MADAM/VDL | Colors-only control word, 5-bit palette window, background channel truncation, CCoB video-memory bound. |
+| Libretro | Clamped video dimensions, negotiated pixel format, joypad mapping, audio remainder, FFI guards. |
+| License | `CONTRIBUTING.md` + `DCO` added; provenance ledger updated. No LICENSE file and no `license` field remains an Owner decision; verdict unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`. |
+| Tests | `cargo test --workspace`: 351 passed, 0 failed. |
+| Frontend | RetroArch 1.22.2 loads the release core and runs 1200 frames of Psychic Detective Disc 1 (exit 0, non-black output). |
+| Independent review | 0 MERGE_BLOCKER; 3 MEDIUM and 5 MINOR findings, MEDIUMs fixed with tests. |
 
-Still open: DSP shifter/ALU/CLIP/feedback, CLIO CSTAT composition, ROM fetch
-cost, MADAM line table, CD fixed responses and READ_ID persona provenance,
-the AI-assisted provenance limitation, the FreeDO/Opera knowledge-clause legal
-review, and the Owner's license decision.
+Boot status: the OS boots, shows the disc banner, reads 137 sectors of the
+in-disc OS and then stops. The reference at the same point continues with
+`0x02/0x8B/0x8C/0x8D/0x85/0x09` and streams the game in 24-sector reads;
+RePlay3DO instead repeats `READ_ID`/last-status polls and never loads
+`LaunchMe`. The next blocker is the OS wait on XBUS device-1 status after the
+OS image load.
 
 ## Round 10 results
 
