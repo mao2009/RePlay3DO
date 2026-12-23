@@ -390,6 +390,10 @@ impl Debugger {
         self.sequence = 0;
         self.events_emitted = 0;
         self.events_dropped = 0;
+        // The CPU event log is drained even while tracing is off, so frames
+        // from before this session may be pending. A new session must not
+        // pair them with its returns.
+        self.swi_stack.clear();
     }
 
     pub fn stop_event_trace(&mut self) {
@@ -1300,58 +1304,44 @@ impl Debugger {
                         pc_before,
                     );
                     if from_mode == Mode::Supervisor {
-                        match self.swi_stack.last() {
-                            Some(swi) if swi.caller_mode == to_mode && swi.return_pc == pc => {
+                        let top_matches = self
+                            .swi_stack
+                            .last()
+                            .is_some_and(|f| f.caller_mode == to_mode && f.return_pc == pc);
+                        if top_matches {
+                            let swi = self.swi_stack.pop().unwrap();
+                            self.emit(
+                                EventKind::SwiReturn {
+                                    id: swi.id,
+                                    number: swi.number,
+                                    value: cpu.r[0],
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
+                        } else if let Some(index) = self
+                            .swi_stack
+                            .iter()
+                            .rposition(|f| f.caller_mode == to_mode && f.return_pc == pc)
+                        {
+                            // The kernel can switch tasks inside a SWI, so a
+                            // return may belong to an older frame. Frames above
+                            // it did not return in order and are discarded with
+                            // their classification instead of being paired.
+                            while self.swi_stack.len() > index + 1 {
                                 let swi = self.swi_stack.pop().unwrap();
-                                self.emit(
-                                    EventKind::SwiReturn {
-                                        id: swi.id,
-                                        number: swi.number,
-                                        value: cpu.r[0],
-                                    },
-                                    cpu,
-                                    frame,
-                                    bios_crc32,
-                                    media,
-                                    pc,
-                                );
-                            }
-                            Some(_swi) => {
-                                // Supervisor is shared by the SWI handler,
-                                // nested handlers, task switches and other
-                                // kernel returns. A mode or PC mismatch is
-                                // reported, never silently paired.
                                 self.swi_returns_ambiguous += 1;
                                 self.swi_frames_discarded += 1;
-                                let swi = self.swi_stack.pop().unwrap();
-                                // Classify before discarding: a return to the
-                                // SWI instruction is a retry, a different
-                                // mode is a context switch, anything else is
-                                // a mismatched return.
-                                let class = if pc == swi.call_pc {
-                                    "retry"
-                                } else if to_mode != swi.caller_mode {
-                                    "context_switch"
-                                } else {
-                                    "mismatched_return"
-                                };
                                 self.emit(
                                     EventKind::SwiDiscarded {
                                         id: swi.id,
                                         number: swi.number,
                                         reason: format!(
-                                            "{class}: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
-                                            swi.id,
-                                            swi.depth,
-                                            swi.number,
-                                            swi.lr,
-                                            swi.cpsr,
-                                            swi.spsr,
-                                            swi.caller_mode.name(),
-                                            swi.return_pc,
-                                            to_mode.name(),
-                                            pc,
-                                            spsr
+                                            "out_of_order: frame {} depth {} number {:x} lr {:08x}; a later frame returned at pc {:08x}",
+                                            swi.id, swi.depth, swi.number, swi.lr, pc
                                         ),
                                     },
                                     cpu,
@@ -1361,9 +1351,65 @@ impl Debugger {
                                     pc,
                                 );
                             }
-                            None => {
-                                self.swi_returns_unmatched += 1;
-                            }
+                            let swi = self.swi_stack.pop().unwrap();
+                            self.emit(
+                                EventKind::SwiReturn {
+                                    id: swi.id,
+                                    number: swi.number,
+                                    value: cpu.r[0],
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
+                        } else if let Some(swi) = self.swi_stack.last().cloned() {
+                            // Supervisor is shared by the SWI handler, nested
+                            // handlers, task switches and other kernel
+                            // returns. A mode or PC mismatch is reported,
+                            // never silently paired.
+                            self.swi_returns_ambiguous += 1;
+                            self.swi_frames_discarded += 1;
+                            self.swi_stack.pop();
+                            // Classify before discarding: a return to the SWI
+                            // instruction is a retry, a different mode is a
+                            // context switch, anything else is a mismatched
+                            // return.
+                            let class = if pc == swi.call_pc {
+                                "retry"
+                            } else if to_mode != swi.caller_mode {
+                                "context_switch"
+                            } else {
+                                "mismatched_return"
+                            };
+                            self.emit(
+                                EventKind::SwiDiscarded {
+                                    id: swi.id,
+                                    number: swi.number,
+                                    reason: format!(
+                                        "{class}: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
+                                        swi.id,
+                                        swi.depth,
+                                        swi.number,
+                                        swi.lr,
+                                        swi.cpsr,
+                                        swi.spsr,
+                                        swi.caller_mode.name(),
+                                        swi.return_pc,
+                                        to_mode.name(),
+                                        pc,
+                                        spsr
+                                    ),
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
+                        } else {
+                            self.swi_returns_unmatched += 1;
                         }
                     }
                 }
@@ -2308,6 +2354,108 @@ mod tests {
         write_aif(&mut bus, base, 0x200, base + 0x40);
         scan(&mut debugger, &mut bus, base, 0x10_0000);
         assert_eq!(debugger.modules.len(), 1);
+    }
+
+    #[test]
+    fn a_new_trace_session_drops_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        // The machine drains CPU events even while tracing is off, so a SWI
+        // frame can be pending before the session starts.
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, vec!["exception_return"]);
+        assert!(debugger.swi_stack.is_empty());
+    }
+
+    #[test]
+    fn swi_return_is_not_paired_across_a_task_switch() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        let events = vec![
+            CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            },
+            // Another task resumes from the supervisor: not this SWI's return.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x200,
+                spsr: 0x10,
+            },
+            // The original task finally returns to the instruction after its SWI.
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            },
+        ];
+        debugger.handle_cpu_events(&events, &bus, &cpu, 0, 0, &None, 0x100);
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        // Integration decision (round 21): lane B's model deliberately
+        // discards a supervisor return that does not match the top frame,
+        // rather than keeping the frame for a possible later return as lane
+        // A's first patch did. The wrong SWI is therefore never paired, but
+        // the original task's later return is unmatched. Lane A's
+        // return-address search is kept for an older frame that does match.
+        assert_eq!(
+            names,
+            vec![
+                "swi_call",
+                "exception_return",
+                "swi_discarded",
+                "exception_return"
+            ]
+        );
+        match &debugger.trace.iter().nth(2).unwrap().kind {
+            EventKind::SwiDiscarded { number, .. } => assert_eq!(*number, 0x42),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(debugger.swi_returns_ambiguous, 1);
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        assert_eq!(debugger.swi_returns_unmatched, 1);
+        assert!(debugger.swi_stack.is_empty());
     }
 
     #[test]
