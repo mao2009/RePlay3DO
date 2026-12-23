@@ -210,6 +210,10 @@ struct SwiFrame {
     /// Return address of the SWI (`LR_svc` on entry). A supervisor exception
     /// return restores exactly this PC when the SWI completes; a return to any
     /// other PC is a task/context switch and does not complete this SWI.
+    ///
+    /// Limitation: two tasks running the same code have the same return
+    /// address, so if they return out of order the frames are paired
+    /// LIFO-wrong. The frame carries no task identity.
     return_pc: u32,
 }
 
@@ -284,6 +288,10 @@ impl Debugger {
         self.sequence = 0;
         self.events_emitted = 0;
         self.events_dropped = 0;
+        // The CPU event log is drained even while tracing is off, so frames
+        // from before this session may be pending. A new session must not
+        // pair them with its returns.
+        self.swi_stack.clear();
     }
 
     pub fn stop_event_trace(&mut self) {
@@ -1180,6 +1188,50 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_new_trace_session_drops_pending_swi_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        // The machine drains CPU events even while tracing is off, so a SWI
+        // frame can be pending before the session starts.
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x10,
+                swi_number: Some(0x42),
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.handle_cpu_events(
+            &[CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 0x104,
+                spsr: 0x10,
+            }],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, vec!["exception_return"]);
+        assert!(debugger.swi_stack.is_empty());
     }
 
     #[test]
