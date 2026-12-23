@@ -2,6 +2,80 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 21 B
+
+### Fixed
+
+* Stepping no longer skips breakpoints, module detection or value watches;
+  the starting breakpoint is ignored once and the step budget survives other
+  stops.
+* A mid-frame debugger stop keeps the frame budget, so resuming is
+  deterministic and no frame is counted twice or lost.
+* `TraceBuffer::drain` keeps the retained-byte accounting consistent.
+* Module regions are replaced, unloaded and invalidated on reset/state
+  restore; scanned and verified modules are distinguished.
+* Instruction traces never pair a stale instruction word with a new PC after
+  an exception delivery.
+* File disassembly/AIF parsing read only the requested range, and file offset
+  is separate from load address.
+
+### Added
+
+* Device-level CD/XBUS semantic events with request ids (`cd_trace`).
+* `module_unload` events, instruction-record byte budget, SWI discard
+  classification.
+
+## [Unreleased] - Round 20 B
+
+### Fixed
+
+* Differential comparison now returns typed errors for I/O failures, invalid
+  UTF-8 and over-long lines instead of treating them as EOF.
+* SWI call/return pairing requires the caller mode and return address to
+  match; ambiguous returns and reset-abandoned frames are reported, not
+  force-paired.
+* AIF detection no longer misses modules whose entry point lies outside the
+  declared image size (operamath), and rejects wrapping, truncated,
+  overlapping or duplicate headers.
+* Disassembly validates the whole requested range (alignment, overflow,
+  address-space limit, count) and never touches device state.
+
+### Added
+
+* Typed canonical values (integer, float, string, boolean, null, array,
+  object) and strict/partial/uncomparable match classification.
+* Retained-byte memory budget, per-event size cap and registration caps.
+* Reset, disc, NVRAM, CD status, XBUS select, SWI discard and write-trace
+  events.
+* `--write-trace`, `--value-register`, `--value-registers-only`,
+  `--dump-addr`, and MCP `debugger_run_until`.
+
+## [Unreleased] - Round 19 B
+
+### Added
+
+* `replay3do-trace`, a reusable analysis crate: rich trace event model,
+  bounded ring buffers and filters, instruction-trace normalization for 5DO
+  and RePlay3DO, ARMv3 disassembler, AIF header parser, streaming differential
+  comparison and the BiosDevKit Trace Event v1 projection.
+* CPU event log for exception entry/return, SWI numbers and mode changes
+  (bounded, off by default for standalone CPU users).
+* Machine debugger: structured event tracing (SWI call/return pairing,
+  IRQ/FIQ with CLIO cause, MMIO, DMA, CD commands, module load/entry), PC
+  breakpoints with conditions, memory watchpoints, value watches, bounded
+  stepping, banked register view, memory map and exception stops.
+* CLI: `trace`, `trace-diff`, `disasm`, `aif` commands and extended `debug`
+  options.
+* MCP: `debugger_*` tools for pause/resume/step, breakpoints, watchpoints,
+  registers, memory map, disassembly, trace start/stop/query and event
+  retrieval.
+* `docs/debugging.md` and `docs/trace-api.md`.
+
+### Fixed
+
+* `run_frames` over MCP stops when the debugger pauses the machine instead of
+  counting frames that never executed.
+
 ## [Unreleased] - Round 17
 
 ### Fixed

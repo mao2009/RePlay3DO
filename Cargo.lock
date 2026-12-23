@@ -836,6 +836,7 @@ dependencies = [
  "clap",
  "replay3do-core",
  "replay3do-mcp",
+ "replay3do-trace",
  "serde_json",
 ]
 
@@ -858,6 +859,7 @@ dependencies = [
  "replay3do-dsp",
  "replay3do-madam",
  "replay3do-media",
+ "replay3do-trace",
  "serde",
  "tempfile",
  "thiserror",
@@ -906,6 +908,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
  "replay3do-core",
+ "replay3do-trace",
  "serde",
  "serde_json",
 ]
@@ -926,6 +929,14 @@ dependencies = [
  "replay3do-core",
  "replay3do-media",
  "tempfile",
+]
+
+[[package]]
+name = "replay3do-trace"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
