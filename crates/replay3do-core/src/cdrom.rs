@@ -57,12 +57,13 @@
 //!   media change or a reset. It does not overwrite the stored status.
 //! * `0x00` is the legacy two-byte form of that query (`0x82`, status).
 //!
-//! Fixed identity payloads (READ_ID and the disc/TOC/session responses) keep
-//! their observed payload bytes; only their trailing status byte is live.
+//! The disc-info (`0x8B`) and TOC (`0x8C`) payloads are computed from the
+//! inserted disc's TOC (see [`lba_to_msf`] and the handlers); their trailing
+//! status byte is live as well.
 //!
-//! # Provenance of the fixed responses
+//! # Provenance of the remaining fixed responses
 //!
-//! The response payloads for `0x82`, `0x83`, `0x8B`, `0x8C` and `0x8D` are
+//! The response payloads for `0x82`, `0x83` and `0x8D` are
 //! observed-reference-derived: they were captured from the reference drive
 //! implementation, not from hardware documentation, and this repository holds
 //! no independent evidence for the individual bytes. They are therefore
@@ -78,7 +79,7 @@
 
 use std::collections::VecDeque;
 
-use replay3do_media::MediaManager;
+use replay3do_media::{MediaManager, TrackKind};
 use serde::{Deserialize, Serialize};
 
 pub const SECTOR_SIZE: u32 = 2048;
@@ -1110,40 +1111,72 @@ impl Cdrom {
                 self.push_response(&response);
             }
             0x8B => {
-                // READ_DISC_INFO.
-                // Provenance: observed reference response, no independent
-                // evidence for the individual bytes.
+                // READ_DISC_INFO: `[opcode, disc_id, first_track,
+                // last_track, total MSF, status]`.
+                //
+                // Derived from the inserted disc's TOC rather than from a
+                // captured response: the total MSF is the TOC lead-out in
+                // absolute MSF (the lead-out LBA plus the 150-frame
+                // two-second lead-in), and the track bytes are the TOC's
+                // first and last track numbers. The disc-id byte has no
+                // source in the TOC and stays 0 (the value measured on every
+                // reference disc). With no disc there is no geometry to
+                // report, so those fields are 0.
                 self.command_name = "READ_DISC_INFO".into();
-                // Observed persona payload (disc id, tracks, total MSF); the
-                // trailing status is live.
+                let (disc_id, first, last, total) = match media.toc() {
+                    Some(toc) if !toc.tracks.is_empty() => {
+                        let first = toc.tracks.first().map(|t| t.number).unwrap_or(1);
+                        let last = toc.tracks.last().map(|t| t.number).unwrap_or(first);
+                        (0, first, last, lba_to_msf(toc.leadout_lba))
+                    }
+                    _ => (0, 0, 0, [0, 0, 0]),
+                };
                 self.push_response(&[
                     0x8B,
-                    0x00,
-                    0x01,
-                    0x01,
-                    0x47,
-                    0x0C,
-                    0x34,
+                    disc_id,
+                    first,
+                    last,
+                    total[0],
+                    total[1],
+                    total[2],
                     self.drive_status(),
                 ]);
             }
             0x8C => {
-                // READ_TOC.
-                // Provenance: observed reference response, no independent
-                // evidence for the individual bytes.
+                // READ_TOC: the eight-byte TOC entry of the first track
+                // (`res0, CDCTL, track, res1, MSF, res2`) followed by the
+                // live status byte.
+                //
+                // Derived from the inserted disc's TOC. CDCTL is the Q
+                // sub-channel control/ADR byte: ADR 1 in the high nibble,
+                // plus the data-track bit for data tracks. Start MSF is the
+                // track's start LBA in absolute MSF. Pre-emphasis and copy
+                // control bits are not modelled (no source in the TOC), so
+                // an audio track reports the plain audio control byte.
                 self.command_name = "READ_TOC".into();
-                self.push_response(&[
-                    0x8C,
-                    0x00,
-                    0x14,
-                    0x01,
-                    0x00,
-                    0x00,
-                    0x02,
-                    0x00,
-                    0x00,
-                    self.drive_status(),
-                ]);
+                let entry = media.toc().and_then(|toc| toc.tracks.first().cloned());
+                let mut response = [0x8C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                if let Some(track) = entry {
+                    let control = match track.kind {
+                        TrackKind::Data => 0x14,
+                        TrackKind::Audio => 0x10,
+                    };
+                    let start = lba_to_msf(track.start_lba);
+                    response = [
+                        0x8C,
+                        0,
+                        control,
+                        track.number,
+                        0,
+                        start[0],
+                        start[1],
+                        start[2],
+                        0,
+                        0,
+                    ];
+                }
+                response[response.len() - 1] = self.drive_status();
+                self.push_response(&response);
             }
             0x8D => {
                 // READ_SESSION_INFO.
@@ -1309,6 +1342,27 @@ pub fn msf_to_lba(minutes: u8, seconds: u8, frames: u8) -> u32 {
     absolute.saturating_sub(150)
 }
 
+/// Absolute MSF address of an LBA: `[minutes, seconds, frames]`.
+///
+/// This is the inverse of [`msf_to_lba`]: CD addresses count from the start of
+/// the two-second (150-frame) lead-in, so the absolute frame count is
+/// `lba + 150`. The drive reports disc and track addresses in this space (the
+/// reference's `disc_data` stores `msf_total = leadout + 150` and
+/// `msf_current = current_sector + 150`, verified against its runtime save
+/// states).
+///
+/// A CD address is at most 99:59:74; larger inputs (a corrupt or oversized
+/// image) saturate there instead of wrapping the one-byte fields.
+pub fn lba_to_msf(lba: u32) -> [u8; 3] {
+    let absolute = lba.saturating_add(150);
+    let minutes = absolute / (60 * 75);
+    let rest = absolute % (60 * 75);
+    if minutes > 99 {
+        return [99, 59, 74];
+    }
+    [minutes as u8, (rest / 75) as u8, (rest % 75) as u8]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1319,13 +1373,19 @@ mod tests {
     use std::io::Write;
 
     fn iso(dir: &std::path::Path) -> std::path::PathBuf {
-        let path = dir.join("disc.iso");
-        let mut data = vec![0u8; 2048 * 20];
+        iso_sized(dir, 20)
+    }
+
+    /// ISO image with `sectors` 2048-byte sectors, used to exercise responses
+    /// that depend on the disc geometry.
+    fn iso_sized(dir: &std::path::Path, sectors: u32) -> std::path::PathBuf {
+        let path = dir.join(format!("disc-{sectors}.iso"));
+        let mut data = vec![0u8; 2048 * sectors as usize];
         let pvd = &mut data[16 * 2048..17 * 2048];
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[40..44].copy_from_slice(b"TEST");
-        pvd[80..84].copy_from_slice(&20u32.to_le_bytes());
+        pvd[80..84].copy_from_slice(&sectors.to_le_bytes());
         for (i, b) in data[18 * 2048..19 * 2048].iter_mut().enumerate() {
             *b = (i & 0xFF) as u8;
         }
@@ -1391,11 +1451,92 @@ mod tests {
         let response: Vec<u8> = (0..cd.queued_status())
             .map(|_| cd.read_status_byte() as u8)
             .collect();
+        // A 20-sector image: absolute MSF of the lead-out is LBA 20 + 150 =
+        // 00:02:20.
+        assert_eq!(response, vec![0x8B, 0, 1, 1, 0, 2, 0x14, RESPONSE_END]);
+        assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn disc_info_follows_the_inserted_media_geometry() {
+        // The payload is the disc's own TOC geometry, so two different image
+        // sizes must produce two different responses (the old fixed value
+        // could not). LBA 100 + 150 = 250 frames = 00:03:25.
+        for (sectors, expected) in [
+            (20u32, [0x8B, 0, 1, 1, 0, 2, 0x14]),
+            (100, [0x8B, 0, 1, 1, 0, 3, 25]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut media = media(&iso_sized(dir.path(), sectors));
+            let mut cd = Cdrom::new();
+            send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+            let response: Vec<u8> = (0..cd.queued_status())
+                .map(|_| cd.read_status_byte() as u8)
+                .collect();
+            let mut expected = expected.to_vec();
+            expected.push(RESPONSE_END);
+            assert_eq!(response, expected, "{sectors}-sector image");
+        }
+    }
+
+    #[test]
+    fn toc_response_is_the_first_track_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 100));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        // res0, CDCTL (ADR 1 | data track), track 1, res1, start MSF 00:02:00,
+        // res2, status. The start MSF is track 1's LBA 0 + 150 frames.
+        let response: Vec<u8> = (0..cd.queued_status())
+            .map(|_| cd.read_status_byte() as u8)
+            .collect();
         assert_eq!(
             response,
-            vec![0x8B, 0, 1, 1, 0x47, 0x0C, 0x34, RESPONSE_END]
+            vec![0x8C, 0, 0x14, 1, 0, 0, 2, 0, 0, RESPONSE_END]
         );
-        assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn disc_info_and_toc_without_a_disc_report_no_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let info = drain_status(&mut cd);
+        assert_eq!(&info[..7], &[0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            info[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no disc geometry is reported"
+        );
+        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        let toc = drain_status(&mut cd);
+        assert_eq!(&toc[..9], &[0x8C, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            toc[9] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no TOC entry is reported"
+        );
+    }
+
+    #[test]
+    fn absolute_msf_matches_the_confirmed_disc_geometry() {
+        // TOC lead-outs measured from the reference disc_data in its runtime
+        // save states (Psychic Detective discs 1-3, leadout LBA): the disc
+        // info MSF is the absolute address, so these are the exact bytes the
+        // drive returns for those discs.
+        assert_eq!(lba_to_msf(320302), [0x47, 0x0C, 0x34]);
+        assert_eq!(lba_to_msf(307502), [68, 22, 2]);
+        assert_eq!(lba_to_msf(317742), [70, 38, 42]);
+        // Inverse of the read-command address conversion on round numbers.
+        for lba in [0u32, 1, 74, 75, 149, 150, 227, 320302] {
+            let [m, s, f] = lba_to_msf(lba);
+            assert_eq!(msf_to_lba(m, s, f), lba);
+        }
+        // A CD address saturates at 99:59:74 rather than wrapping a byte.
+        assert_eq!(lba_to_msf(u32::MAX), [99, 59, 74]);
     }
 
     #[test]

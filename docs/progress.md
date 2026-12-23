@@ -104,6 +104,21 @@ Round 20 A starts from `2057d27` (round 19 B integrated; common base
 | R19A-06 (evidence) | See `docs/evidence-manifest.md` (source commit, BIOS/disc/binary hashes, commands, artifact hashes, reproduction). No BIOS, ROM or RAM dump is added to the repository. |
 | R19A-07/08 (documentation) | `Current phase` is updated and the old KI-035 statements are explicitly superseded in `KNOWN_ISSUES.md`; the historical round text is kept for the record. |
 
+## Round 19 C results (provenance reimplementation)
+
+Round 19 C starts from `5ad981a` on `mao2009/r19-c-provenance`. This is the
+first round since round 15 to replace product code for a provenance item.
+
+| Item | Result |
+|---|---|
+| CD `0x8B` disc info | The fixed `[0,1,1,0x47,0x0C,0x34]` payload is replaced by values from the inserted disc's TOC: first/last track and lead-out in absolute MSF (`lba_to_msf`, LBA + 150). The old MSF was exactly Psychic Detective Disc 1's lead-out, not a drive constant. |
+| CD `0x8C` TOC | The fixed track-1 entry is replaced by the first TOC entry from the media: `CDCTL` (0x14 data / 0x10 audio), track number and start MSF. |
+| Evidence | The reference core's runtime save states (`~/opera-verify/**/*.state`) store `disc_data`: Disc 1 `71:12:52` (lead-out 320302), Disc 2 `68:22:02`, Disc 3 `70:38:42`; `msf_current` is always `current_sector + 150`, and the track-1 TOC entry is `[0,0x14,1,0,0,2,0,0]`. |
+| Independence limit | Same agent did the investigation and implementation; the evidence is reference runtime data, not hardware documentation. Not a certified clean-room implementation. |
+| Tests | `cargo test --workspace`: 388 passed, 0 failed (4 new tests). Save-state format is unchanged (no new state fields). |
+| Not done | No disc image is available on this host in this session, so real-ROM boot regression was not measured. `0x8D`, `0x83`, `0x82`, the READ_ID persona, the DSP encodings, the ROM wait figure and the MADAM table remain unresolved. |
+| License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.10. |
+
 ## Round 17 results
 
 Round 17 starts from `883f64b` (PR #4, `mao2009/bullhead-r16`) on
