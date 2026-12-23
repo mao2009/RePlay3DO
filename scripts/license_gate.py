@@ -146,6 +146,17 @@ def is_str_list(value):
     return isinstance(value, list) and all(is_str(item) for item in value)
 
 
+def _reject_duplicate_keys(pairs):
+    """object_pairs_hook: a duplicate key is an ambiguous document, not a
+    last-one-wins value. This applies to every nested object."""
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            die(f"duplicate JSON key {key!r}")
+        seen[key] = value
+    return seen
+
+
 def load_json(path, missing_ok=False):
     try:
         with open(path, "rb") as handle:
@@ -157,9 +168,11 @@ def load_json(path, missing_ok=False):
     except OSError as exc:
         die(f"{path}: cannot be read: {exc}")
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
         die(f"{path}: not valid JSON: {exc}")
+    except UnicodeDecodeError as exc:
+        die(f"{path}: not valid UTF-8 JSON: {exc}")
 
 
 # --------------------------------------------------------------------------
@@ -1069,30 +1082,44 @@ def run(args, reports):
                 "NOTE     legacy baseline without identity/fingerprint version; "
                 "run --mode baseline to migrate (approvals are not carried over)"
             )
-        by_identity = {
-            (entry.get("report"), entry.get("identity")): entry
-            for entry in baseline["entries"]
-        }
-        current_identities = {(finding.report, finding.identity) for finding in found}
+        # An identity may legitimately have several entries (same rule and
+        # subject at different lines). Match exact fingerprints first, then
+        # relocation candidates; every entry is consumed at most once.
+        by_identity = {}
+        for entry in baseline["entries"]:
+            by_identity.setdefault(
+                (entry.get("report"), entry.get("identity")), []
+            ).append(entry)
+        consumed = set()
         added = []
         changed = []
         relocated = []
         unchanged = 0
         for finding in found:
-            old = by_identity.get((finding.report, finding.identity))
-            if old is None:
-                added.append(finding)
-            elif old.get("fingerprint") == finding.fingerprint:
+            candidates = [
+                entry
+                for entry in by_identity.get((finding.report, finding.identity), [])
+                if entry["key"] not in consumed
+            ]
+            exact = next(
+                (e for e in candidates if e.get("fingerprint") == finding.fingerprint),
+                None,
+            )
+            if exact is not None:
+                consumed.add(exact["key"])
                 unchanged += 1
-            elif is_relocation(old, finding):
-                relocated.append((old, finding))
+                continue
+            candidate = next((e for e in candidates if is_relocation(e, finding)), None)
+            if candidate is not None:
+                consumed.add(candidate["key"])
+                relocated.append((candidate, finding))
+                continue
+            if candidates:
+                consumed.add(candidates[0]["key"])
+                changed.append((candidates[0], finding))
             else:
-                changed.append((old, finding))
-        resolved = [
-            entry
-            for entry in baseline["entries"]
-            if (entry.get("report"), entry.get("identity")) not in current_identities
-        ]
+                added.append(finding)
+        resolved = [entry for entry in baseline["entries"] if entry["key"] not in consumed]
         for finding in added:
             print(f"ADDED    {finding.severity:8} {finding.key}  {finding.message}")
         for entry in resolved:

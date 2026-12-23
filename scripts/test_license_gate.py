@@ -106,6 +106,12 @@ def write_json(directory, name, doc):
     return path
 
 
+def report_json_with_duplicate_severity():
+    doc = report()
+    text = json.dumps(doc)
+    return text.replace('"severity": "MAJOR"', '"severity": "MAJOR", "severity": "INFO"', 1)
+
+
 def args(mode, baseline, check=None, **overrides):
     values = dict(
         mode=mode,
@@ -344,6 +350,32 @@ class GateTest(unittest.TestCase):
             self.run_mode(
                 "diff", self.load(), tool_commit="e" * 40
             )
+
+    def test_duplicate_json_keys_are_rejected_at_any_depth(self):
+        for name, raw in (
+            ("top", '{"a": 1, "a": 2}'),
+            ("nested", '{"outer": {"x": 1, "x": 1}}'),
+            ("severity", report_json_with_duplicate_severity()),
+        ):
+            path = os.path.join(self.dir, f"duplicate-{name}.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(raw)
+            with self.assertRaises(SystemExit):
+                gate.load_json(path)
+
+    def test_identity_with_several_baseline_entries(self):
+        first = diagnostic(location={"path": "pkg", "line": 3})
+        second = diagnostic(location={"path": "pkg", "line": 9}, fingerprint="sha256:" + "c" * 64)
+        entries = [
+            gate.entry_from_finding(gate.finding_from("dependencies", d))
+            for d in (first, second)
+        ]
+        self.write_baseline(entries)
+        deps = write_json(self.dir, "one.json", report(diagnostics=[first]))
+        code, out = self.run_mode("diff", self.load(deps=deps))
+        self.assertEqual(code, 0)
+        self.assertIn("RESOLVED", out)
+        self.assertIn("1 resolved", out)
 
     def test_fingerprint_version_mismatch_is_rejected(self):
         doc = report()

@@ -55,6 +55,21 @@ impl From<std::io::Error> for ToolError {
     }
 }
 
+/// Read at most `limit` bytes and reject anything larger instead of silently
+/// truncating it (a truncated state must never be treated as valid input).
+fn read_bounded(reader: &mut impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut taken = std::io::Read::take(reader, limit + 1);
+    std::io::Read::read_to_end(&mut taken, &mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("input exceeds the {limit} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// The path a file descriptor actually refers to, where the platform exposes it.
 #[cfg(target_os = "linux")]
 fn fd_target(file: &std::fs::File) -> Option<PathBuf> {
@@ -161,10 +176,7 @@ impl McpServer {
             .map_err(|e| ToolError::new(format!("cannot open {}: {e}", path.display())))?;
         self.verify_open(&path, &file)?;
         let limit = replay3do_core::savestate::MAX_STATE_BYTES + 9;
-        let mut bytes = Vec::new();
-        std::io::Read::by_ref(&mut file)
-            .take(limit)
-            .read_to_end(&mut bytes)
+        let bytes = read_bounded(&mut file, limit)
             .map_err(|e| ToolError::new(format!("cannot read {}: {e}", path.display())))?;
         Ok((path, bytes))
     }
@@ -883,6 +895,15 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("allowed root"));
+    }
+
+    #[test]
+    fn bounded_read_rejects_oversize_instead_of_truncating() {
+        let mut small = std::io::Cursor::new(vec![7u8; 10]);
+        assert_eq!(read_bounded(&mut small, 10).unwrap(), vec![7u8; 10]);
+        let mut large = std::io::Cursor::new(vec![7u8; 11]);
+        let err = read_bounded(&mut large, 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
