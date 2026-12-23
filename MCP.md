@@ -49,7 +49,8 @@ not registered otherwise.
 | `debugger_disassemble` | `address`, `count` | 1..=256 instructions, read-only |
 | `debugger_get_events` | `limit`, `after_sequence`, `kind[]`, `address_min`, `address_max` | retained structured events |
 | `debugger_trace_query` | `limit`, `kind[]`, `address_min`, `address_max`, `pc_min`, `pc_max` | counts plus filtered events |
-| `debugger_scan_modules` | - | scan DRAM for AIF headers |
+| `debugger_scan_modules` | - | **debug mode only**, scan DRAM for AIF headers |
+| `debugger_run_until` | `address?`, `max_instructions` | **debug mode only**, bounded run |
 | `debugger_pause` / `debugger_resume` | - | **debug mode only** |
 | `debugger_step` | `count` | **debug mode only**, at most 1,000,000 instructions |
 | `debugger_set_breakpoint` | `address`, `condition?` | **debug mode only** |

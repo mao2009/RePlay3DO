@@ -218,6 +218,10 @@ struct DebugArgs {
     /// Memory watchpoint ADDR[-END][:r|w|rw][=VALUE] (repeatable).
     #[arg(long = "watch")]
     watch: Vec<String>,
+    /// Record every write in ADDR[-END] as an event without stopping
+    /// (repeatable).
+    #[arg(long = "write-trace")]
+    write_trace: Vec<String>,
     /// Watch for a value in registers and memory writes (repeatable).
     #[arg(long = "value", value_parser = parse_number)]
     value: Vec<u32>,
@@ -302,9 +306,19 @@ struct TraceArgs {
     /// Memory watchpoint ADDR[-END][:r|w|rw][=VALUE] (repeatable).
     #[arg(long = "watch")]
     watch: Vec<String>,
+    /// Record every write in ADDR[-END] as an event without stopping
+    /// (repeatable).
+    #[arg(long = "write-trace")]
+    write_trace: Vec<String>,
     /// Watch for a value in registers and memory writes (repeatable).
     #[arg(long = "value", value_parser = parse_number)]
     value: Vec<u32>,
+    /// Restrict --value register checks to these registers (r0, r1, ...).
+    #[arg(long = "value-register", value_delimiter = ',')]
+    value_register: Vec<String>,
+    /// Watch --value only in registers, not in memory writes.
+    #[arg(long)]
+    value_registers_only: bool,
     /// Stop on the next exception.
     #[arg(long)]
     stop_on_exception: bool,
@@ -335,6 +349,12 @@ struct TraceArgs {
     /// Emit a JSON summary.
     #[arg(long)]
     json: bool,
+    /// Dump this guest address after the run (for example the stack at a stop).
+    #[arg(long, value_parser = parse_number)]
+    dump_addr: Option<u32>,
+    /// Number of bytes to dump.
+    #[arg(long, default_value_t = 256)]
+    dump_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -831,6 +851,30 @@ fn cmd_debug(args: DebugArgs) -> Result<ExitCode, Failure> {
         let (start, end, access, value) = parse_watch_spec(spec)?;
         machine.set_watchpoint(start, end, access, value);
     }
+    for spec in &args.write_trace {
+        let (start, end) = match spec.split_once('-') {
+            Some((start, end)) => (
+                parse_number(start).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?,
+                parse_number(end).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?,
+            ),
+            None => {
+                let address = parse_number(spec).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?;
+                (address, address)
+            }
+        };
+        if end < start {
+            return Err(Failure::Error(format!(
+                "write-trace range end is below its start in '{spec}'"
+            )));
+        }
+        machine.add_write_trace(start, end);
+    }
     for value in &args.value {
         machine.add_value_watch(*value, true, true);
     }
@@ -1106,8 +1150,46 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         let (start, end, access, value) = parse_watch_spec(spec)?;
         machine.set_watchpoint(start, end, access, value);
     }
+    for spec in &args.write_trace {
+        let (start, end) = match spec.split_once('-') {
+            Some((start, end)) => (
+                parse_number(start).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?,
+                parse_number(end).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?,
+            ),
+            None => {
+                let address = parse_number(spec).map_err(|_| {
+                    Failure::Error(format!("invalid write-trace address in '{spec}'"))
+                })?;
+                (address, address)
+            }
+        };
+        if end < start {
+            return Err(Failure::Error(format!(
+                "write-trace range end is below its start in '{spec}'"
+            )));
+        }
+        machine.add_write_trace(start, end);
+    }
+    let value_mask = if args.value_register.is_empty() {
+        0xFFFF
+    } else {
+        let mut mask = 0u32;
+        for name in &args.value_register {
+            let index = name
+                .strip_prefix('r')
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n < 16)
+                .ok_or_else(|| Failure::Error(format!("invalid register '{name}'")))?;
+            mask |= 1 << index;
+        }
+        mask
+    };
     for value in &args.value {
-        machine.add_value_watch(*value, true, true);
+        machine.add_value_watch_masked(*value, true, !args.value_registers_only, value_mask);
     }
     for spec in &args.module {
         let (base, size, entry, name) = parse_module_spec(spec)?;
@@ -1162,6 +1244,22 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         std::fs::write(path, text)?;
     }
 
+    let dump = match args.dump_addr {
+        Some(address) => {
+            let length = args.dump_len.min(65536);
+            let bytes = machine.read_memory(address, length);
+            let hex: Vec<String> = bytes
+                .chunks(16)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let values: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("{:08x}: {}", address + (i * 16) as u32, values.join(" "))
+                })
+                .collect();
+            Some(json!({"address": address, "length": length, "hex": hex}))
+        }
+        None => None,
+    };
     let counts = machine.trace_counts();
     let summary = json!({
         "frames": machine.frames,
@@ -1176,6 +1274,7 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         "modules": machine.debugger.modules,
         "performance": machine.performance(),
         "registers": machine.registers(),
+        "dump": dump,
     });
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());

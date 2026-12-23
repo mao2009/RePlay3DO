@@ -69,6 +69,8 @@ pub const MAX_BREAKPOINTS: usize = 256;
 pub const MAX_WATCHPOINTS: usize = 256;
 /// Maximum registered value watches.
 pub const MAX_VALUE_WATCHES: usize = 256;
+/// Maximum registered write-trace ranges.
+pub const MAX_WRITE_WATCHES: usize = 64;
 
 /// Optional condition attached to a breakpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,6 +133,8 @@ pub struct Watchpoint {
 pub struct ValueWatch {
     pub value: u32,
     pub registers: bool,
+    /// Bit mask of registers to inspect (bit 0 = r0).
+    pub register_mask: u32,
     pub memory: bool,
     pub hits: u64,
 }
@@ -276,6 +280,8 @@ pub struct Debugger {
     pub breakpoints: Vec<Breakpoint>,
     pub watchpoints: Vec<Watchpoint>,
     pub value_watches: Vec<ValueWatch>,
+    /// Address ranges whose writes are recorded as events without stopping.
+    pub write_watches: Vec<(u32, u32)>,
     pub modules: Vec<ModuleRegion>,
     /// Stop when an exception is delivered.
     pub stop_on_exception: bool,
@@ -317,6 +323,7 @@ impl Debugger {
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             value_watches: Vec::new(),
+            write_watches: Vec::new(),
             modules: Vec::new(),
             stop_on_exception: false,
             auto_module_detect: true,
@@ -483,12 +490,25 @@ impl Debugger {
 
     /// Add a value watch. Returns `None` when the cap is reached.
     pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> Option<usize> {
+        self.add_value_watch_masked(value, registers, memory, 0xFFFF)
+    }
+
+    /// Add a value watch restricted to the registers selected by
+    /// `register_mask` (bit 0 = r0).
+    pub fn add_value_watch_masked(
+        &mut self,
+        value: u32,
+        registers: bool,
+        memory: bool,
+        register_mask: u32,
+    ) -> Option<usize> {
         if self.value_watches.len() >= MAX_VALUE_WATCHES {
             return None;
         }
         self.value_watches.push(ValueWatch {
             value,
             registers,
+            register_mask: register_mask & 0xFFFF,
             memory,
             hits: 0,
         });
@@ -497,6 +517,19 @@ impl Debugger {
 
     pub fn clear_value_watches(&mut self) {
         self.value_watches.clear();
+    }
+
+    /// Record (without stopping) every write in `[start, end]`.
+    pub fn add_write_watch(&mut self, start: u32, end: u32) -> Option<usize> {
+        if self.write_watches.len() >= MAX_WRITE_WATCHES {
+            return None;
+        }
+        self.write_watches.push((start, end.max(start)));
+        Some(self.write_watches.len() - 1)
+    }
+
+    pub fn clear_write_watches(&mut self) {
+        self.write_watches.clear();
     }
 
     pub fn add_module(
@@ -517,6 +550,11 @@ impl Debugger {
             name,
             source: source.to_string(),
         });
+    }
+
+    pub fn clear_modules(&mut self) {
+        self.modules.clear();
+        self.current_module = None;
     }
 
     pub fn clear_stop(&mut self) {
@@ -627,7 +665,9 @@ impl Debugger {
             if !watch.registers {
                 continue;
             }
-            if let Some(index) = cpu.r.iter().position(|value| *value == watch.value) {
+            if let Some(index) = cpu.r.iter().enumerate().position(|(index, value)| {
+                watch.register_mask & (1 << index) != 0 && *value == watch.value
+            }) {
                 let location = format!("r{index}");
                 self.stop(StopReason::ValueWatch {
                     value: watch.value,
@@ -647,10 +687,11 @@ impl Debugger {
         bios_crc32: u32,
         media: &Option<String>,
     ) {
-        let current = self
-            .modules
-            .iter()
-            .position(|m| pc >= m.base && pc.wrapping_sub(m.base) < m.size.max(4));
+        // An entry point may lie outside the declared image size, so match it
+        // explicitly as well as the loaded span.
+        let current = self.modules.iter().position(|m| {
+            pc == m.entry || (pc >= m.base && pc.wrapping_sub(m.base) < m.size.max(4))
+        });
         if current == self.current_module {
             return;
         }
@@ -778,6 +819,28 @@ impl Debugger {
                         }
                         watch.hits += 1;
                         watched.push(watch.access.as_str().to_string());
+                    }
+                    if op == 1 {
+                        if let Some((start, end)) = self
+                            .write_watches
+                            .iter()
+                            .find(|(start, end)| address <= *end && access_end >= *start)
+                            .copied()
+                        {
+                            let _ = (start, end);
+                            self.emit(
+                                EventKind::MemoryWrite {
+                                    address,
+                                    value,
+                                    width,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
                     }
                     for access in watched {
                         self.stop(StopReason::Watchpoint {
@@ -1169,7 +1232,13 @@ impl Debugger {
         if image_end > DRAM_SIZE as u32 {
             return;
         }
-        if parsed.entry % 4 != 0 || parsed.entry < base || parsed.entry >= image_end {
+        // The declared image size does not always cover the entry point
+        // (observed with the 3DO operamath module, whose entry lies beyond
+        // +0x14). The entry must be a plausible DRAM address instead.
+        if !parsed.entry.is_multiple_of(4)
+            || parsed.entry < base
+            || parsed.entry >= DRAM_SIZE as u32
+        {
             return;
         }
         let overlaps = self.modules.iter().any(|module| {
@@ -1385,6 +1454,36 @@ mod tests {
             debugger.stop_reason,
             Some(StopReason::Watchpoint { address: 0x200, .. })
         ));
+    }
+
+    #[test]
+    fn write_watch_records_without_stopping() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.add_write_watch(0x300, 0x3FF);
+        bus.enable_step_events(16);
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x304,
+            value: 0xAB,
+            width: 4,
+        });
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        assert!(!debugger.stop_requested());
+        let event = debugger
+            .trace
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::MemoryWrite { .. }))
+            .unwrap();
+        match event.kind {
+            EventKind::MemoryWrite { address, value, .. } => {
+                assert_eq!(address, 0x304);
+                assert_eq!(value, 0xAB);
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]
@@ -1719,12 +1818,27 @@ mod tests {
     }
 
     #[test]
-    fn scan_aif_rejects_an_entry_outside_the_image() {
+    fn scan_aif_accepts_an_entry_beyond_the_declared_image_size() {
+        // Real 3DO modules can have an entry outside the +0x14 image size.
         let mut debugger = Debugger::new();
         let mut bus = bus();
         write_aif(&mut bus, 0x2000, 0x100, 0x2400);
         scan(&mut debugger, &mut bus, 0x2000, 0x200);
-        assert!(debugger.modules.is_empty());
+        assert_eq!(debugger.modules.len(), 1);
+        assert_eq!(debugger.modules[0].entry, 0x2400);
+    }
+
+    #[test]
+    fn scan_aif_rejects_an_entry_outside_dram() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        write_aif(&mut bus, 0x2000, 0x100, 0x2004);
+        scan(&mut debugger, &mut bus, 0x2000, 0x200);
+        assert_eq!(debugger.modules.len(), 1, "in-image entry is accepted");
+        debugger.clear_modules();
+        write_aif(&mut bus, 0x3000, 0x100, 0x2000);
+        scan(&mut debugger, &mut bus, 0x3000, 0x200);
+        assert!(debugger.modules.is_empty(), "entry below base");
     }
 
     #[test]

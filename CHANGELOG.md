@@ -2,6 +2,31 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 20 B
+
+### Fixed
+
+* Differential comparison now returns typed errors for I/O failures, invalid
+  UTF-8 and over-long lines instead of treating them as EOF.
+* SWI call/return pairing requires the caller mode and return address to
+  match; ambiguous returns and reset-abandoned frames are reported, not
+  force-paired.
+* AIF detection no longer misses modules whose entry point lies outside the
+  declared image size (operamath), and rejects wrapping, truncated,
+  overlapping or duplicate headers.
+* Disassembly validates the whole requested range (alignment, overflow,
+  address-space limit, count) and never touches device state.
+
+### Added
+
+* Typed canonical values (integer, float, string, boolean, null, array,
+  object) and strict/partial/uncomparable match classification.
+* Retained-byte memory budget, per-event size cap and registration caps.
+* Reset, disc, NVRAM, CD status, XBUS select, SWI discard and write-trace
+  events.
+* `--write-trace`, `--value-register`, `--value-registers-only`,
+  `--dump-addr`, and MCP `debugger_run_until`.
+
 ## [Unreleased] - Round 19 B
 
 ### Added

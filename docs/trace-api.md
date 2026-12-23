@@ -160,6 +160,11 @@ null, array, object), so `1`, `"1"`, `true` and `null` are distinct. Numeric
 strings are only normalized for schema-defined numeric fields (the portable
 `address` and `registers` values); a general string is never reinterpreted.
 
+Value watches can be restricted to registers with
+`add_value_watch_masked(value, registers, memory, register_mask)` (bit 0 =
+r0). Write watches (`add_write_watch(start, end)`) record `memory_write`
+events for a range without stopping.
+
 Limits: 1 MiB per input line, 4096 bytes per retained string, look-ahead window
 <= 65536, context <= 10000, divergences <= 10000.
 
@@ -188,7 +193,8 @@ Available only with `--debug` (they change debugger state or stop execution):
 (`address`, `end_address?`, `access?`, `value?`), `debugger_clear_watchpoints`,
 `debugger_add_value_watch` (`value`, `registers?`, `memory?`),
 `debugger_trace_start` (`limit` <= 1,000,000, filters),
-`debugger_trace_stop`, `debugger_scan_modules` (mutates debugger state only).
+`debugger_trace_stop`, `debugger_scan_modules` (mutates debugger state only),
+`debugger_run_until` (`address?`, `max_instructions` <= 10,000,000).
 
 Breakpoint conditions are objects:
 

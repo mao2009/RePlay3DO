@@ -41,6 +41,12 @@ replay3do trace ... --break-pc 0x2c588 --stop-on-exception
 replay3do trace ... --watch 0x400-0x4ff:w=0xD13D1014
 # Register and watch a module image.
 replay3do trace ... --module 0x36500:0x1390:0x38230:operamath
+# Record every write to one field without stopping.
+replay3do trace ... --write-trace 0x1f2a58-0x1f2a5b
+# Narrow a value watch to r0 and disable the memory half.
+replay3do trace ... --value 0xD13D1014 --value-register r0 --value-registers-only
+# Dump guest memory after the stop.
+replay3do trace ... --dump-addr 0x1f2a00 --dump-len 128
 ```
 
 `--scan-modules` scans DRAM for AIF headers after the run.
@@ -110,10 +116,16 @@ replay3do debug --bios boot-rom.bin --disc game.cue \
 * `--step N` executes exactly N instructions (bounded to 1,000,000) and stops.
 * `--break-pc` sets a PC breakpoint (repeatable).
 * `--watch ADDR[-END][:r|w|rw][=VALUE]` sets a memory watchpoint.
-* `--value` stops when the value appears in a register or a memory write.
+* `--value` stops when the value appears in a register or a memory write;
+  `--value-register` narrows the register set and `--value-registers-only`
+  disables the memory half.
+* `--write-trace ADDR[-END]` records writes as events without stopping.
 * `--stop-on-exception` stops on the next delivered exception.
 * `--banked` prints the banked r13/r14/SPSR per mode.
 * `--memory-map` prints the modelled address map.
+
+MCP exposes the same controls as `debugger_*` tools, including
+`debugger_run_until` for a bounded run to a PC or the next stop.
 
 `replay3do disasm` decodes a raw file or guest memory, and
 `replay3do aif` parses an ARM Image Format header:

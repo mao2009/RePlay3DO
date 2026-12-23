@@ -294,8 +294,25 @@ impl Machine {
         self.debugger.clear_watchpoints();
     }
 
+    /// Record (without stopping) every write in an address range.
+    pub fn add_write_trace(&mut self, start: u32, end: u32) -> Option<usize> {
+        self.debugger.add_write_watch(start, end)
+    }
+
     pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> Option<usize> {
         self.debugger.add_value_watch(value, registers, memory)
+    }
+
+    /// Value watch restricted to selected registers (bit 0 = r0).
+    pub fn add_value_watch_masked(
+        &mut self,
+        value: u32,
+        registers: bool,
+        memory: bool,
+        register_mask: u32,
+    ) -> Option<usize> {
+        self.debugger
+            .add_value_watch_masked(value, registers, memory, register_mask)
     }
 
     /// Run exactly `count` instructions, stopping on the last one even if a

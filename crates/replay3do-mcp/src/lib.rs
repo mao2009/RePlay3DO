@@ -273,6 +273,7 @@ impl McpServer {
                 tool("debugger_trace_start", "Start bounded structured event tracing.", json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_EVENT_LIMIT}, "kind": {"type": "array", "items": {"type": "string"}}, "address_min": {"type": "integer"}, "address_max": {"type": "integer"}}})),
                 tool("debugger_trace_stop", "Stop structured event tracing.", json!({"type": "object", "properties": {}})),
                 tool("debugger_scan_modules", "Scan DRAM for AIF headers and register them as modules (mutates debugger state only).", json!({"type": "object", "properties": {}})),
+                tool("debugger_run_until", "Run at most max_instructions, stopping at an optional PC or any breakpoint/watchpoint.", json!({"type": "object", "properties": {"address": {"type": "integer"}, "max_instructions": {"type": "integer", "minimum": 1, "maximum": 10_000_000}}, "required": ["max_instructions"]})),
             ]);
         }
         if self.debug {
@@ -648,6 +649,51 @@ impl McpServer {
                     "dropped_by_bytes": self.machine.debugger.trace.dropped_by_bytes(),
                     "truncated": truncated,
                     "events": events,
+                })))
+            }
+            "debugger_run_until" if self.debug => {
+                let max = args
+                    .get("max_instructions")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ToolError::new("debugger_run_until requires 'max_instructions'")
+                    })?;
+                if max == 0 || max > 10_000_000 {
+                    return Err(ToolError::new(
+                        "max_instructions must be between 1 and 10000000",
+                    ));
+                }
+                let address = optional_u32(args, "address")?;
+                if let Some(address) = address {
+                    check_address(address, 4)?;
+                }
+                let breakpoint = match address {
+                    Some(address) => {
+                        if self.machine.debugger.breakpoints.len() >= MAX_DEBUG_ENTRIES {
+                            return Err(ToolError::new("breakpoint limit reached"));
+                        }
+                        self.machine.set_breakpoint(address, None)
+                    }
+                    None => None,
+                };
+                self.machine.clear_stop();
+                let mut executed = 0u64;
+                while executed < max && !self.machine.is_paused() {
+                    let stepped = self.machine.step_instruction();
+                    if stepped == 0 {
+                        break;
+                    }
+                    executed += 1;
+                }
+                if let Some(index) = breakpoint {
+                    self.machine.debugger.remove_breakpoint(index);
+                }
+                Ok(text_content(json!({
+                    "executed": executed,
+                    "max_instructions": max,
+                    "paused": self.machine.is_paused(),
+                    "stop_reason": self.machine.stop_reason(),
+                    "registers": self.machine.registers(),
                 })))
             }
             "debugger_scan_modules" if self.debug => {
@@ -1359,6 +1405,28 @@ mod tests {
         let mut debug = server_with_debug(true);
         let resp = call(&mut debug, "debugger_scan_modules", json!({}));
         assert!(resp["result"]["structuredContent"]["found"].is_u64());
+    }
+
+    #[test]
+    fn debugger_run_until_is_bounded_and_removes_its_breakpoint() {
+        let mut s = server_with_debug(true);
+        let resp = call(&mut s, "debugger_run_until", json!({"max_instructions": 5}));
+        assert_eq!(resp["result"]["structuredContent"]["executed"], 5);
+        assert_eq!(s.machine.cpu.stats.instructions, 5);
+        let pc = s.machine.cpu.pc();
+        let resp = call(
+            &mut s,
+            "debugger_run_until",
+            json!({"address": pc, "max_instructions": 100}),
+        );
+        assert_eq!(resp["result"]["structuredContent"]["executed"], 0);
+        assert_eq!(resp["result"]["structuredContent"]["paused"], true);
+        assert!(s.machine.debugger.breakpoints.is_empty());
+        let resp = call(&mut s, "debugger_run_until", json!({"max_instructions": 0}));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_instructions"));
     }
 
     #[test]
