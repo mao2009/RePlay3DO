@@ -384,6 +384,9 @@ struct TraceDiffArgs {
     /// Do not compare register fields.
     #[arg(long)]
     no_registers: bool,
+    /// Strict mode: one-sided fields are divergences, not partial matches.
+    #[arg(long)]
+    strict: bool,
     /// Ignore a field when comparing (repeatable, e.g. cpsr).
     #[arg(long = "ignore-field")]
     ignore_field: Vec<String>,
@@ -472,6 +475,12 @@ impl From<MachineError> for Failure {
 
 impl From<std::io::Error> for Failure {
     fn from(value: std::io::Error) -> Self {
+        Failure::Error(value.to_string())
+    }
+}
+
+impl From<replay3do_core::DebuggerError> for Failure {
+    fn from(value: replay3do_core::DebuggerError) -> Self {
         Failure::Error(value.to_string())
     }
 }
@@ -565,6 +574,9 @@ fn run_loop(
         on_frame(machine, frame)?;
         machine.run_frame()?;
         ran += 1;
+        if machine.is_paused() {
+            break;
+        }
     }
     Ok(ran)
 }
@@ -867,7 +879,7 @@ fn cmd_debug(args: DebugArgs) -> Result<ExitCode, Failure> {
                 16,
             ),
         };
-        for line in machine.disassemble(address, count) {
+        for line in machine.disassemble(address, count)? {
             println!("{line}");
         }
     }
@@ -1199,35 +1211,61 @@ fn cmd_trace_diff(args: TraceDiffArgs) -> Result<ExitCode, Failure> {
         event_filter: args.event.clone(),
         compare_registers: !args.no_registers,
         ignore_fields: args.ignore_field.clone(),
+        strict: args.strict,
     };
-    let report = diff_readers(
+    let report = match diff_readers(
         std::io::BufReader::new(left),
         std::io::BufReader::new(right),
         options,
-    );
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let usage = matches!(error, replay3do_trace::DiffError::InvalidOptions { .. });
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "INPUT_ERROR",
+                        "error": error.to_string(),
+                    }))
+                    .unwrap()
+                );
+            } else {
+                eprintln!("trace-diff: {error}");
+            }
+            return Ok(ExitCode::from(if usage { 2 } else { 1 }));
+        }
+    };
     if args.json {
         println!("{}", report.to_json());
     } else {
         println!(
-            "left {} records, right {} records, {} matched{}",
-            report.left_records,
-            report.right_records,
-            report.matched,
+            "status: {:?}{}",
+            report.status,
             if report.identical { " (identical)" } else { "" }
         );
-        if report.left_skipped > 0 || report.right_skipped > 0 {
-            println!(
-                "skipped unparsable lines: left {}, right {}",
-                report.left_skipped, report.right_skipped
-            );
-        }
+        println!(
+            "left {} records, right {} records, {} matched ({} strict, {} partial)",
+            report.left_consumed,
+            report.right_consumed,
+            report.matched,
+            report.strict_matches,
+            report.partial_matches
+        );
+        println!(
+            "fields: {} comparable, {} one-sided; records missing/extra: {}; unparsable lines: {}",
+            report.comparable_fields,
+            report.uncomparable_fields,
+            report.missing_records,
+            report.unparsable_lines
+        );
         for line in &report.context_before {
             println!("  | {line}");
         }
         for divergence in &report.divergences {
             println!(
-                "first divergence at aligned index {}: {:?}",
-                divergence.index, divergence.kind
+                "divergence at aligned index {}: {:?} ({:?})",
+                divergence.index, divergence.kind, divergence.status
             );
             if let Some(line) = &divergence.left {
                 println!("  left  : {line}");
@@ -1235,8 +1273,11 @@ fn cmd_trace_diff(args: TraceDiffArgs) -> Result<ExitCode, Failure> {
             if let Some(line) = &divergence.right {
                 println!("  right : {line}");
             }
-            if !divergence.changed_fields.is_empty() {
-                println!("  changed fields: {}", divergence.changed_fields.join(", "));
+            for change in &divergence.changed_fields {
+                println!(
+                    "  changed {} ({} vs {}): {} -> {}",
+                    change.field, change.left_type, change.right_type, change.left, change.right
+                );
             }
             if !divergence.uncomparable_fields.is_empty() {
                 println!(
@@ -1254,24 +1295,46 @@ fn cmd_trace_diff(args: TraceDiffArgs) -> Result<ExitCode, Failure> {
                 println!("  > {line}");
             }
         }
-        if report.divergences.is_empty() && report.truncated {
-            println!("comparison truncated by the record limit");
+        if report.truncated {
+            println!("comparison is incomplete (record limit or bounded alignment)");
         }
     }
-    Ok(if report.identical {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    Ok(match report.status {
+        replay3do_trace::MatchStatus::StrictMatch | replay3do_trace::MatchStatus::PartialMatch => {
+            ExitCode::SUCCESS
+        }
+        _ => ExitCode::from(1),
     })
 }
 
 fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
     if let Some(file) = &args.file {
         let bytes = std::fs::read(file)?;
-        for line in replay3do_trace::disasm::disassemble_block(&bytes, args.address)
-            .into_iter()
-            .take(args.count)
-        {
+        if !args.address.is_multiple_of(4) {
+            return Err(Failure::Error(format!(
+                "address 0x{:08x} is not 4-byte aligned",
+                args.address
+            )));
+        }
+        if args.count == 0 || args.count > replay3do_core::debugger::MAX_DISASSEMBLY {
+            return Err(Failure::Error(format!(
+                "count must be between 1 and {}",
+                replay3do_core::debugger::MAX_DISASSEMBLY
+            )));
+        }
+        let start = args.address as usize;
+        let end = start
+            .checked_add(args.count * 4)
+            .ok_or_else(|| Failure::Error("address range overflows".to_string()))?;
+        if end > bytes.len() {
+            return Err(Failure::Error(format!(
+                "address range 0x{:08x}..0x{end:08x} is past the end of {} ({} bytes)",
+                args.address,
+                file.display(),
+                bytes.len()
+            )));
+        }
+        for line in replay3do_trace::disasm::disassemble_block(&bytes[start..end], args.address) {
             println!("{line}");
         }
         return Ok(ExitCode::SUCCESS);
@@ -1280,7 +1343,7 @@ fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
     if args.frames > 0 {
         machine.run_frames(args.frames)?;
     }
-    for line in machine.disassemble(args.address, args.count) {
+    for line in machine.disassemble(args.address, args.count)? {
         println!("{line}");
     }
     Ok(ExitCode::SUCCESS)

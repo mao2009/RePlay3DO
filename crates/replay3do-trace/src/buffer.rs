@@ -8,6 +8,13 @@ use std::collections::VecDeque;
 
 use crate::event::TraceEvent;
 
+/// Default retained-byte budget (events plus their strings).
+pub const DEFAULT_TRACE_BYTES: usize = 64 << 20;
+/// Hard cap for the retained-byte budget.
+pub const MAX_TRACE_BYTES: usize = 256 << 20;
+/// One event larger than this is rejected instead of being stored.
+pub const MAX_EVENT_BYTES: usize = 64 << 10;
+
 /// Selects which events are stored.
 #[derive(Debug, Clone, Default)]
 pub struct TraceFilter {
@@ -63,17 +70,32 @@ impl TraceFilter {
 pub struct TraceBuffer {
     events: VecDeque<TraceEvent>,
     limit: usize,
+    byte_limit: usize,
+    retained_bytes: usize,
+    peak_bytes: usize,
     dropped: u64,
+    dropped_by_bytes: u64,
+    rejected_oversized: u64,
     filter: TraceFilter,
     enabled: bool,
 }
 
 impl TraceBuffer {
     pub fn new(limit: usize) -> Self {
+        Self::with_limits(limit, DEFAULT_TRACE_BYTES)
+    }
+
+    /// Event-count and byte budgets together.
+    pub fn with_limits(limit: usize, byte_limit: usize) -> Self {
         Self {
             events: VecDeque::new(),
             limit,
+            byte_limit: byte_limit.min(MAX_TRACE_BYTES),
+            retained_bytes: 0,
+            peak_bytes: 0,
             dropped: 0,
+            dropped_by_bytes: 0,
+            rejected_oversized: 0,
             filter: TraceFilter::default(),
             enabled: true,
         }
@@ -84,7 +106,12 @@ impl TraceBuffer {
         Self {
             events: VecDeque::new(),
             limit: 0,
+            byte_limit: 0,
+            retained_bytes: 0,
+            peak_bytes: 0,
             dropped: 0,
+            dropped_by_bytes: 0,
+            rejected_oversized: 0,
             filter: TraceFilter::default(),
             enabled: false,
         }
@@ -99,15 +126,67 @@ impl TraceBuffer {
     }
 
     pub fn set_limit(&mut self, limit: usize) {
+        let shrink = limit < self.limit;
         self.limit = limit;
-        while self.events.len() > self.limit {
-            self.events.pop_front();
-            self.dropped += 1;
+        self.evict_to_limits(false);
+        if shrink {
+            self.events.shrink_to_fit();
         }
     }
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// Set the retained-byte budget. Existing events are evicted oldest first.
+    pub fn set_byte_limit(&mut self, byte_limit: usize) {
+        let shrink = byte_limit < self.byte_limit;
+        self.byte_limit = byte_limit.min(MAX_TRACE_BYTES);
+        self.evict_to_limits(true);
+        if shrink {
+            self.events.shrink_to_fit();
+        }
+    }
+
+    pub fn byte_limit(&self) -> usize {
+        self.byte_limit
+    }
+
+    /// Estimated bytes retained by the stored events (including strings).
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Highest retained-byte value observed.
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    /// Events evicted because of the byte budget (also counted in
+    /// [`Self::dropped`]).
+    pub fn dropped_by_bytes(&self) -> u64 {
+        self.dropped_by_bytes
+    }
+
+    /// Events rejected because a single event exceeded the byte budget or
+    /// [`MAX_EVENT_BYTES`].
+    pub fn rejected_oversized(&self) -> u64 {
+        self.rejected_oversized
+    }
+
+    fn evict_to_limits(&mut self, by_bytes: bool) {
+        while self.events.len() > self.limit
+            || (self.byte_limit > 0 && self.retained_bytes > self.byte_limit)
+        {
+            let Some(old) = self.events.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(old.estimated_size());
+            self.dropped += 1;
+            if by_bytes && self.events.len() < self.limit {
+                self.dropped_by_bytes += 1;
+            }
+        }
     }
 
     pub fn set_filter(&mut self, filter: TraceFilter) {
@@ -119,13 +198,27 @@ impl TraceBuffer {
     }
 
     pub fn push(&mut self, event: TraceEvent) {
-        if !self.enabled || self.limit == 0 || !self.filter.allows(&event) {
+        if !self.enabled || self.limit == 0 || self.byte_limit == 0 || !self.filter.allows(&event) {
             return;
         }
-        if self.events.len() == self.limit {
-            self.events.pop_front();
-            self.dropped += 1;
+        let size = event.estimated_size();
+        if size > self.byte_limit || size > MAX_EVENT_BYTES {
+            self.rejected_oversized += 1;
+            return;
         }
+        while self.events.len() >= self.limit || self.retained_bytes + size > self.byte_limit {
+            let byte_pressure = self.retained_bytes + size > self.byte_limit;
+            let Some(old) = self.events.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(old.estimated_size());
+            self.dropped += 1;
+            if byte_pressure {
+                self.dropped_by_bytes += 1;
+            }
+        }
+        self.retained_bytes += size;
+        self.peak_bytes = self.peak_bytes.max(self.retained_bytes);
         self.events.push_back(event);
     }
 
@@ -144,7 +237,17 @@ impl TraceBuffer {
 
     pub fn clear(&mut self) {
         self.events.clear();
+        self.retained_bytes = 0;
         self.dropped = 0;
+        self.dropped_by_bytes = 0;
+        self.rejected_oversized = 0;
+    }
+
+    /// Drop retained events and release their capacity.
+    pub fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.events.shrink_to_fit();
+        self.peak_bytes = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &TraceEvent> {
@@ -255,6 +358,72 @@ mod tests {
         buffer.push(event(2, EventKind::Irq { cause: 4 }));
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.iter().next().unwrap().sequence, 0);
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_and_is_never_exceeded() {
+        let mut buffer = TraceBuffer::with_limits(100, 1024);
+        for i in 0..50 {
+            buffer.push(event(
+                i,
+                EventKind::Marker {
+                    label: "x".repeat(64),
+                },
+            ));
+        }
+        assert!(buffer.retained_bytes() <= 1024);
+        assert!(buffer.len() < 50);
+        assert!(buffer.peak_bytes() <= 1024);
+        assert!(buffer.dropped_by_bytes() > 0);
+        assert_eq!(buffer.dropped(), buffer.dropped_by_bytes());
+    }
+
+    #[test]
+    fn oversized_event_is_rejected_not_stored() {
+        let mut buffer = TraceBuffer::with_limits(10, 128);
+        buffer.push(event(
+            0,
+            EventKind::Marker {
+                label: "x".repeat(256),
+            },
+        ));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.retained_bytes(), 0);
+        assert_eq!(buffer.rejected_oversized(), 1);
+    }
+
+    #[test]
+    fn shrinking_the_byte_limit_evicts() {
+        let mut buffer = TraceBuffer::with_limits(100, 1 << 20);
+        for i in 0..10 {
+            buffer.push(event(
+                i,
+                EventKind::Marker {
+                    label: String::new(),
+                },
+            ));
+        }
+        assert_eq!(buffer.len(), 10);
+        buffer.set_byte_limit(1);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn clear_and_shrink_releases_the_ring() {
+        let mut buffer = TraceBuffer::with_limits(100, 1 << 20);
+        for i in 0..10 {
+            buffer.push(event(
+                i,
+                EventKind::Marker {
+                    label: String::new(),
+                },
+            ));
+        }
+        buffer.clear_and_shrink();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.retained_bytes(), 0);
+        assert_eq!(buffer.peak_bytes(), 0);
     }
 
     #[test]

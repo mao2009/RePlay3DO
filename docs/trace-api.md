@@ -85,10 +85,22 @@ One event per line:
 
 `kind.type` is one of:
 
-`swi_call`, `swi_return`, `exception`, `exception_return`, `mode_change`,
-`irq`, `fiq`, `mmio`, `dma`, `cd_command`, `timer`, `module_load`,
-`module_entry`, `pc_reach`, `memory_write`, `value_seen`, `breakpoint`,
-`watchpoint`, `marker`.
+`swi_call`, `swi_return`, `swi_discarded`, `exception`, `exception_return`,
+`mode_change`, `irq`, `fiq`, `mmio`, `dma`, `cd_command`, `cd_status`, `timer`,
+`module_load`, `module_entry`, `pc_reach`, `memory_write`, `value_seen`,
+`breakpoint`, `watchpoint`, `reset`, `disc`, `nvram`, `xbus_select`, `marker`.
+
+SWI frames carry an `id` and a `depth`. A `swi_return` is emitted only when the
+exception return matches the frame's caller mode *and* return address; a
+mismatched Supervisor return is reported as `swi_discarded` with a reason, and
+a reset discards every open frame. IRQ/FIQ returns never pop a SWI frame.
+
+`reset` events carry a `scope` (`begin`, `machine`, `cpu`, `cd`, `xbus`,
+`complete`) and a `cause` (`explicit`, `clio`, `disc_swap`). `disc` events
+carry the action, the media labels, the same-disc flag and whether a reset was
+performed. `nvram` events carry an op (`read`, `write`, `flush_ok`,
+`flush_error`, `flush_skipped`, `restore`), an address and, for persistence
+events, the NVRAM CRC32 - never the save data itself.
 
 Payload fields are documented by `EventKind` in
 `crates/replay3do-trace/src/event.rs`.
@@ -130,9 +142,26 @@ trace must be exchanged.
 | `event_filter` | restrict JSON events by event name |
 | `compare_registers` | include register fields |
 | `ignore_fields` | field names excluded from comparison (for example `cpsr`) |
+| `strict` | one-sided fields are divergences instead of partial matches |
 
-`DiffReport` contains record counts, skipped lines, matched records, the
-divergences, context before/after, a truncation flag and `identical`.
+`DiffReport` contains an overall `MatchStatus`, record counts consumed, skipped
+lines, matched records, strict/partial counts, comparable and one-sided field
+counts, missing records, unparsable lines, the divergences, context
+before/after, a truncation flag and `identical`.
+
+`MatchStatus` is `STRICT_MATCH`, `PARTIAL_MATCH`, `DIVERGED`, `UNCOMPARABLE`,
+`INCOMPLETE` or `INPUT_ERROR`. Input failures are returned as a typed
+`DiffError` (`Io`, `LineTooLong`, `InvalidUtf8`, `InvalidOptions`); they are
+never reported as a match. The CLI prints `INPUT_ERROR` JSON and exits non-zero
+on failure.
+
+Field values are typed (`CanonicalValue`: integer, float, string, boolean,
+null, array, object), so `1`, `"1"`, `true` and `null` are distinct. Numeric
+strings are only normalized for schema-defined numeric fields (the portable
+`address` and `registers` values); a general string is never reinterpreted.
+
+Limits: 1 MiB per input line, 4096 bytes per retained string, look-ahead window
+<= 65536, context <= 10000, divergences <= 10000.
 
 A `Divergence` has `kind` (`missing`, `extra`, `changed`, `ambiguous`), the
 aligned index, source line numbers, both raw records, `changed_fields` and
@@ -150,7 +179,6 @@ Always available (observation only):
 | `debugger_disassemble` | `address`, `count` (1..=256) |
 | `debugger_get_events` | `limit` (1..=1000), `after_sequence`, `kind[]`, `address_min`, `address_max` |
 | `debugger_trace_query` | `limit`, `kind[]`, `address_min`, `address_max`, `pc_min`, `pc_max` |
-| `debugger_scan_modules` | - |
 
 Available only with `--debug` (they change debugger state or stop execution):
 
@@ -160,7 +188,7 @@ Available only with `--debug` (they change debugger state or stop execution):
 (`address`, `end_address?`, `access?`, `value?`), `debugger_clear_watchpoints`,
 `debugger_add_value_watch` (`value`, `registers?`, `memory?`),
 `debugger_trace_start` (`limit` <= 1,000,000, filters),
-`debugger_trace_stop`.
+`debugger_trace_stop`, `debugger_scan_modules` (mutates debugger state only).
 
 Breakpoint conditions are objects:
 
@@ -174,7 +202,10 @@ Breakpoint conditions are objects:
 
 * Observation never writes guest memory or CPU state (tested by comparing two
   machines, one traced and watchpointed, after the same run).
-* All buffers are bounded and report drops.
+* All buffers are bounded (event count and retained bytes) and report drops;
+  single oversized events are rejected and counted.
+* SWI frames, modules, breakpoints, watchpoints and value watches are capped
+  (256 each; SWI frames 256 deep).
 * Address arguments must stay below the 3DO address space limit
   (`0x08000000`) and be 32-bit.
 * MCP path arguments stay inside `--allowed-root`; the debugger tools take no

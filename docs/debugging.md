@@ -9,6 +9,8 @@ Everything is opt-in and bounded:
 | Buffer | Bound | Option |
 |---|---|---|
 | Structured events | ring, default 65,536, max 1,000,000 | `--event-limit` |
+| Retained event bytes | default 64 MiB, max 256 MiB | `TraceBuffer::set_byte_limit` |
+| One input line (diff) | 1 MiB | fixed |
 | Instruction records | ring, default 262,144, max 4,000,000 | `--instruction-limit` |
 | Per-step bus accesses | 4,096 | fixed |
 | Event budget | optional | `--event-budget` |
@@ -141,10 +143,18 @@ replay3do aif module.bin --address 0x36500
 | `memory_write` | Watched memory write |
 | `value_seen` | Watched value appeared in a register or memory write |
 | `breakpoint` / `watchpoint` | Debugger stop |
+| `reset` | Reset scope and cause |
+| `disc` | Disc insert/eject/swap with media identity |
+| `nvram` | NVRAM access and persistence (checksum, never contents) |
+| `cd_status` | CD status byte read |
+| `xbus_select` | XBUS device selection |
+| `swi_discarded` | SWI frame abandoned (reset, limit or ambiguous return) |
 | `marker` | Free-form annotation |
 
-SWI calls and returns are paired: a return pops the matching frame and reports
-its number with the value in r0.
+SWI calls and returns are paired by frame id. A return only closes a frame when
+its caller mode and return address match; IRQ/FIQ returns and unrelated
+Supervisor returns do not. Mismatches are reported as `swi_discarded` and a
+reset discards every open frame.
 
 ## Operator analysis workflow
 

@@ -16,7 +16,7 @@ use replay3do_trace::{
 };
 use serde::Serialize;
 
-use crate::bus::{BusEvent, DeviceBus};
+use crate::bus::{BusEvent, DeviceBus, DRAM_SIZE};
 
 /// Default number of retained structured events.
 pub const DEFAULT_EVENT_LIMIT: usize = 65_536;
@@ -30,8 +30,45 @@ pub const MAX_INSTRUCTION_LIMIT: usize = 4_000_000;
 pub const MAX_STEP_BUDGET: u64 = 1_000_000;
 /// Maximum instructions returned by one disassembly call.
 pub const MAX_DISASSEMBLY: usize = 256;
+/// Highest valid address in the 3DO memory map (ANVIL ROM alias + 1 MiB).
+pub const ADDRESS_SPACE_LIMIT: u32 = 0x0800_0000;
+
+/// Debugger input error. Nothing is truncated silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebuggerError {
+    AddressRange { address: u32, length: u64 },
+    Alignment { address: u32 },
+    Count { count: usize, max: usize },
+}
+
+impl std::fmt::Display for DebuggerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AddressRange { address, length } => write!(
+                f,
+                "address range 0x{address:08x}+{length} leaves the address space (limit 0x{ADDRESS_SPACE_LIMIT:08x})"
+            ),
+            Self::Alignment { address } => {
+                write!(f, "address 0x{address:08x} is not 4-byte aligned")
+            }
+            Self::Count { count, max } => write!(f, "count {count} exceeds the maximum {max}"),
+        }
+    }
+}
+
+impl std::error::Error for DebuggerError {}
 /// Maximum bytes read for one AIF header.
 const AIF_HEADER_WINDOW: u32 = 0x100;
+/// Maximum simultaneously open SWI frames.
+pub const MAX_SWI_FRAMES: usize = 256;
+/// Maximum registered modules.
+pub const MAX_MODULES: usize = 256;
+/// Maximum registered breakpoints.
+pub const MAX_BREAKPOINTS: usize = 256;
+/// Maximum registered watchpoints.
+pub const MAX_WATCHPOINTS: usize = 256;
+/// Maximum registered value watches.
+pub const MAX_VALUE_WATCHES: usize = 256;
 
 /// Optional condition attached to a breakpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -205,8 +242,29 @@ pub fn memory_map() -> Vec<MemoryRegion> {
     ]
 }
 
+/// One SWI exception frame.
+///
+/// A frame records the identity needed to pair an exception return with the
+/// call that created it. Pairing requires both the caller mode and the return
+/// address to agree; a bare "returned from Supervisor" is not enough (the
+/// Supervisor mode is shared by the SWI handler, nested SWIs, task switches
+/// and non-SWI kernel returns).
+#[derive(Debug, Clone)]
 struct SwiFrame {
+    id: u64,
     number: u32,
+    /// PC of the SWI instruction (logical address, `lr - 4`).
+    call_pc: u32,
+    /// Expected return address (`lr` at entry).
+    return_pc: u32,
+    /// LR captured at entry (the handler's link register).
+    lr: u32,
+    cpsr: u32,
+    spsr: u32,
+    /// Mode that executed the SWI.
+    caller_mode: Mode,
+    /// Nesting depth at entry (1 for the outermost frame).
+    depth: usize,
 }
 
 /// Debugger state owned by [`crate::Machine`].
@@ -233,6 +291,13 @@ pub struct Debugger {
     /// but keeps counting drops.
     pub event_budget: Option<u64>,
     swi_stack: Vec<SwiFrame>,
+    next_swi_id: u64,
+    /// Frames discarded (reset, overflow, unmatched return).
+    pub swi_frames_discarded: u64,
+    /// Exception returns from Supervisor that matched no frame.
+    pub swi_returns_unmatched: u64,
+    /// Returns that matched a frame only partially (mode or PC mismatch).
+    pub swi_returns_ambiguous: u64,
     current_module: Option<usize>,
 }
 
@@ -262,6 +327,10 @@ impl Debugger {
             events_dropped: 0,
             event_budget: None,
             swi_stack: Vec::new(),
+            next_swi_id: 0,
+            swi_frames_discarded: 0,
+            swi_returns_unmatched: 0,
+            swi_returns_ambiguous: 0,
             current_module: None,
         }
     }
@@ -309,7 +378,7 @@ impl Debugger {
         self.auto_module_detect = detect;
     }
 
-    fn emit(
+    pub(crate) fn emit(
         &mut self,
         kind: EventKind,
         cpu: &Arm60,
@@ -346,14 +415,22 @@ impl Debugger {
 
     // ---- breakpoints and watchpoints -----------------------------------
 
-    pub fn add_breakpoint(&mut self, address: u32, condition: Option<BreakCondition>) -> usize {
+    /// Add a breakpoint. Returns `None` when the cap is reached.
+    pub fn add_breakpoint(
+        &mut self,
+        address: u32,
+        condition: Option<BreakCondition>,
+    ) -> Option<usize> {
+        if self.breakpoints.len() >= MAX_BREAKPOINTS {
+            return None;
+        }
         self.breakpoints.push(Breakpoint {
             address,
             condition,
             enabled: true,
             hits: 0,
         });
-        self.breakpoints.len() - 1
+        Some(self.breakpoints.len() - 1)
     }
 
     pub fn remove_breakpoint(&mut self, index: usize) -> bool {
@@ -369,13 +446,17 @@ impl Debugger {
         self.breakpoints.clear();
     }
 
+    /// Add a watchpoint. Returns `None` when the cap is reached.
     pub fn add_watchpoint(
         &mut self,
         address: u32,
         end_address: u32,
         access: WatchAccess,
         value: Option<u32>,
-    ) -> usize {
+    ) -> Option<usize> {
+        if self.watchpoints.len() >= MAX_WATCHPOINTS {
+            return None;
+        }
         self.watchpoints.push(Watchpoint {
             address,
             end_address: end_address.max(address),
@@ -384,7 +465,7 @@ impl Debugger {
             enabled: true,
             hits: 0,
         });
-        self.watchpoints.len() - 1
+        Some(self.watchpoints.len() - 1)
     }
 
     pub fn remove_watchpoint(&mut self, index: usize) -> bool {
@@ -400,14 +481,18 @@ impl Debugger {
         self.watchpoints.clear();
     }
 
-    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> usize {
+    /// Add a value watch. Returns `None` when the cap is reached.
+    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> Option<usize> {
+        if self.value_watches.len() >= MAX_VALUE_WATCHES {
+            return None;
+        }
         self.value_watches.push(ValueWatch {
             value,
             registers,
             memory,
             hits: 0,
         });
-        self.value_watches.len() - 1
+        Some(self.value_watches.len() - 1)
     }
 
     pub fn clear_value_watches(&mut self) {
@@ -422,7 +507,7 @@ impl Debugger {
         name: Option<String>,
         source: &str,
     ) {
-        if self.modules.iter().any(|m| m.base == base) {
+        if self.modules.len() >= MAX_MODULES || self.modules.iter().any(|m| m.base == base) {
             return;
         }
         self.modules.push(ModuleRegion {
@@ -440,6 +525,11 @@ impl Debugger {
 
     pub fn stop_requested(&self) -> bool {
         self.stop_reason.is_some()
+    }
+
+    /// Number of SWI frames currently open.
+    pub fn swi_frames_open(&self) -> usize {
+        self.swi_stack.len()
     }
 
     fn stop(&mut self, reason: StopReason) {
@@ -469,6 +559,9 @@ impl Debugger {
                 cpu.r.get(*register as usize).copied() == Some(*value)
             }
             BreakCondition::MemoryEquals { address, value } => {
+                if *address as u64 + 4 > ADDRESS_SPACE_LIMIT as u64 {
+                    return false;
+                }
                 let read = (0..4).fold(0u32, |acc, i| {
                     (acc << 8) | bus.peek8(address.wrapping_add(i)) as u32
                 });
@@ -627,11 +720,52 @@ impl Debugger {
                                 pc_before,
                             );
                         }
+                        if op == 0 && (0x0340_0580..=0x0340_05BF).contains(&address) {
+                            self.emit(
+                                EventKind::CdStatus {
+                                    status: value & 0xFF,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
+                        if op == 1 && (0x0340_0500..=0x0340_053F).contains(&address) {
+                            self.emit(
+                                EventKind::XbusSelect {
+                                    device: value & 0x0F,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
+                        if (crate::bus::NVRAM_BASE..crate::bus::NVRAM_BASE + 0x4_0000)
+                            .contains(&address)
+                        {
+                            self.emit(
+                                EventKind::Nvram {
+                                    op: if op == 0 { "read" } else { "write" }.to_string(),
+                                    address,
+                                    value,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
                     }
                     let mut watched = Vec::new();
+                    let access_end = address.saturating_add(width.saturating_sub(1) as u32);
                     for watch in &mut self.watchpoints {
                         if !watch.enabled
-                            || address < watch.address
+                            || access_end < watch.address
                             || address > watch.end_address
                             || !watch.access.matches(op)
                         {
@@ -713,6 +847,39 @@ impl Debugger {
         }
     }
 
+    /// Discard debugger continuity across a machine reset.
+    ///
+    /// Open SWI frames can never return after a reset, so they are reported as
+    /// discarded instead of being paired with a later return.
+    pub fn on_reset(
+        &mut self,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+        reason: &str,
+    ) {
+        let frames: Vec<SwiFrame> = std::mem::take(&mut self.swi_stack);
+        for swi in frames {
+            self.swi_frames_discarded += 1;
+            self.emit(
+                EventKind::SwiDiscarded {
+                    id: swi.id,
+                    number: swi.number,
+                    reason: format!("reset ({reason})"),
+                },
+                cpu,
+                frame,
+                bios_crc32,
+                media,
+                swi.call_pc,
+            );
+        }
+        self.current_module = None;
+        self.stop_reason = None;
+        self.steps_remaining = None;
+    }
+
     /// Apply CPU events (exception entry/return, mode changes) to the trace.
     ///
     /// Public so tooling and tests can feed a reconstructed event stream; the
@@ -735,15 +902,52 @@ impl Debugger {
                     vector,
                     from_mode,
                     to_mode,
+                    lr,
+                    spsr,
                     swi_number,
-                    ..
                 } => {
                     let kind = match exception {
                         ExceptionKind::Swi => {
                             let number = swi_number.unwrap_or(0);
                             let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
-                            self.swi_stack.push(SwiFrame { number });
-                            EventKind::SwiCall { number, args }
+                            let id = self.next_swi_id;
+                            self.next_swi_id += 1;
+                            if self.swi_stack.len() >= MAX_SWI_FRAMES {
+                                if let Some(old) = self.swi_stack.first().cloned() {
+                                    self.swi_stack.remove(0);
+                                    self.swi_frames_discarded += 1;
+                                    self.emit(
+                                        EventKind::SwiDiscarded {
+                                            id: old.id,
+                                            number: old.number,
+                                            reason: "frame limit".to_string(),
+                                        },
+                                        cpu,
+                                        frame,
+                                        bios_crc32,
+                                        media,
+                                        pc_before,
+                                    );
+                                }
+                            }
+                            let depth = self.swi_stack.len() as u32 + 1;
+                            self.swi_stack.push(SwiFrame {
+                                id,
+                                number,
+                                call_pc: lr.wrapping_sub(4),
+                                return_pc: lr,
+                                lr,
+                                cpsr: spsr,
+                                spsr,
+                                caller_mode: from_mode,
+                                depth: depth as usize,
+                            });
+                            EventKind::SwiCall {
+                                id,
+                                number,
+                                args,
+                                depth,
+                            }
                         }
                         ExceptionKind::Irq => EventKind::Irq {
                             cause: interrupt_cause(bus),
@@ -792,7 +996,7 @@ impl Debugger {
                     from_mode,
                     to_mode,
                     pc,
-                    ..
+                    spsr,
                 } => {
                     self.emit(
                         EventKind::ExceptionReturn {
@@ -806,18 +1010,59 @@ impl Debugger {
                         pc_before,
                     );
                     if from_mode == Mode::Supervisor {
-                        if let Some(swi) = self.swi_stack.pop() {
-                            self.emit(
-                                EventKind::SwiReturn {
-                                    number: swi.number,
-                                    value: cpu.r[0],
-                                },
-                                cpu,
-                                frame,
-                                bios_crc32,
-                                media,
-                                pc,
-                            );
+                        match self.swi_stack.last() {
+                            Some(swi) if swi.caller_mode == to_mode && swi.return_pc == pc => {
+                                let swi = self.swi_stack.pop().unwrap();
+                                self.emit(
+                                    EventKind::SwiReturn {
+                                        id: swi.id,
+                                        number: swi.number,
+                                        value: cpu.r[0],
+                                    },
+                                    cpu,
+                                    frame,
+                                    bios_crc32,
+                                    media,
+                                    pc,
+                                );
+                            }
+                            Some(_swi) => {
+                                // Supervisor is shared by the SWI handler,
+                                // nested handlers, task switches and other
+                                // kernel returns. A mode or PC mismatch is
+                                // reported, never silently paired.
+                                self.swi_returns_ambiguous += 1;
+                                self.swi_frames_discarded += 1;
+                                let swi = self.swi_stack.pop().unwrap();
+                                self.emit(
+                                    EventKind::SwiDiscarded {
+                                        id: swi.id,
+                                        number: swi.number,
+                                        reason: format!(
+                                            "ambiguous return: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
+                                            swi.id,
+                                            swi.depth,
+                                            swi.number,
+                                            swi.lr,
+                                            swi.cpsr,
+                                            swi.spsr,
+                                            swi.caller_mode.name(),
+                                            swi.return_pc,
+                                            to_mode.name(),
+                                            pc,
+                                            spsr
+                                        ),
+                                    },
+                                    cpu,
+                                    frame,
+                                    bios_crc32,
+                                    media,
+                                    pc,
+                                );
+                            }
+                            None => {
+                                self.swi_returns_unmatched += 1;
+                            }
                         }
                     }
                 }
@@ -850,46 +1095,109 @@ impl Debugger {
         bios_crc32: u32,
         media: &Option<String>,
     ) {
-        if !(4..=0x10_0000).contains(&length) {
+        // XBUS DMA targets are word-aligned DRAM addresses. Reject anything
+        // outside that window before arithmetic, so no wrap can reach a read.
+        const MAX_SCAN_BYTES: u32 = 0x10_0000;
+        if !(0x14..=MAX_SCAN_BYTES).contains(&length) {
             return;
         }
-        let end = address.saturating_add(length);
-        let mut candidate = address.saturating_add(0x10);
-        while candidate.saturating_add(4) <= end {
-            let word = (0..4).fold(0u32, |acc, i| (acc << 8) | bus.peek8(candidate + i) as u32);
-            if word == replay3do_trace::AIF_MAGIC {
-                let base = candidate - 0x10;
-                let mut header = Vec::with_capacity(AIF_HEADER_WINDOW as usize);
-                for i in 0..AIF_HEADER_WINDOW {
-                    header.push(bus.peek8(base + i));
-                }
-                if let Some(parsed) = AifHeader::parse(base, &header) {
-                    if !self.modules.iter().any(|m| m.base == base) {
-                        let size = parsed.image_size.max(4);
-                        self.modules.push(ModuleRegion {
-                            base,
-                            size,
-                            entry: parsed.entry,
-                            name: parsed.name.clone(),
-                            source: "aif_dma".to_string(),
-                        });
-                        self.emit(
-                            EventKind::ModuleLoad {
-                                base,
-                                entry: parsed.entry,
-                                name: parsed.name,
-                            },
-                            cpu,
-                            frame,
-                            bios_crc32,
-                            media,
-                            base,
-                        );
-                    }
+        if !address.is_multiple_of(4) || address >= DRAM_SIZE as u32 {
+            return;
+        }
+        let Some(end) = address.checked_add(length) else {
+            return;
+        };
+        let end = end.min(DRAM_SIZE as u32);
+        if end.saturating_sub(address) < 0x14 {
+            return;
+        }
+        let Some(mut candidate) = address.checked_add(0x10) else {
+            return;
+        };
+        let max_candidates = MAX_SCAN_BYTES / 4;
+        let mut scanned = 0u32;
+        while candidate.checked_add(4).is_some_and(|next| next <= end) && scanned < max_candidates {
+            scanned += 1;
+            let base = candidate - 0x10;
+            // The whole AIF header must be readable inside DRAM.
+            let header_fits = base
+                .checked_add(AIF_HEADER_WINDOW)
+                .is_some_and(|header_end| header_end <= DRAM_SIZE as u32);
+            if header_fits {
+                let word = (0..4).fold(0u32, |acc, i| (acc << 8) | bus.peek8(candidate + i) as u32);
+                if word == replay3do_trace::AIF_MAGIC {
+                    self.register_aif(bus, base, cpu, frame, bios_crc32, media);
                 }
             }
-            candidate = candidate.saturating_add(4);
+            candidate = match candidate.checked_add(4) {
+                Some(next) => next,
+                None => break,
+            };
         }
+    }
+
+    /// Validate and register one AIF header, rejecting duplicates and
+    /// overlapping images.
+    fn register_aif(
+        &mut self,
+        bus: &mut DeviceBus,
+        base: u32,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        if self.modules.len() >= MAX_MODULES {
+            return;
+        }
+        let mut header = Vec::with_capacity(AIF_HEADER_WINDOW as usize);
+        for i in 0..AIF_HEADER_WINDOW {
+            header.push(bus.peek8(base + i));
+        }
+        let Some(parsed) = AifHeader::parse(base, &header) else {
+            return;
+        };
+        // Structural sanity: a real image contains its header and entry.
+        if parsed.image_size < replay3do_trace::aif::AIF_HEADER_SIZE
+            || parsed.image_size > DRAM_SIZE as u32
+        {
+            return;
+        }
+        let Some(image_end) = base.checked_add(parsed.image_size) else {
+            return;
+        };
+        if image_end > DRAM_SIZE as u32 {
+            return;
+        }
+        if parsed.entry % 4 != 0 || parsed.entry < base || parsed.entry >= image_end {
+            return;
+        }
+        let overlaps = self.modules.iter().any(|module| {
+            let existing_end = module.base.saturating_add(module.size);
+            base < existing_end && module.base < image_end
+        });
+        if overlaps {
+            return;
+        }
+        self.modules.push(ModuleRegion {
+            base,
+            size: parsed.image_size,
+            entry: parsed.entry,
+            name: parsed.name.clone(),
+            source: "aif_dma".to_string(),
+        });
+        self.emit(
+            EventKind::ModuleLoad {
+                base,
+                entry: parsed.entry,
+                name: parsed.name,
+            },
+            cpu,
+            frame,
+            bios_crc32,
+            media,
+            base,
+        );
     }
 
     // ---- queries -------------------------------------------------------
@@ -910,13 +1218,36 @@ impl Debugger {
     }
 
     /// Read and disassemble guest memory without changing device state.
-    pub fn disassemble(&mut self, bus: &mut DeviceBus, address: u32, count: usize) -> Vec<String> {
-        let count = count.min(MAX_DISASSEMBLY);
-        let mut bytes = Vec::with_capacity(count * 4);
-        for i in 0..(count as u32 * 4) {
-            bytes.push(bus.peek8(address.wrapping_add(i)));
+    ///
+    /// The whole requested range is validated before any read: alignment,
+    /// 32-bit overflow, address-space limit and the 256-instruction cap.
+    /// Reads use [`DeviceBus::peek8`], which never consumes FIFOs or changes
+    /// device registers.
+    pub fn disassemble(
+        &mut self,
+        bus: &mut DeviceBus,
+        address: u32,
+        count: usize,
+    ) -> Result<Vec<String>, DebuggerError> {
+        if count == 0 || count > MAX_DISASSEMBLY {
+            return Err(DebuggerError::Count {
+                count,
+                max: MAX_DISASSEMBLY,
+            });
         }
-        replay3do_trace::disasm::disassemble_block(&bytes, address)
+        if !address.is_multiple_of(4) {
+            return Err(DebuggerError::Alignment { address });
+        }
+        let length = (count as u64) * 4;
+        let end = address as u64 + length;
+        if end > ADDRESS_SPACE_LIMIT as u64 {
+            return Err(DebuggerError::AddressRange { address, length });
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        for i in 0..length as u32 {
+            bytes.push(bus.peek8(address + i));
+        }
+        Ok(replay3do_trace::disasm::disassemble_block(&bytes, address))
     }
 }
 
@@ -1037,6 +1368,51 @@ mod tests {
     }
 
     #[test]
+    fn watchpoint_matches_an_overlapping_multi_byte_access() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        bus.enable_step_events(16);
+        debugger.add_watchpoint(0x202, 0x203, WatchAccess::Write, None);
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x200,
+            value: 0x11223344,
+            width: 4,
+        });
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        assert!(matches!(
+            debugger.stop_reason,
+            Some(StopReason::Watchpoint { address: 0x200, .. })
+        ));
+    }
+
+    #[test]
+    fn registration_caps_are_enforced() {
+        let mut debugger = Debugger::new();
+        for i in 0..MAX_BREAKPOINTS {
+            assert!(debugger.add_breakpoint(i as u32, None).is_some());
+        }
+        assert_eq!(debugger.add_breakpoint(0, None), None);
+        for i in 0..MAX_WATCHPOINTS {
+            assert!(debugger
+                .add_watchpoint(i as u32, i as u32, WatchAccess::Read, None)
+                .is_some());
+        }
+        assert_eq!(debugger.add_watchpoint(0, 0, WatchAccess::Read, None), None);
+        for _ in 0..MAX_VALUE_WATCHES {
+            assert!(debugger.add_value_watch(1, true, true).is_some());
+        }
+        assert_eq!(debugger.add_value_watch(1, true, true), None);
+        for i in 0..MAX_MODULES {
+            debugger.add_module(i as u32 * 0x1000, 0x100, i as u32 * 0x1000, None, "test");
+        }
+        assert_eq!(debugger.modules.len(), MAX_MODULES);
+        debugger.add_module(0xFFFF_0000, 0x100, 0xFFFF_0000, None, "test");
+        assert_eq!(debugger.modules.len(), MAX_MODULES);
+    }
+
+    #[test]
     fn value_watch_matches_register_and_memory() {
         let mut debugger = Debugger::new();
         let mut bus = bus();
@@ -1152,12 +1528,236 @@ mod tests {
         assert_eq!(names, vec!["swi_call", "exception_return", "swi_return"]);
         let third = debugger.trace.iter().nth(2).unwrap();
         match &third.kind {
-            EventKind::SwiReturn { number, value } => {
+            EventKind::SwiReturn { number, value, .. } => {
                 assert_eq!(*number, 0x42);
                 assert_eq!(*value, 0x1234);
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn swi_event(number: u32, from: Mode, lr: u32) -> CpuEventKind {
+        CpuEventKind::Exception {
+            exception: ExceptionKind::Swi,
+            vector: 0x08,
+            from_mode: from,
+            to_mode: Mode::Supervisor,
+            lr,
+            spsr: 0x13,
+            swi_number: Some(number),
+        }
+    }
+
+    fn return_event(from: Mode, to: Mode, pc: u32) -> CpuEventKind {
+        CpuEventKind::Return {
+            from_mode: from,
+            to_mode: to,
+            pc,
+            spsr: 0x10,
+        }
+    }
+
+    fn trace_names(debugger: &Debugger) -> Vec<&str> {
+        debugger
+            .trace
+            .iter()
+            .map(|event| event.kind.name())
+            .collect()
+    }
+
+    fn paired_swi_test(events: &[CpuEventKind]) -> Debugger {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.handle_cpu_events(events, &bus, &cpu, 0, 0, &None, 0x100);
+        debugger
+    }
+
+    #[test]
+    fn nested_swi_returns_pair_in_lifo_order() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            swi_event(0x20, Mode::Supervisor, 0x204),
+            return_event(Mode::Supervisor, Mode::Supervisor, 0x204),
+            return_event(Mode::Supervisor, Mode::User, 0x104),
+        ]);
+        let returns: Vec<(u64, u32)> = debugger
+            .trace
+            .iter()
+            .filter_map(|event| match event.kind {
+                EventKind::SwiReturn { id, number, .. } => Some((id, number)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returns, vec![(1, 0x20), (0, 0x10)]);
+        assert!(debugger.swi_stack.is_empty());
+        assert_eq!(debugger.swi_frames_discarded, 0);
+    }
+
+    #[test]
+    fn irq_and_fiq_returns_do_not_pop_a_swi_frame() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            return_event(Mode::Irq, Mode::Supervisor, 0x1000),
+            return_event(Mode::Fiq, Mode::Supervisor, 0x1004),
+            return_event(Mode::Supervisor, Mode::User, 0x104),
+        ]);
+        let names = trace_names(&debugger);
+        assert_eq!(names.iter().filter(|n| **n == "swi_return").count(), 1);
+        assert!(debugger.swi_stack.is_empty());
+    }
+
+    #[test]
+    fn non_swi_supervisor_return_is_discarded_not_paired() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            return_event(Mode::Supervisor, Mode::User, 0x9999),
+        ]);
+        let names = trace_names(&debugger);
+        assert!(!names.contains(&"swi_return"), "{names:?}");
+        assert!(names.contains(&"swi_discarded"));
+        assert_eq!(debugger.swi_returns_ambiguous, 1);
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        assert!(debugger.swi_stack.is_empty());
+    }
+
+    #[test]
+    fn context_switch_return_is_ambiguous() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            // The kernel returns to another task/mode: same Supervisor mode
+            // but a different return address.
+            return_event(Mode::Supervisor, Mode::System, 0x8000),
+        ]);
+        assert_eq!(debugger.swi_returns_ambiguous, 1);
+        let discarded = debugger
+            .trace
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::SwiDiscarded { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(discarded.contains("ambiguous"), "{discarded}");
+    }
+
+    #[test]
+    fn return_without_a_frame_is_counted_but_not_invented() {
+        let debugger = paired_swi_test(&[return_event(Mode::Supervisor, Mode::User, 0x104)]);
+        assert_eq!(debugger.swi_returns_unmatched, 1);
+        let names = trace_names(&debugger);
+        assert!(!names.contains(&"swi_return"));
+        assert!(!names.contains(&"swi_discarded"));
+    }
+
+    #[test]
+    fn reset_discards_open_frames() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.handle_cpu_events(
+            &[swi_event(0x10, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        debugger.on_reset(&cpu, 1, 0, &None, "test reset");
+        assert!(debugger.swi_stack.is_empty());
+        assert_eq!(debugger.swi_frames_discarded, 1);
+        let discarded = debugger
+            .trace
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::SwiDiscarded { reason, .. } if reason.contains("reset")));
+        assert!(discarded);
+    }
+
+    fn write_aif(bus: &mut DeviceBus, base: u32, image_size: u32, entry: u32) {
+        bus.rom_overlay = false;
+        let mut header = [0u8; 0x100];
+        let offset = ((entry as i64 - (base as i64 + 8)) / 4) as u32 & 0x00FF_FFFF;
+        header[0..4].copy_from_slice(&(0xEA00_0000 | offset).to_be_bytes());
+        header[0x10..0x14].copy_from_slice(&replay3do_trace::AIF_MAGIC.to_be_bytes());
+        header[0x14..0x18].copy_from_slice(&image_size.to_be_bytes());
+        header[0x94] = 24;
+        header[0xC0..0xC4].copy_from_slice(b"test");
+        let start = base as usize;
+        bus.ram[start..start + 0x100].copy_from_slice(&header);
+    }
+
+    fn scan(debugger: &mut Debugger, bus: &mut DeviceBus, address: u32, length: u32) {
+        let cpu = cpu();
+        debugger.scan_aif(bus, address, length, &cpu, 0, 0, &None);
+    }
+
+    #[test]
+    fn scan_aif_rejects_wrapping_and_huge_ranges() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        scan(&mut debugger, &mut bus, 0xFFFF_FFFC, 0x100);
+        assert!(debugger.modules.is_empty());
+        scan(&mut debugger, &mut bus, 0x1000, u32::MAX);
+        assert!(debugger.modules.is_empty());
+        scan(&mut debugger, &mut bus, 0x1000, 4);
+        assert!(debugger.modules.is_empty());
+    }
+
+    #[test]
+    fn scan_aif_rejects_a_truncated_header_at_the_dram_end() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let base = DRAM_SIZE as u32 - 0x20;
+        let mut header = [0u8; 0x100];
+        header[0x10..0x14].copy_from_slice(&replay3do_trace::AIF_MAGIC.to_be_bytes());
+        bus.ram[base as usize..base as usize + 0x100].copy_from_slice(&header);
+        scan(&mut debugger, &mut bus, base, 0x20);
+        assert!(debugger.modules.is_empty());
+    }
+
+    #[test]
+    fn scan_aif_rejects_an_entry_outside_the_image() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        write_aif(&mut bus, 0x2000, 0x100, 0x2400);
+        scan(&mut debugger, &mut bus, 0x2000, 0x200);
+        assert!(debugger.modules.is_empty());
+    }
+
+    #[test]
+    fn scan_aif_registers_a_valid_header_once() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        write_aif(&mut bus, 0x2000, 0x200, 0x2040);
+        scan(&mut debugger, &mut bus, 0x2000, 0x200);
+        assert_eq!(debugger.modules.len(), 1);
+        assert_eq!(debugger.modules[0].entry, 0x2040);
+        assert_eq!(debugger.modules[0].name.as_deref(), Some("test"));
+        scan(&mut debugger, &mut bus, 0x2000, 0x200);
+        assert_eq!(debugger.modules.len(), 1, "duplicate registration");
+    }
+
+    #[test]
+    fn scan_aif_rejects_an_overlapping_module() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        debugger.add_module(0x1000, 0x400, 0x1040, None, "test");
+        write_aif(&mut bus, 0x1100, 0x200, 0x1140);
+        scan(&mut debugger, &mut bus, 0x1100, 0x200);
+        assert_eq!(debugger.modules.len(), 1);
+    }
+
+    #[test]
+    fn scan_aif_clamps_the_range_to_dram() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let base = DRAM_SIZE as u32 - 0x400;
+        write_aif(&mut bus, base, 0x200, base + 0x40);
+        scan(&mut debugger, &mut bus, base, 0x10_0000);
+        assert_eq!(debugger.modules.len(), 1);
     }
 
     #[test]
@@ -1167,10 +1767,55 @@ mod tests {
         bus.rom_overlay = false;
         bus.ram[0..4].copy_from_slice(&0xE1A0_0080u32.to_be_bytes());
         let clio_regs = bus.clio.peek_raw(0);
-        let lines = debugger.disassemble(&mut bus, 0, 2);
+        let lines = debugger.disassemble(&mut bus, 0, 2).unwrap();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("mov r0, r0, lsl #1"));
         assert_eq!(bus.clio.peek_raw(0), clio_regs);
+    }
+
+    #[test]
+    fn disassembly_validates_the_whole_range() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        assert!(matches!(
+            debugger.disassemble(&mut bus, 0x0800_0000, 1),
+            Err(DebuggerError::AddressRange { .. })
+        ));
+        assert!(matches!(
+            debugger.disassemble(&mut bus, 0x07FF_FFFC, 2),
+            Err(DebuggerError::AddressRange { .. })
+        ));
+        assert!(matches!(
+            debugger.disassemble(&mut bus, 2, 1),
+            Err(DebuggerError::Alignment { .. })
+        ));
+        assert!(matches!(
+            debugger.disassemble(&mut bus, 0, MAX_DISASSEMBLY + 1),
+            Err(DebuggerError::Count { .. })
+        ));
+        assert!(debugger
+            .disassemble(&mut bus, ADDRESS_SPACE_LIMIT - 4, 1)
+            .is_ok());
+        assert!(debugger.disassemble(&mut bus, 0, MAX_DISASSEMBLY).is_ok());
+    }
+
+    #[test]
+    fn disassembly_at_mmio_does_not_touch_device_state() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        bus.cdrom.interrupt_pending = true;
+        bus.cdrom.pending_sectors = 3;
+        bus.cdrom.disc_changed = true;
+        let queued = bus.cdrom.queued_bytes();
+        let commands = bus.cdrom.stats.commands;
+        let _ = debugger.disassemble(&mut bus, 0x0340_0500, 4).unwrap();
+        let _ = debugger.disassemble(&mut bus, 0x0340_0580, 4).unwrap();
+        let _ = debugger.disassemble(&mut bus, 0x0340_05C0, 4).unwrap();
+        assert!(bus.cdrom.interrupt_pending);
+        assert_eq!(bus.cdrom.pending_sectors, 3);
+        assert!(bus.cdrom.disc_changed);
+        assert_eq!(bus.cdrom.queued_bytes(), queued);
+        assert_eq!(bus.cdrom.stats.commands, commands);
     }
 
     #[test]

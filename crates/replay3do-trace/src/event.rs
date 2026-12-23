@@ -18,10 +18,22 @@ pub const TRACE_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// The CPU took a SWI exception.
-    SwiCall { number: u32, args: [u32; 4] },
-    /// A SWI handler returned to the interrupted context.
-    SwiReturn { number: u32, value: u32 },
+    /// The CPU took a SWI exception. `id` pairs the call with its return and
+    /// `depth` is the nesting depth (1 = outermost).
+    SwiCall {
+        id: u64,
+        number: u32,
+        args: [u32; 4],
+        depth: u32,
+    },
+    /// A SWI handler returned to the frame that called it.
+    SwiReturn { id: u64, number: u32, value: u32 },
+    /// A SWI frame was abandoned (reset, overflow, or an ambiguous return).
+    SwiDiscarded {
+        id: u64,
+        number: u32,
+        reason: String,
+    },
     /// Any exception entry (SWI/IRQ/FIQ/undefined/abort/reset).
     Exception {
         exception: String,
@@ -67,6 +79,27 @@ pub enum EventKind {
         value: u32,
         access: String,
     },
+    /// Reset of the machine, the CPU, or a device. `scope` is `machine`,
+    /// `cpu`, `cd` or `xbus`; `cause` names the trigger.
+    Reset { scope: String, cause: String },
+    /// Disc tray or media change.
+    Disc {
+        action: String,
+        from: Option<String>,
+        to: Option<String>,
+        same_disc: bool,
+        reset: bool,
+    },
+    /// NVRAM access or persistence action. Save data bytes are never logged.
+    Nvram {
+        op: String,
+        address: u32,
+        value: u32,
+    },
+    /// CD status byte read from the XBUS window.
+    CdStatus { status: u32 },
+    /// XBUS device selection written by the guest.
+    XbusSelect { device: u32 },
     /// Free-form annotation emitted by a front end or a script.
     Marker { label: String },
 }
@@ -77,6 +110,7 @@ impl EventKind {
         match self {
             Self::SwiCall { .. } => "swi_call",
             Self::SwiReturn { .. } => "swi_return",
+            Self::SwiDiscarded { .. } => "swi_discarded",
             Self::Exception { .. } => "exception",
             Self::ExceptionReturn { .. } => "exception_return",
             Self::ModeChange { .. } => "mode_change",
@@ -93,7 +127,42 @@ impl EventKind {
             Self::ValueSeen { .. } => "value_seen",
             Self::Breakpoint { .. } => "breakpoint",
             Self::Watchpoint { .. } => "watchpoint",
+            Self::Reset { .. } => "reset",
+            Self::Disc { .. } => "disc",
+            Self::Nvram { .. } => "nvram",
+            Self::CdStatus { .. } => "cd_status",
+            Self::XbusSelect { .. } => "xbus_select",
             Self::Marker { .. } => "marker",
+        }
+    }
+
+    /// Heap bytes held by the payload strings.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::SwiDiscarded { reason, .. } => reason.len(),
+            Self::Exception {
+                exception,
+                from_mode,
+                to_mode,
+                ..
+            } => exception.len() + from_mode.len() + to_mode.len(),
+            Self::ExceptionReturn { from_mode, to_mode } => from_mode.len() + to_mode.len(),
+            Self::ModeChange { from, to } => from.len() + to.len(),
+            Self::ModuleLoad { name, .. } => name.as_ref().map(String::len).unwrap_or(0),
+            Self::ValueSeen { location, .. } => location.len(),
+            Self::Breakpoint { reason, .. } => reason.len(),
+            Self::Watchpoint { access, .. } => access.len(),
+            Self::Marker { label } => label.len(),
+            Self::Reset { scope, cause } => scope.len() + cause.len(),
+            Self::Disc {
+                action, from, to, ..
+            } => {
+                action.len()
+                    + from.as_ref().map(String::len).unwrap_or(0)
+                    + to.as_ref().map(String::len).unwrap_or(0)
+            }
+            Self::Nvram { op, .. } => op.len(),
+            _ => 0,
         }
     }
 
@@ -109,6 +178,8 @@ impl EventKind {
             | Self::Breakpoint { address, .. } => Some(*address),
             Self::ModuleLoad { base, .. } | Self::ModuleEntry { base, .. } => Some(*base),
             Self::PcReach { target } => Some(*target),
+            Self::Nvram { address, .. } => Some(*address),
+            Self::CdStatus { .. } | Self::XbusSelect { .. } => None,
             _ => None,
         }
     }
@@ -191,6 +262,14 @@ impl TraceEvent {
         serde_json::from_str(line)
     }
 
+    /// Heap bytes held by this event (used by the bounded trace buffer).
+    pub fn estimated_size(&self) -> usize {
+        std::mem::size_of::<TraceEvent>()
+            + self.mode.len()
+            + self.media.as_ref().map(String::len).unwrap_or(0)
+            + self.kind.heap_bytes()
+    }
+
     /// Named registers as a map, for differential comparison.
     pub fn register_map(&self) -> std::collections::BTreeMap<String, u32> {
         let mut map = std::collections::BTreeMap::new();
@@ -227,8 +306,10 @@ mod tests {
     #[test]
     fn round_trips_json() {
         let original = event(EventKind::SwiCall {
+            id: 1,
             number: 0x42,
             args: [1, 2, 3, 4],
+            depth: 1,
         });
         let parsed = TraceEvent::from_json(&original.to_json()).unwrap();
         assert_eq!(original, parsed);

@@ -77,15 +77,28 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
     map.insert("pc".into(), Value::String(hex(event.pc)));
     map.insert("mode".into(), Value::String(event.mode.clone()));
     match &event.kind {
-        EventKind::SwiCall { number, args } => {
+        EventKind::SwiCall {
+            id,
+            number,
+            args,
+            depth,
+        } => {
+            map.insert("swi_id".into(), json!(id));
             map.insert("swi_number".into(), json!(number));
+            map.insert("depth".into(), json!(depth));
             for (index, arg) in args.iter().enumerate() {
                 map.insert(format!("arg{index}"), json!(arg));
             }
         }
-        EventKind::SwiReturn { number, value } => {
+        EventKind::SwiReturn { id, number, value } => {
+            map.insert("swi_id".into(), json!(id));
             map.insert("swi_number".into(), json!(number));
             map.insert("return_value".into(), json!(value));
+        }
+        EventKind::SwiDiscarded { id, number, reason } => {
+            map.insert("swi_id".into(), json!(id));
+            map.insert("swi_number".into(), json!(number));
+            map.insert("reason".into(), json!(reason));
         }
         EventKind::Exception { vector, .. } => {
             map.insert("vector".into(), json!(vector));
@@ -142,6 +155,31 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
         }
         EventKind::Marker { label } => {
             map.insert("label".into(), json!(label));
+        }
+        EventKind::Reset { scope, cause } => {
+            map.insert("scope".into(), json!(scope));
+            map.insert("cause".into(), json!(cause));
+        }
+        EventKind::Disc {
+            action,
+            same_disc,
+            reset,
+            ..
+        } => {
+            map.insert("action".into(), json!(action));
+            map.insert("same_disc".into(), json!(same_disc));
+            map.insert("reset".into(), json!(reset));
+        }
+        EventKind::Nvram { op, address, value } => {
+            map.insert("op".into(), json!(op));
+            map.insert("nvram_address".into(), json!(address));
+            map.insert("value".into(), json!(value));
+        }
+        EventKind::CdStatus { status } => {
+            map.insert("status".into(), json!(status));
+        }
+        EventKind::XbusSelect { device } => {
+            map.insert("device".into(), json!(device));
         }
         EventKind::ModeChange { .. } | EventKind::ExceptionReturn { .. } => {}
     }
@@ -230,8 +268,10 @@ mod tests {
     fn swi_maps_to_bios_call() {
         let line = to_portable(
             &event(EventKind::SwiCall {
+                id: 1,
                 number: 0x42,
                 args: [1, 2, 3, 4],
+                depth: 1,
             }),
             "run1",
             "cpu0",

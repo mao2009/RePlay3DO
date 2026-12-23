@@ -14,7 +14,7 @@ pub mod savestate;
 
 pub use bios::{BiosImage, BiosSource};
 pub use bus::{BusEvent, DeviceBus, ResetKind, DRAM_SIZE, RAM_SIZE, ROM_SIZE, VRAM_SIZE};
-pub use debugger::{Debugger, MemoryRegion, StopReason};
+pub use debugger::{Debugger, DebuggerError, MemoryRegion, StopReason, ADDRESS_SPACE_LIMIT};
 pub use input::{
     InputState, PadState, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_START, PAD_UP,
 };

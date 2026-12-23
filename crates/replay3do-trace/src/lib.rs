@@ -24,6 +24,9 @@ pub mod portable;
 
 pub use aif::{AifHeader, AIF_MAGIC};
 pub use buffer::{TraceBuffer, TraceFilter};
-pub use diff::{diff_readers, Canonical, DiffOptions, DiffReport, Divergence, TraceFormat};
+pub use diff::{
+    diff_readers, Canonical, CanonicalValue, DiffError, DiffOptions, DiffReport, DiffResult,
+    Divergence, DivergenceKind, FieldChange, MatchStatus, Side, TraceFormat,
+};
 pub use event::{EventKind, TraceEvent, TRACE_SCHEMA_VERSION};
 pub use instruction::{InstructionRecord, TraceHeader};

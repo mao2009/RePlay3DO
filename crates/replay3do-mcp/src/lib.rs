@@ -39,11 +39,13 @@ pub const DEFAULT_EVENT_LIMIT: usize = 65_536;
 pub const MAX_EVENT_LIMIT: usize = 1_000_000;
 /// Maximum instructions in one disassembly reply.
 pub const MAX_DISASSEMBLY: usize = 256;
+/// Maximum serialized bytes of structured events in one reply.
+pub const MAX_TOOL_RESPONSE_BYTES: usize = 4 << 20;
 /// Downscaled framebuffer digest grid (columns x rows).
 const DIGEST_COLS: u32 = 16;
 const DIGEST_ROWS: u32 = 12;
 /// Highest valid address in the 3DO memory map (ANVIL ROM alias + 1 MiB).
-pub const ADDRESS_SPACE_LIMIT: u32 = 0x0800_0000;
+pub const ADDRESS_SPACE_LIMIT: u32 = replay3do_core::debugger::ADDRESS_SPACE_LIMIT;
 
 /// A tool-level error returned to the MCP client.
 #[derive(Debug, Clone)]
@@ -52,6 +54,12 @@ pub struct ToolError(pub String);
 impl ToolError {
     fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
+    }
+}
+
+impl From<replay3do_core::DebuggerError> for ToolError {
+    fn from(value: replay3do_core::DebuggerError) -> Self {
+        Self(value.to_string())
     }
 }
 
@@ -264,13 +272,9 @@ impl McpServer {
                 tool("debugger_add_value_watch", "Stop when a value appears in a register or a memory write.", json!({"type": "object", "properties": {"value": {"type": "integer"}, "registers": {"type": "boolean"}, "memory": {"type": "boolean"}}, "required": ["value"]})),
                 tool("debugger_trace_start", "Start bounded structured event tracing.", json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_EVENT_LIMIT}, "kind": {"type": "array", "items": {"type": "string"}}, "address_min": {"type": "integer"}, "address_max": {"type": "integer"}}})),
                 tool("debugger_trace_stop", "Stop structured event tracing.", json!({"type": "object", "properties": {}})),
+                tool("debugger_scan_modules", "Scan DRAM for AIF headers and register them as modules (mutates debugger state only).", json!({"type": "object", "properties": {}})),
             ]);
         }
-        tools.push(tool(
-            "debugger_scan_modules",
-            "Scan DRAM for AIF headers and register them as modules.",
-            json!({"type": "object", "properties": {}}),
-        ));
         if self.debug {
             tools.push(tool(
                 "write_memory",
@@ -589,7 +593,14 @@ impl McpServer {
                 "events_retained": self.machine.debugger.trace.len(),
                 "events_dropped": self.machine.debugger.trace.dropped(),
                 "events_emitted": self.machine.debugger.events_emitted,
+                "events_rejected_oversized": self.machine.debugger.trace.rejected_oversized(),
+                "retained_bytes": self.machine.debugger.trace.retained_bytes(),
+                "peak_bytes": self.machine.debugger.trace.peak_bytes(),
                 "instructions_retained": self.machine.debugger.instruction_trace.len(),
+                "swi_frames_open": self.machine.debugger.swi_frames_open(),
+                "swi_frames_discarded": self.machine.debugger.swi_frames_discarded,
+                "swi_returns_unmatched": self.machine.debugger.swi_returns_unmatched,
+                "swi_returns_ambiguous": self.machine.debugger.swi_returns_ambiguous,
             }))),
             "debugger_get_registers" => Ok(text_content(json!({
                 "registers": self.machine.registers(),
@@ -599,49 +610,47 @@ impl McpServer {
             "debugger_disassemble" => {
                 let address = arg_u32(args, "address")?;
                 check_address(address, 4)?;
-                let count = args
-                    .get("count")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(16)
-                    .clamp(1, MAX_DISASSEMBLY as u64) as usize;
+                let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(16);
+                if !(1..=MAX_DISASSEMBLY as u64).contains(&count) {
+                    return Err(ToolError::new(format!(
+                        "count must be between 1 and {MAX_DISASSEMBLY}"
+                    )));
+                }
+                let count = count as usize;
                 Ok(text_content(json!({
                     "address": address,
                     "count": count,
-                    "lines": self.machine.disassemble(address, count),
+                    "lines": self.machine.disassemble(address, count)?,
                 })))
             }
             "debugger_get_events" => {
                 let filter = trace_filter(args)?;
                 let limit = query_limit(args)?;
                 let after = args.get("after_sequence").and_then(|v| v.as_u64());
-                let events: Vec<Value> = self
-                    .machine
-                    .query_events(&filter, limit, after)
-                    .into_iter()
-                    .map(|event| serde_json::to_value(event).unwrap_or(Value::Null))
-                    .collect();
+                let (events, truncated) =
+                    event_values(self.machine.query_events(&filter, limit, after));
                 Ok(text_content(json!({
                     "count": events.len(),
+                    "truncated": truncated,
                     "events": events,
                 })))
             }
             "debugger_trace_query" => {
                 let filter = trace_filter(args)?;
                 let limit = query_limit(args)?;
-                let events: Vec<Value> = self
-                    .machine
-                    .query_events(&filter, limit, None)
-                    .into_iter()
-                    .map(|event| serde_json::to_value(event).unwrap_or(Value::Null))
-                    .collect();
+                let (events, truncated) =
+                    event_values(self.machine.query_events(&filter, limit, None));
                 Ok(text_content(json!({
                     "counts": self.machine.trace_counts(),
                     "retained": self.machine.debugger.trace.len(),
+                    "retained_bytes": self.machine.debugger.trace.retained_bytes(),
                     "dropped": self.machine.debugger.trace.dropped(),
+                    "dropped_by_bytes": self.machine.debugger.trace.dropped_by_bytes(),
+                    "truncated": truncated,
                     "events": events,
                 })))
             }
-            "debugger_scan_modules" => {
+            "debugger_scan_modules" if self.debug => {
                 let found = self.machine.scan_modules();
                 Ok(text_content(json!({
                     "found": found,
@@ -922,6 +931,26 @@ fn parse_break_condition(value: &Value) -> Result<BreakCondition, ToolError> {
         }),
         other => Err(ToolError::new(format!("unknown condition type '{other}'"))),
     }
+}
+
+/// Serialize events until the reply byte budget is reached.
+fn event_values(events: Vec<&replay3do_trace::TraceEvent>) -> (Vec<Value>, bool) {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for event in events {
+        let value = serde_json::to_value(event).unwrap_or(Value::Null);
+        let size = serde_json::to_string(&value)
+            .map(|text| text.len())
+            .unwrap_or(0);
+        if bytes + size > MAX_TOOL_RESPONSE_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes += size;
+        out.push(value);
+    }
+    (out, truncated)
 }
 
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
@@ -1284,6 +1313,52 @@ mod tests {
             .unwrap()
             .iter()
             .any(|entry| entry[0] == "svc_r13"));
+    }
+
+    fn state_digest(server: &McpServer) -> (Vec<u32>, u64, u64, u64, usize, usize) {
+        let ram = server.machine.bus.ram.iter().fold(0u64, |acc, byte| {
+            acc.wrapping_mul(131).wrapping_add(*byte as u64)
+        });
+        (
+            server.machine.cpu.r.to_vec(),
+            server.machine.cpu.cycles,
+            server.machine.cpu.stats.instructions,
+            ram,
+            server.machine.debugger.trace.len(),
+            server.machine.debugger.trace.retained_bytes(),
+        )
+    }
+
+    #[test]
+    fn read_only_debugger_tools_do_not_change_machine_state() {
+        let mut s = server_with_debug(true);
+        call(&mut s, "debugger_trace_start", json!({"limit": 1000}));
+        call(&mut s, "run_frames", json!({"count": 1}));
+        let before = state_digest(&s);
+        for (name, arguments) in [
+            ("debugger_status", json!({})),
+            ("debugger_get_registers", json!({})),
+            ("debugger_get_memory_map", json!({})),
+            ("debugger_disassemble", json!({"address": 0, "count": 4})),
+            ("debugger_get_events", json!({"limit": 10})),
+            ("debugger_trace_query", json!({"limit": 10})),
+            ("get_performance", json!({})),
+            ("read_registers", json!({})),
+        ] {
+            let resp = call(&mut s, name, arguments);
+            assert!(resp.get("error").is_none(), "{name}: {resp}");
+        }
+        assert_eq!(before, state_digest(&s));
+    }
+
+    #[test]
+    fn module_scan_mutates_debugger_state_and_is_debug_only() {
+        let mut read_only = server();
+        let names = tool_names(&mut read_only);
+        assert!(!names.contains(&"debugger_scan_modules".to_string()));
+        let mut debug = server_with_debug(true);
+        let resp = call(&mut debug, "debugger_scan_modules", json!({}));
+        assert!(resp["result"]["structuredContent"]["found"].is_u64());
     }
 
     #[test]

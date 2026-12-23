@@ -267,7 +267,11 @@ impl Machine {
         self.debugger.query_events(filter, limit, after_sequence)
     }
 
-    pub fn set_breakpoint(&mut self, address: u32, condition: Option<BreakCondition>) -> usize {
+    pub fn set_breakpoint(
+        &mut self,
+        address: u32,
+        condition: Option<BreakCondition>,
+    ) -> Option<usize> {
         self.debugger.add_breakpoint(address, condition)
     }
 
@@ -281,7 +285,7 @@ impl Machine {
         end_address: u32,
         access: WatchAccess,
         value: Option<u32>,
-    ) -> usize {
+    ) -> Option<usize> {
         self.debugger
             .add_watchpoint(address, end_address, access, value)
     }
@@ -290,7 +294,7 @@ impl Machine {
         self.debugger.clear_watchpoints();
     }
 
-    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> usize {
+    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> Option<usize> {
         self.debugger.add_value_watch(value, registers, memory)
     }
 
@@ -350,7 +354,11 @@ impl Machine {
     }
 
     /// Disassemble guest memory without changing device state.
-    pub fn disassemble(&mut self, address: u32, count: usize) -> Vec<String> {
+    pub fn disassemble(
+        &mut self,
+        address: u32,
+        count: usize,
+    ) -> Result<Vec<String>, crate::debugger::DebuggerError> {
         self.debugger.disassemble(&mut self.bus, address, count)
     }
 
@@ -381,17 +389,55 @@ impl Machine {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_cause("explicit");
+    }
+
+    /// Reset and record why it happened (`explicit`, `clio`, `disc_swap`).
+    pub fn reset_with_cause(&mut self, cause: &str) {
+        self.record_event(replay3do_trace::EventKind::Reset {
+            scope: "begin".to_string(),
+            cause: cause.to_string(),
+        });
         self.cpu.reset();
         self.bus.reset();
-        self.log("machine reset".to_string());
+        let media = self.bus.media.current_label();
+        let bios_crc32 = self.bios.crc32;
+        let frame = self.frames;
+        self.debugger
+            .on_reset(&self.cpu, frame, bios_crc32, &media, cause);
+        // Every reset is the same synchronous path in this model; the scopes
+        // make the affected units explicit for trace consumers.
+        for scope in ["machine", "cpu", "cd", "xbus", "complete"] {
+            self.record_event(replay3do_trace::EventKind::Reset {
+                scope: scope.to_string(),
+                cause: cause.to_string(),
+            });
+        }
+        self.log(format!("machine reset ({cause})"));
+    }
+
+    /// Record an out-of-band event (no instruction executed).
+    fn record_event(&mut self, kind: replay3do_trace::EventKind) {
+        let media = self.bus.media.current_label();
+        let pc = self.cpu.pc();
+        self.debugger
+            .emit(kind, &self.cpu, self.frames, self.bios.crc32, &media, pc);
     }
 
     pub fn insert_disc(&mut self, path: impl AsRef<Path>) -> Result<SwapReport, MachineError> {
         let report = self.bus.media.insert_path(path)?;
-        if report.reset_action() == ResetAction::Reset && !report.same_disc {
-            self.reset();
+        let reset = report.reset_action() == ResetAction::Reset && !report.same_disc;
+        if reset {
+            self.reset_with_cause("disc_swap");
         }
         self.bus.cdrom.notify_disc_change(true);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: if report.same_disc { "reinsert" } else { "swap" }.to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: report.same_disc,
+            reset,
+        });
         self.log(format!(
             "disc insert: {} -> {} (policy {}, reset {:?})",
             report.from.clone().unwrap_or_else(|| "none".into()),
@@ -404,16 +450,31 @@ impl Machine {
 
     pub fn insert_disc_index(&mut self, index: usize) -> Result<SwapReport, MachineError> {
         let report = self.bus.media.insert_index(index)?;
-        if report.reset_action() == ResetAction::Reset && !report.same_disc {
-            self.reset();
+        let reset = report.reset_action() == ResetAction::Reset && !report.same_disc;
+        if reset {
+            self.reset_with_cause("disc_swap");
         }
         self.bus.cdrom.notify_disc_change(true);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: if report.same_disc { "reinsert" } else { "swap" }.to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: report.same_disc,
+            reset,
+        });
         Ok(report)
     }
 
     pub fn eject_disc(&mut self) -> SwapReport {
         let report = self.bus.media.eject();
         self.bus.cdrom.notify_disc_change(false);
+        self.record_event(replay3do_trace::EventKind::Disc {
+            action: "eject".to_string(),
+            from: report.from.clone(),
+            to: report.to.clone(),
+            same_disc: false,
+            reset: false,
+        });
         report
     }
 
@@ -512,7 +573,7 @@ impl Machine {
         while self.cpu.cycles < target {
             if let Some(kind) = self.bus.reset_request.take() {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
-                self.reset();
+                self.reset_with_cause("clio");
                 target = self.cpu.cycles + CYCLES_PER_FRAME;
             }
             if self.pc_set_enabled {
@@ -723,13 +784,42 @@ impl Machine {
     }
 
     pub fn save_nvram(&mut self, path: impl AsRef<Path>) -> Result<(), MachineError> {
-        self.bus.nvram.save(path)?;
+        let result = self.bus.nvram.save(path);
+        self.record_nvram_persistence(if result.is_ok() {
+            "flush_ok"
+        } else {
+            "flush_error"
+        });
+        result?;
         Ok(())
     }
 
     pub fn save_nvram_if_dirty(&mut self) -> Result<(), MachineError> {
-        self.bus.nvram.save_if_dirty()?;
+        if !self.bus.nvram.dirty {
+            return Ok(());
+        }
+        if self.bus.nvram.path.is_none() {
+            self.record_nvram_persistence("flush_skipped");
+            return Ok(());
+        }
+        let result = self.bus.nvram.save_if_dirty();
+        self.record_nvram_persistence(if result.is_ok() {
+            "flush_ok"
+        } else {
+            "flush_error"
+        });
+        result?;
         Ok(())
+    }
+
+    fn record_nvram_persistence(&mut self, op: &str) {
+        // The checksum identifies the image without disclosing its contents.
+        let hash = crc32fast::hash(&self.bus.nvram.data);
+        self.record_event(replay3do_trace::EventKind::Nvram {
+            op: op.to_string(),
+            address: 0,
+            value: hash,
+        });
     }
 
     pub fn performance(&self) -> Performance {
@@ -878,6 +968,7 @@ impl Machine {
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
         self.bus.media = media;
+        self.record_nvram_persistence("restore");
         self.log("save state loaded".to_string());
         Ok(())
     }
@@ -922,6 +1013,75 @@ mod tests {
             m.load_state_bytes(&state.encode()),
             Err(MachineError::Media(_))
         ));
+    }
+
+    #[test]
+    fn reset_records_every_affected_scope() {
+        let mut m = machine();
+        m.enable_event_trace(100);
+        m.reset();
+        let scopes: Vec<String> = m
+            .debugger
+            .trace
+            .iter()
+            .filter_map(|event| match &event.kind {
+                replay3do_trace::EventKind::Reset { scope, .. } => Some(scope.clone()),
+                _ => None,
+            })
+            .collect();
+        for scope in ["begin", "machine", "cpu", "cd", "xbus", "complete"] {
+            assert!(scopes.contains(&scope.to_string()), "missing {scope}");
+        }
+    }
+
+    #[test]
+    fn disc_insert_and_eject_record_media_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 4]).unwrap();
+        let mut m = machine();
+        m.enable_event_trace(100);
+        m.insert_disc(&iso).unwrap();
+        m.eject_disc();
+        let actions: Vec<String> = m
+            .debugger
+            .trace
+            .iter()
+            .filter_map(|event| match &event.kind {
+                replay3do_trace::EventKind::Disc { action, .. } => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, vec!["swap".to_string(), "eject".to_string()]);
+    }
+
+    #[test]
+    fn nvram_persistence_records_a_checksum_not_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("save.nvram");
+        let mut m = Machine::new(MachineConfig {
+            nvram_path: Some(path),
+            ..MachineConfig::default()
+        })
+        .unwrap();
+        m.enable_event_trace(100);
+        m.bus.nvram.write(0, 0x42);
+        m.save_nvram_if_dirty().unwrap();
+        let event = m
+            .debugger
+            .trace
+            .iter()
+            .find(|event| matches!(event.kind, replay3do_trace::EventKind::Nvram { .. }))
+            .unwrap();
+        match &event.kind {
+            replay3do_trace::EventKind::Nvram { op, address, value } => {
+                assert_eq!(op, "flush_ok");
+                assert_eq!(*address, 0);
+                assert_eq!(*value, crc32fast::hash(&m.bus.nvram.data));
+                assert_ne!(*value, 0x42);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
