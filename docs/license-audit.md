@@ -701,3 +701,76 @@ is not resolved by this round; the remaining technical items are the DSP
 tag/MUX/multiplier encodings, the CLIP guard and feedback layout, the ROM wait
 figure, the CD fixed response bytes, the READ_ID persona and the MADAM table
 entries that could not be derived.
+
+## 16.8 Round 16: license-analyzer-rs v0.1.0 integration (measured)
+
+The previous rounds recorded that `license-analyzer-rs` was not usable
+(§14.4, §16.4). In round 16 the upstream repository now has a v0.1.0
+implementation, so it is integrated as a development/CI tool.
+
+| Item | Value |
+|---|---|
+| Tool | `license-analyzer` (crate `license-cli`) |
+| Version | 0.1.0, reported as `tool_version` in every JSON report |
+| Source | `https://github.com/mao2009/license-analyzer-rs`, `origin/main` |
+| Commit | `df9dc1b` ("v0.1.0: ライセンス解析基盤の初期実装") |
+| Release tag | none published; the commit is the v0.1.0 state |
+| Local checkout before | `1924118` (Initial commit, no analyzer code) |
+| Rust toolchain | 1.100.1 (the tool declares MSRV 1.95) |
+| Runner | `scripts/license-analyze.sh` |
+
+Commands (project root, JSON to a scratch directory):
+
+```text
+license-analyzer --path . scan --format json
+license-analyzer --path . dependencies --format json
+```
+
+`check`, `report` and `provenance` were **not** run: they require a
+`license.contract.toml`/`provenance.toml`, and a contract declares the target
+project license, which is an Owner decision (LA-01). A missing contract is not
+a pass; the tool correctly reports it as `LIC060` CRITICAL.
+
+### 16.8.1 Results (measured at `9fb7d9c` plus round-16 work)
+
+`scan`: status COMPLETE, 63 files / 371,398 bytes analysed, 2 diagnostics:
+
+| ID | Severity | Finding |
+|---|---|---|
+| LIC012 | MINOR | No project license declaration in the root manifest (Owner decision) |
+| LIC016 | INFO | 51 of 51 source files have no SPDX header (optional under the project license) |
+
+`dependencies`: status COMPLETE, 169 packages (11 workspace members, 146
+transitive, 19 direct): 20 diagnostics, 7 MAJOR / MERGE_BLOCKER.
+
+| ID | Count | Meaning |
+|---|---|---|
+| LIC024 | 11 | Workspace crate declares neither `license` nor `license-file` (7 MAJOR, 4 MEDIUM): the same LA-01 Owner decision, **not** a third-party incompatibility |
+| LIC023 | 9 | Duplicate crate versions resolved (INFO, OPTIONAL; e.g. `bitflags` 1.3.2/2.13.2) |
+
+No third-party dependency was reported with an unknown or disallowed
+license. The previous dependency inventory (§16.7.1) therefore stands: no
+third-party license is incompatible with MIT distribution.
+
+### 16.8.2 Comparison with the previous analysis
+
+There is no earlier machine-readable analyzer result to diff: the tool did not
+exist in a usable form. Compared with the hand-maintained audit, the new
+detections are the two project-level facts above (no license declaration, no
+SPDX headers) and the duplicate-version inventory; nothing previously classified
+as resolved re-appeared. No finding was reclassified as a false positive:
+LIC024 on the first-party crates is accurate, it just reflects the pending
+Owner decision.
+
+### 16.8.3 Feedback to license-analyzer-rs
+
+* `provenance --format json` with no ledger present reports
+  `provenance ledger path escapes the analysis root: provenance.toml`
+  (LIC041 MAJOR). The path does not escape the root; the ledger is simply
+  missing. A "missing ledger" message would be accurate and would not suggest a
+  traversal. Filed upstream as
+  https://github.com/mao2009/license-analyzer-rs/issues/4 (root cause:
+  `load_ledger` maps every `PathError` to `ProvenanceError::Escape`).
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The analyzer adds
+evidence, not a license decision.

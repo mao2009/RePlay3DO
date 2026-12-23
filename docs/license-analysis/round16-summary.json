@@ -1,0 +1,138 @@
+{
+  "schema": "replay3do-license-analysis-summary/1",
+  "tool": {
+    "name": "license-analyzer",
+    "version": "0.1.0",
+    "source": "https://github.com/mao2009/license-analyzer-rs",
+    "commit": "df9dc1b",
+    "release": "v0.1.0"
+  },
+  "commands": [
+    "license-analyzer --path . scan --format json",
+    "license-analyzer --path . dependencies --format json"
+  ],
+  "scan": {
+    "status": "COMPLETE",
+    "analyzed_files": 63,
+    "summary": {
+      "diagnostics": 2,
+      "merge_blockers": 0,
+      "critical": 0,
+      "major": 0,
+      "medium": 0,
+      "minor": 1,
+      "info": 1,
+      "by_id": {
+        "LIC012": 1,
+        "LIC016": 1
+      }
+    },
+    "diagnostics": [
+      {
+        "id": "LIC012",
+        "severity": "MINOR",
+        "disposition": "FOLLOW_UP",
+        "title": "No project license declaration found",
+        "message": "No package.license or workspace.package.license was found in the root manifest.",
+        "location": {
+          "path": "Cargo.toml"
+        }
+      },
+      {
+        "id": "LIC016",
+        "severity": "INFO",
+        "disposition": "OPTIONAL",
+        "title": "Source files without an SPDX header",
+        "message": "51 of 51 source files have no SPDX-License-Identifier header",
+        "location": {}
+      }
+    ]
+  },
+  "dependencies": {
+    "status": "COMPLETE",
+    "counts": {
+      "build": 0,
+      "dev": 3,
+      "direct": 19,
+      "duplicate_names": 9,
+      "git": 0,
+      "normal": 19,
+      "optional_declared": 1,
+      "packages": 169,
+      "packages_without_license": 11,
+      "path": 11,
+      "target_specific_declared": 0,
+      "transitive": 146,
+      "workspace_members": 11
+    },
+    "summary": {
+      "diagnostics": 20,
+      "merge_blockers": 7,
+      "critical": 0,
+      "major": 7,
+      "medium": 4,
+      "minor": 0,
+      "info": 9,
+      "by_id": {
+        "LIC023": 9,
+        "LIC024": 11
+      }
+    },
+    "diagnostics": [
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-clio 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-core 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-cpu 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-dsp 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-madam 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-mcp 0.1.0-alpha.1 declares neither license nor license-file"
+      },
+      {
+        "id": "LIC024",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Dependency license is unknown",
+        "message": "replay3do-media 0.1.0-alpha.1 declares neither license nor license-file"
+      }
+    ]
+  },
+  "notes": [
+    "All seven MAJOR/MERGE_BLOCKER dependency findings are LIC024 on first-party workspace crates that declare no license; that is the Owner license decision, not a third-party incompatibility.",
+    "No third-party dependency was flagged as a disallowed license by the analyzer at this version.",
+    "`check`/`report` are not run: they require an Owner-approved license contract, which the repository does not have yet."
+  ]
+}
