@@ -176,6 +176,11 @@ pub struct ModuleRegion {
     /// True when the header was seen in a DMA target (loaded evidence) or
     /// explicitly registered; false for a passive scan.
     pub verified: bool,
+    /// Whether the entry instruction has actually retired. Reaching the PC
+    /// is not enough.
+    pub entry_executed: bool,
+    /// Number of times the entry instruction retired.
+    pub entry_executions: u64,
 }
 
 /// Why the machine stopped.
@@ -298,6 +303,43 @@ struct SwiFrame {
     caller_mode: Mode,
     /// Nesting depth at entry (1 for the outermost frame).
     depth: usize,
+    /// Optional guest task identity at entry (set by the front end).
+    task: Option<u64>,
+    /// Trace session at entry.
+    session: u64,
+}
+
+/// Serializable view of an open SWI frame.
+#[derive(Debug, Clone, Serialize)]
+pub struct SwiFrameInfo {
+    pub id: u64,
+    pub number: u32,
+    pub call_pc: u32,
+    pub return_pc: u32,
+    pub lr: u32,
+    pub cpsr: u32,
+    pub spsr: u32,
+    pub caller_mode: String,
+    pub depth: usize,
+    pub task: Option<u64>,
+    pub session: u64,
+}
+
+/// Outcome counters for SWI call/return pairing.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct SwiPairingStats {
+    /// Return matched one frame by mode, return PC and (when known) task.
+    pub exact_match: u64,
+    /// Supervisor return that matched no frame; frames were left open.
+    pub ambiguous: u64,
+    /// Supervisor return with no open frame at all.
+    pub unmatched: u64,
+    /// Frame abandoned (reset, overflow or superseded by a non-LIFO return).
+    pub discarded: u64,
+    /// Frame abandoned because of a reset/session boundary.
+    pub session_boundary: u64,
+    /// Frames whose PC/mode matched but whose task identity differed.
+    pub task_mismatch: u64,
 }
 
 /// Debugger state owned by [`crate::Machine`].
@@ -339,6 +381,12 @@ pub struct Debugger {
     pub swi_returns_unmatched: u64,
     /// Returns that matched a frame only partially (mode or PC mismatch).
     pub swi_returns_ambiguous: u64,
+    /// Pairing outcome counters.
+    pub swi_stats: SwiPairingStats,
+    /// Guest task identity, when the front end can supply one.
+    current_task: Option<u64>,
+    /// Monotonic trace session, used to mark frames across boundaries.
+    trace_session: u64,
     current_module: Option<usize>,
 }
 
@@ -376,6 +424,9 @@ impl Debugger {
             swi_frames_discarded: 0,
             swi_returns_unmatched: 0,
             swi_returns_ambiguous: 0,
+            swi_stats: SwiPairingStats::default(),
+            current_task: None,
+            trace_session: 0,
             current_module: None,
         }
     }
@@ -390,6 +441,7 @@ impl Debugger {
         self.sequence = 0;
         self.events_emitted = 0;
         self.events_dropped = 0;
+        self.trace_session = self.trace_session.wrapping_add(1);
     }
 
     pub fn stop_event_trace(&mut self) {
@@ -581,9 +633,11 @@ impl Debugger {
 
     /// Register a module region.
     ///
-    /// A module with the same base is replaced; a region overlapping a
-    /// different module is rejected. The outcome is explicit so callers can
-    /// report unloads and rejections instead of guessing.
+    /// A module with the same base is replaced, but the replacement must not
+    /// overlap any *other* registered region: the candidate is excluded from
+    /// the overlap check and the replacement is committed atomically only
+    /// after every check passes. A rejected registration leaves the old
+    /// region untouched.
     pub fn add_module(
         &mut self,
         base: u32,
@@ -599,24 +653,24 @@ impl Debugger {
                 reason: "address overflow".to_string(),
             };
         };
-        let overlap = self.modules.iter().position(|module| {
-            let module_end = module.base.saturating_add(module.size.max(4));
-            base < module_end && module.base < base_end
-        });
-        let replaced = match overlap {
-            Some(index) if self.modules[index].base == base => Some(self.modules.remove(index)),
-            Some(index) => {
-                return ModuleRegistration::Rejected {
-                    base,
-                    reason: format!(
-                        "overlaps module {} at 0x{:08x}",
-                        self.modules[index].id, self.modules[index].base
-                    ),
-                }
-            }
-            None => None,
-        };
-        if replaced.is_none() && self.modules.len() >= MAX_MODULES {
+        if entry < base || entry >= ADDRESS_SPACE_LIMIT {
+            return ModuleRegistration::Rejected {
+                base,
+                reason: format!("entry 0x{entry:08x} is outside the module address space"),
+            };
+        }
+        let candidate = self.modules.iter().position(|module| module.base == base);
+        if let Some((_, other)) = self.modules.iter().enumerate().find(|(index, module)| {
+            Some(*index) != candidate
+                && base < module.base.saturating_add(module.size.max(4))
+                && module.base < base_end
+        }) {
+            return ModuleRegistration::Rejected {
+                base,
+                reason: format!("overlaps module {} at 0x{:08x}", other.id, other.base),
+            };
+        }
+        if candidate.is_none() && self.modules.len() >= MAX_MODULES {
             return ModuleRegistration::Rejected {
                 base,
                 reason: "module limit".to_string(),
@@ -633,11 +687,19 @@ impl Debugger {
             name,
             source: source.to_string(),
             verified: source == "aif_dma" || source == "registered",
+            entry_executed: false,
+            entry_executions: 0,
         };
-        self.modules.push(module.clone());
-        match replaced {
-            Some(old) => ModuleRegistration::Replaced { old, new: module },
-            None => ModuleRegistration::Added { module },
+        match candidate {
+            Some(index) => {
+                let old = std::mem::replace(&mut self.modules[index], module.clone());
+                self.current_module = None;
+                ModuleRegistration::Replaced { old, new: module }
+            }
+            None => {
+                self.modules.push(module.clone());
+                ModuleRegistration::Added { module }
+            }
         }
     }
 
@@ -691,6 +753,41 @@ impl Debugger {
     /// Number of SWI frames currently open.
     pub fn swi_frames_open(&self) -> usize {
         self.swi_stack.len()
+    }
+
+    /// Set the guest task identity used to disambiguate equal return PCs.
+    /// Portfolio-specific task discovery belongs to the front end, not to the
+    /// emulator: this is only the generic hook.
+    pub fn set_task_identity(&mut self, task: Option<u64>) {
+        self.current_task = task;
+    }
+
+    pub fn task_identity(&self) -> Option<u64> {
+        self.current_task
+    }
+
+    pub fn trace_session(&self) -> u64 {
+        self.trace_session
+    }
+
+    /// Snapshot of the open SWI frames (oldest first) for debugger clients.
+    pub fn swi_frames(&self) -> Vec<SwiFrameInfo> {
+        self.swi_stack
+            .iter()
+            .map(|swi| SwiFrameInfo {
+                id: swi.id,
+                number: swi.number,
+                call_pc: swi.call_pc,
+                return_pc: swi.return_pc,
+                lr: swi.lr,
+                cpsr: swi.cpsr,
+                spsr: swi.spsr,
+                caller_mode: swi.caller_mode.name().to_string(),
+                depth: swi.depth,
+                task: swi.task,
+                session: swi.session,
+            })
+            .collect()
     }
 
     fn stop(&mut self, reason: StopReason) {
@@ -827,6 +924,38 @@ impl Debugger {
         }
     }
 
+    /// Record that the instruction at `pc` retired inside a module region.
+    fn note_module_execution(
+        &mut self,
+        pc: u32,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        let Some(index) = self.modules.iter().position(|module| {
+            pc == module.entry
+                || (pc >= module.base && pc.wrapping_sub(module.base) < module.size.max(4))
+        }) else {
+            return;
+        };
+        let module = &mut self.modules[index];
+        module.entry_executions += 1;
+        if module.entry_executed {
+            return;
+        }
+        module.entry_executed = true;
+        let (base, entry) = (module.base, module.entry);
+        self.emit(
+            EventKind::ModuleEntryExecuted { base, entry },
+            cpu,
+            frame,
+            bios_crc32,
+            media,
+            pc,
+        );
+    }
+
     fn check_module_entry(
         &mut self,
         pc: u32,
@@ -880,6 +1009,10 @@ impl Debugger {
 
         let events: Vec<CpuEventKind> = cpu.drain_events().into_iter().map(|e| e.kind).collect();
         self.handle_cpu_events(&events, bus, cpu, frame, bios_crc32, media, pc_before);
+
+        if insn_valid {
+            self.note_module_execution(pc_before, cpu, frame, bios_crc32, media);
+        }
 
         for event in bus.take_step_events() {
             match event {
@@ -1031,104 +1164,7 @@ impl Debugger {
         }
 
         for event in bus.cdrom.take_events() {
-            let kind = match event {
-                crate::cdrom::CdEvent::CommandByte { request, value } => EventKind::CdTrace {
-                    request,
-                    event: "command_byte".to_string(),
-                    command: Some(value as u32),
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-                crate::cdrom::CdEvent::PacketComplete { request, command } => EventKind::CdTrace {
-                    request,
-                    event: "packet_complete".to_string(),
-                    command: Some(command as u32),
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-                crate::cdrom::CdEvent::CommandAccepted {
-                    request,
-                    command,
-                    read,
-                } => EventKind::CdTrace {
-                    request,
-                    event: if read {
-                        "command_accepted_read".to_string()
-                    } else {
-                        "command_accepted".to_string()
-                    },
-                    command: Some(command as u32),
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-                crate::cdrom::CdEvent::ReadBegin {
-                    request,
-                    lba,
-                    sectors,
-                } => EventKind::CdTrace {
-                    request,
-                    event: "read_begin".to_string(),
-                    command: Some(0x10),
-                    lba: Some(lba),
-                    sectors: Some(sectors),
-                    status: None,
-                },
-                crate::cdrom::CdEvent::SectorReady {
-                    request,
-                    lba,
-                    queued,
-                } => EventKind::CdTrace {
-                    request,
-                    event: "sector_ready".to_string(),
-                    command: Some(0x10),
-                    lba: Some(lba),
-                    sectors: Some(queued),
-                    status: None,
-                },
-                crate::cdrom::CdEvent::ReadError { request, status } => EventKind::CdTrace {
-                    request,
-                    event: "read_error".to_string(),
-                    command: None,
-                    lba: None,
-                    sectors: None,
-                    status: Some(status),
-                },
-                crate::cdrom::CdEvent::Interrupt { request, delivered } => EventKind::CdTrace {
-                    request,
-                    event: if delivered {
-                        "interrupt_delivered".to_string()
-                    } else {
-                        "interrupt_level".to_string()
-                    },
-                    command: None,
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-                crate::cdrom::CdEvent::Reset => EventKind::CdTrace {
-                    request: 0,
-                    event: "reset".to_string(),
-                    command: None,
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-                crate::cdrom::CdEvent::DiscChange { inserted } => EventKind::CdTrace {
-                    request: 0,
-                    event: if inserted {
-                        "disc_insert".to_string()
-                    } else {
-                        "disc_eject".to_string()
-                    },
-                    command: None,
-                    lba: None,
-                    sectors: None,
-                    status: None,
-                },
-            };
+            let kind = cd_trace_kind(event);
             self.emit(kind, cpu, frame, bios_crc32, media, pc_before);
         }
 
@@ -1150,13 +1186,15 @@ impl Debugger {
         reason: &str,
     ) {
         let frames: Vec<SwiFrame> = std::mem::take(&mut self.swi_stack);
+        self.trace_session = self.trace_session.wrapping_add(1);
         for swi in frames {
             self.swi_frames_discarded += 1;
+            self.swi_stats.session_boundary += 1;
             self.emit(
                 EventKind::SwiDiscarded {
                     id: swi.id,
                     number: swi.number,
-                    reason: format!("reset ({reason})"),
+                    reason: format!("session boundary ({reason})"),
                 },
                 cpu,
                 frame,
@@ -1231,6 +1269,8 @@ impl Debugger {
                                 spsr,
                                 caller_mode: from_mode,
                                 depth: depth as usize,
+                                task: self.current_task,
+                                session: self.trace_session,
                             });
                             EventKind::SwiCall {
                                 id,
@@ -1286,7 +1326,7 @@ impl Debugger {
                     from_mode,
                     to_mode,
                     pc,
-                    spsr,
+                    ..
                 } => {
                     self.emit(
                         EventKind::ExceptionReturn {
@@ -1300,59 +1340,28 @@ impl Debugger {
                         pc_before,
                     );
                     if from_mode == Mode::Supervisor {
-                        match self.swi_stack.last() {
-                            Some(swi) if swi.caller_mode == to_mode && swi.return_pc == pc => {
-                                let swi = self.swi_stack.pop().unwrap();
-                                self.emit(
-                                    EventKind::SwiReturn {
-                                        id: swi.id,
-                                        number: swi.number,
-                                        value: cpu.r[0],
-                                    },
-                                    cpu,
-                                    frame,
-                                    bios_crc32,
-                                    media,
-                                    pc,
-                                );
+                        let open = self.swi_stack.len();
+                        let matching = self.swi_stack.iter().rposition(|swi| {
+                            if swi.return_pc != pc || swi.caller_mode != to_mode {
+                                return false;
                             }
-                            Some(_swi) => {
-                                // Supervisor is shared by the SWI handler,
-                                // nested handlers, task switches and other
-                                // kernel returns. A mode or PC mismatch is
-                                // reported, never silently paired.
-                                self.swi_returns_ambiguous += 1;
-                                self.swi_frames_discarded += 1;
+                            match (swi.task, self.current_task) {
+                                (Some(frame_task), Some(task)) => frame_task == task,
+                                _ => true,
+                            }
+                        });
+                        if let Some(index) = matching {
+                            // Frames above the match belong to a task that
+                            // switched away; they cannot return any more.
+                            while self.swi_stack.len() > index + 1 {
                                 let swi = self.swi_stack.pop().unwrap();
-                                // Classify before discarding: a return to the
-                                // SWI instruction is a retry, a different
-                                // mode is a context switch, anything else is
-                                // a mismatched return.
-                                let class = if pc == swi.call_pc {
-                                    "retry"
-                                } else if to_mode != swi.caller_mode {
-                                    "context_switch"
-                                } else {
-                                    "mismatched_return"
-                                };
+                                self.swi_stats.discarded += 1;
+                                self.swi_frames_discarded += 1;
                                 self.emit(
                                     EventKind::SwiDiscarded {
                                         id: swi.id,
                                         number: swi.number,
-                                        reason: format!(
-                                            "{class}: frame {} depth {} number {:x} lr {:08x} cpsr {:08x} spsr {:08x}; expected {} pc {:08x}, got {} pc {:08x} (spsr {:08x})",
-                                            swi.id,
-                                            swi.depth,
-                                            swi.number,
-                                            swi.lr,
-                                            swi.cpsr,
-                                            swi.spsr,
-                                            swi.caller_mode.name(),
-                                            swi.return_pc,
-                                            to_mode.name(),
-                                            pc,
-                                            spsr
-                                        ),
+                                        reason: "superseded by a non-LIFO return".to_string(),
                                     },
                                     cpu,
                                     frame,
@@ -1361,9 +1370,46 @@ impl Debugger {
                                     pc,
                                 );
                             }
-                            None => {
+                            let swi = self.swi_stack.pop().unwrap();
+                            self.swi_stats.exact_match += 1;
+                            self.emit(
+                                EventKind::SwiReturn {
+                                    id: swi.id,
+                                    number: swi.number,
+                                    value: cpu.r[0],
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
+                        } else {
+                            let task_mismatches = self
+                                .swi_stack
+                                .iter()
+                                .filter(|swi| swi.return_pc == pc && swi.caller_mode == to_mode)
+                                .count();
+                            self.swi_stats.task_mismatch += task_mismatches as u64;
+                            if open == 0 {
+                                self.swi_stats.unmatched += 1;
                                 self.swi_returns_unmatched += 1;
+                            } else {
+                                self.swi_stats.ambiguous += 1;
+                                self.swi_returns_ambiguous += 1;
                             }
+                            self.emit(
+                                EventKind::SwiUnmatched {
+                                    return_pc: pc,
+                                    to_mode: to_mode.name().to_string(),
+                                    open_frames: open as u32,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
                         }
                     }
                 }
@@ -1579,6 +1625,130 @@ impl Debugger {
         }
         Ok(replay3do_trace::disasm::disassemble_block(&bytes, address))
     }
+}
+
+/// Project a device-level CD event onto the structured trace model.
+///
+/// Units are explicit: sector counts are never bytes and FIFO occupancy is
+/// never a sector count.
+fn cd_trace_kind(event: crate::cdrom::CdEvent) -> EventKind {
+    use crate::cdrom::CdEvent;
+    let mut kind = EventKind::CdTrace {
+        request: 0,
+        event: event.name().to_string(),
+        command: None,
+        lba: None,
+        sectors: None,
+        sector_size: None,
+        queued_bytes: None,
+        remaining_sectors: None,
+        status: None,
+        cause: None,
+        generation: None,
+    };
+    let EventKind::CdTrace {
+        request,
+        command,
+        lba,
+        sectors,
+        sector_size,
+        queued_bytes,
+        remaining_sectors,
+        status,
+        cause,
+        generation,
+        ..
+    } = &mut kind
+    else {
+        unreachable!()
+    };
+    match event {
+        CdEvent::CommandByte { request: id, value } => {
+            *request = id;
+            *command = Some(value as u32);
+        }
+        CdEvent::PacketComplete {
+            request: id,
+            command: c,
+        } => {
+            *request = id;
+            *command = Some(c as u32);
+        }
+        CdEvent::CommandAccepted {
+            request: id,
+            command: c,
+            ..
+        } => {
+            *request = id;
+            *command = Some(c as u32);
+        }
+        CdEvent::ReadBegin {
+            request: id,
+            lba: l,
+            sectors: n,
+            sector_size: sz,
+        } => {
+            *request = id;
+            *command = Some(0x10);
+            *lba = Some(l);
+            *sectors = Some(n);
+            *sector_size = Some(sz);
+        }
+        CdEvent::SectorReady {
+            request: id,
+            lba: l,
+            queued_bytes: q,
+            remaining_sectors: rem,
+        } => {
+            *request = id;
+            *command = Some(0x10);
+            *lba = Some(l);
+            *queued_bytes = Some(q);
+            *remaining_sectors = Some(rem);
+            *sector_size = Some(crate::cdrom::SECTOR_SIZE);
+        }
+        CdEvent::ReadComplete {
+            request: id,
+            lba: l,
+        } => {
+            *request = id;
+            *command = Some(0x10);
+            *lba = Some(l);
+        }
+        CdEvent::ReadError {
+            request: id,
+            status: st,
+        } => {
+            *request = id;
+            *status = Some(st);
+        }
+        CdEvent::Abort { request: id } => {
+            *request = id;
+        }
+        CdEvent::Interrupt {
+            request: id,
+            cause: ca,
+            ..
+        } => {
+            *request = id;
+            *cause = Some(ca);
+        }
+        CdEvent::MaskChanged { request: id, poll } => {
+            *request = id;
+            *status = Some(poll);
+        }
+        CdEvent::Reset { generation: g } => {
+            *generation = Some(g);
+        }
+        CdEvent::DiscChange {
+            inserted,
+            generation: g,
+        } => {
+            *generation = Some(g);
+            *status = Some(inserted as u32);
+        }
+    }
+    kind
 }
 
 fn interrupt_cause(bus: &DeviceBus) -> u32 {
@@ -1890,6 +2060,113 @@ mod tests {
     }
 
     #[test]
+    fn module_entry_is_executed_only_after_the_instruction_retires() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.add_module(0x1000, 0x100, 0x1040, None, "aif_dma");
+        cpu.r[15] = 0x1040;
+        debugger.add_breakpoint(0x1040, None);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(debugger.stop_requested());
+        assert!(debugger
+            .trace
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModuleEntry { .. })));
+        assert!(!debugger
+            .trace
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModuleEntryExecuted { .. })));
+
+        debugger.clear_stop();
+        debugger.clear_breakpoints();
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x1040, 0x13, [0; 16], 0, true,
+        );
+        assert!(debugger
+            .trace
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ModuleEntryExecuted { .. })));
+        assert_eq!(debugger.modules[0].entry_executions, 1);
+
+        // A second execution counts but is not reported again.
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x1040, 0x13, [0; 16], 0, true,
+        );
+        assert_eq!(debugger.modules[0].entry_executions, 2);
+    }
+
+    #[test]
+    fn module_expansion_cannot_overlap_a_neighbour() {
+        let mut debugger = Debugger::new();
+        assert!(matches!(
+            debugger.add_module(0x1000, 0x100, 0x1040, None, "aif_dma"),
+            ModuleRegistration::Added { .. }
+        ));
+        assert!(matches!(
+            debugger.add_module(0x2000, 0x100, 0x2040, None, "aif_dma"),
+            ModuleRegistration::Added { .. }
+        ));
+        // Expanding 0x1000 over 0x2000 must fail and keep both modules.
+        let result = debugger.add_module(0x1000, 0x2000, 0x1040, None, "aif_dma");
+        assert!(matches!(result, ModuleRegistration::Rejected { .. }));
+        assert_eq!(debugger.modules.len(), 2);
+        assert_eq!(debugger.modules[0].entry, 0x1040);
+        // Shrinking and replacing the same base is fine.
+        let result = debugger.add_module(0x1000, 0x80, 0x1020, None, "aif_dma");
+        assert!(matches!(result, ModuleRegistration::Replaced { .. }));
+        assert_eq!(debugger.modules.len(), 2);
+        // Adjacent (end == next base) is not an overlap.
+        let result = debugger.add_module(0x1100, 0xF00, 0x1140, None, "aif_dma");
+        assert!(matches!(result, ModuleRegistration::Added { .. }));
+    }
+
+    #[test]
+    fn module_registration_rejects_bad_ranges() {
+        let mut debugger = Debugger::new();
+        assert!(matches!(
+            debugger.add_module(0xFFFF_FF00, 0x200, 0xFFFF_FF40, None, "aif_dma"),
+            ModuleRegistration::Rejected { .. }
+        ));
+        assert!(matches!(
+            debugger.add_module(0x1000, 0x100, 0, None, "aif_dma"),
+            ModuleRegistration::Rejected { .. }
+        ));
+        assert!(matches!(
+            debugger.add_module(0x1000, 0x100, ADDRESS_SPACE_LIMIT, None, "aif_dma"),
+            ModuleRegistration::Rejected { .. }
+        ));
+        assert!(debugger.modules.is_empty());
+    }
+
+    #[test]
+    fn module_registration_order_does_not_matter() {
+        fn build(order: [(u32, u32); 2]) -> Vec<(u32, u32)> {
+            let mut debugger = Debugger::new();
+            for (base, size) in order {
+                let _ = debugger.add_module(base, size, base, None, "aif_dma");
+            }
+            let mut modules: Vec<(u32, u32)> = debugger
+                .modules
+                .iter()
+                .map(|module| (module.base, module.size))
+                .collect();
+            modules.sort_unstable();
+            modules
+        }
+        let a = (0x1000, 0x100);
+        let b = (0x2000, 0x100);
+        assert_eq!(build([a, b]), build([b, a]));
+        // Overlapping registrations resolve in favour of the first one in
+        // both orders (the second is rejected), which is the documented rule.
+        let overlapping = (0x1080, 0x100);
+        assert_eq!(build([a, overlapping]), vec![a]);
+        assert_eq!(build([overlapping, a]), vec![overlapping]);
+    }
+
+    #[test]
     fn reset_reports_module_unloads() {
         let mut debugger = Debugger::new();
         let cpu = cpu();
@@ -2144,17 +2421,20 @@ mod tests {
     }
 
     #[test]
-    fn non_swi_supervisor_return_is_discarded_not_paired() {
+    fn non_swi_supervisor_return_is_not_paired() {
         let debugger = paired_swi_test(&[
             swi_event(0x10, Mode::User, 0x104),
             return_event(Mode::Supervisor, Mode::User, 0x9999),
         ]);
         let names = trace_names(&debugger);
         assert!(!names.contains(&"swi_return"), "{names:?}");
-        assert!(names.contains(&"swi_discarded"));
-        assert_eq!(debugger.swi_returns_ambiguous, 1);
-        assert_eq!(debugger.swi_frames_discarded, 1);
-        assert!(debugger.swi_stack.is_empty());
+        assert!(names.contains(&"swi_unmatched"));
+        assert_eq!(debugger.swi_stats.ambiguous, 1);
+        assert_eq!(
+            debugger.swi_stack.len(),
+            1,
+            "the frame is kept, not invented"
+        );
     }
 
     #[test]
@@ -2165,16 +2445,63 @@ mod tests {
             // but a different return address.
             return_event(Mode::Supervisor, Mode::System, 0x8000),
         ]);
-        assert_eq!(debugger.swi_returns_ambiguous, 1);
-        let discarded = debugger
+        assert_eq!(debugger.swi_stats.ambiguous, 1);
+        assert_eq!(debugger.swi_stack.len(), 1);
+        assert!(trace_names(&debugger).contains(&"swi_unmatched"));
+    }
+
+    #[test]
+    fn non_lifo_return_pairs_the_matching_frame_and_discards_inner_ones() {
+        let debugger = paired_swi_test(&[
+            swi_event(0x10, Mode::User, 0x104),
+            swi_event(0x20, Mode::Supervisor, 0x204),
+            // The outer frame returns first: the inner frame belongs to a
+            // task that switched away.
+            return_event(Mode::Supervisor, Mode::User, 0x104),
+        ]);
+        assert_eq!(debugger.swi_stats.exact_match, 1);
+        assert_eq!(debugger.swi_stats.discarded, 1);
+        assert!(debugger.swi_stack.is_empty());
+        let returns: Vec<u32> = debugger
             .trace
             .iter()
-            .find_map(|event| match &event.kind {
-                EventKind::SwiDiscarded { reason, .. } => Some(reason.clone()),
+            .filter_map(|event| match event.kind {
+                EventKind::SwiReturn { number, .. } => Some(number),
                 _ => None,
             })
-            .unwrap();
-        assert!(discarded.contains("context_switch"), "{discarded}");
+            .collect();
+        assert_eq!(returns, vec![0x10]);
+    }
+
+    #[test]
+    fn task_mismatch_is_reported_and_does_not_pair() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.set_task_identity(Some(1));
+        debugger.handle_cpu_events(
+            &[swi_event(0x10, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x100,
+        );
+        debugger.set_task_identity(Some(2));
+        debugger.handle_cpu_events(
+            &[return_event(Mode::Supervisor, Mode::User, 0x104)],
+            &bus,
+            &cpu,
+            0,
+            0,
+            &None,
+            0x104,
+        );
+        assert_eq!(debugger.swi_stats.task_mismatch, 1);
+        assert_eq!(debugger.swi_stats.exact_match, 0);
+        assert_eq!(debugger.swi_stack.len(), 1);
     }
 
     #[test]

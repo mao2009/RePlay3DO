@@ -1288,6 +1288,7 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         "events_retained": machine.debugger.trace.len(),
         "instructions_retained": machine.debugger.instruction_trace.len(),
         "modules": machine.debugger.modules,
+        "swi_pairing": machine.debugger.swi_stats,
         "performance": machine.performance(),
         "registers": machine.registers(),
         "dump": dump,

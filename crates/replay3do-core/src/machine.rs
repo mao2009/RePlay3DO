@@ -704,6 +704,13 @@ impl Machine {
         Ok(last)
     }
 
+    /// Execute at most `cycles` additional CPU cycles.
+    ///
+    /// Contract: only [`Self::run_frame`] owns frame progress and calls
+    /// `end_frame`. `run_cycles` (and [`Self::step_instruction`]) execute guest
+    /// time without completing a frame; a partial frame resumes on the next
+    /// `run_frame`, which completes immediately if its target was passed.
+    /// Mixing APIs is allowed and never counts a frame twice.
     pub fn run_cycles(&mut self, cycles: u64) -> u64 {
         let target = self.cpu.cycles + cycles;
         let mut executed = 0;
@@ -946,11 +953,24 @@ impl Machine {
     }
 
     pub fn state_bytes(&self) -> Vec<u8> {
-        SaveState::from_bus(&self.bus, &self.cpu, self.frames, self.bios.crc32).encode()
+        SaveState::from_bus(
+            &self.bus,
+            &self.cpu,
+            self.frames,
+            self.bios.crc32,
+            self.frame_progress,
+        )
+        .encode()
     }
 
     pub fn save_state(&self, path: impl AsRef<Path>) -> Result<(), MachineError> {
-        let state = SaveState::from_bus(&self.bus, &self.cpu, self.frames, self.bios.crc32);
+        let state = SaveState::from_bus(
+            &self.bus,
+            &self.cpu,
+            self.frames,
+            self.bios.crc32,
+            self.frame_progress,
+        );
         write_state(path.as_ref(), &state)?;
         Ok(())
     }
@@ -1007,6 +1027,13 @@ impl Machine {
         self.bus.input.ports[0].buttons = state.input_buttons[0];
         self.bus.input.ports[1].buttons = state.input_buttons[1];
         self.bus.input.selected = state.input_selected;
+        self.frame_progress = state.frame_progress;
+        if state.legacy_frame_boundary {
+            self.log(
+                "save state v4 has no partial-frame progress; restored at a frame boundary"
+                    .to_string(),
+            );
+        }
         self.bus.media = media;
         let media_label = self.bus.media.current_label();
         let bios_crc32 = self.bios.crc32;
@@ -1173,6 +1200,132 @@ mod tests {
             stopped.bus.ram.clone(),
         );
         assert_eq!(normal_snapshot, stopped_snapshot);
+    }
+
+    type Snapshot = (
+        [u32; 16],
+        u32,
+        u32,
+        u64,
+        u64,
+        u64,
+        u16,
+        u32,
+        u64,
+        u64,
+        u32,
+        Vec<u8>,
+    );
+
+    fn snapshot(m: &Machine) -> Snapshot {
+        (
+            m.cpu.r,
+            m.cpu.cpsr,
+            m.cpu.spsr,
+            m.cpu.cycles,
+            m.cpu.stats.instructions,
+            m.frames,
+            m.bus.clio.vcnt,
+            m.bus.madam.framebuffer[0],
+            m.bus.clio.dsp.stats.instructions,
+            m.bus.cdrom.stats.commands,
+            crc32fast::hash(&m.bus.nvram.data),
+            m.bus.ram.clone(),
+        )
+    }
+
+    #[test]
+    fn mid_frame_save_and_restore_is_deterministic() {
+        let mut normal = machine();
+        normal.run_frames(2).unwrap();
+        let expected = snapshot(&normal);
+
+        let mut stopped = machine();
+        stopped.set_breakpoint(0x10, None);
+        let result = stopped.run_frame().unwrap();
+        assert!(result.paused);
+        assert!(stopped.frame_progress.is_some());
+        let state = stopped.state_bytes();
+
+        let mut restored = machine();
+        restored.load_state_bytes(&state).unwrap();
+        assert!(restored.frame_progress.is_some());
+        restored.clear_stop();
+        restored.resume();
+        while restored.frames < 2 {
+            let result = restored.run_frame().unwrap();
+            assert!(!result.paused);
+        }
+        assert_eq!(snapshot(&restored), expected);
+    }
+
+    #[test]
+    fn repeated_mid_frame_save_and_restore_is_stable() {
+        let mut machine_instance = machine();
+        machine_instance.set_breakpoint(0x8, None);
+        let _ = machine_instance.run_frame().unwrap();
+        let mut bytes = machine_instance.state_bytes();
+        for _ in 0..3 {
+            let mut restored = machine();
+            restored.load_state_bytes(&bytes).unwrap();
+            restored.clear_stop();
+            restored.resume();
+            let _ = restored.run_frame().unwrap();
+            bytes = restored.state_bytes();
+        }
+        let mut final_machine = machine();
+        final_machine.load_state_bytes(&bytes).unwrap();
+        let mut uninterrupted = machine();
+        uninterrupted.run_frames(4).unwrap();
+        // The saved state is mid-frame; finishing the current frame plus the
+        // remaining completed frames must match a plain run.
+        final_machine.clear_stop();
+        final_machine.resume();
+        while final_machine.frames < uninterrupted.frames {
+            final_machine.run_frame().unwrap();
+        }
+        assert_eq!(snapshot(&final_machine), snapshot(&uninterrupted));
+    }
+
+    #[test]
+    fn invalid_frame_progress_is_rejected_on_load() {
+        let mut m = machine();
+        m.set_breakpoint(0x10, None);
+        let _ = m.run_frame().unwrap();
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.frame_progress = Some((100, 50, 0));
+        assert!(matches!(
+            m.load_state_bytes(&state.encode()),
+            Err(MachineError::State(_))
+        ));
+        let mut state = SaveState::decode(&m.state_bytes()).unwrap();
+        state.frame_progress = Some((0, u64::MAX, 0));
+        assert!(matches!(
+            m.load_state_bytes(&state.encode()),
+            Err(MachineError::State(_))
+        ));
+    }
+
+    #[test]
+    fn mixed_execution_apis_do_not_double_count_frames() {
+        let mut m = machine();
+        m.set_breakpoint(0x10, None);
+        let result = m.run_frame().unwrap();
+        assert!(result.paused);
+        let frames = m.frames;
+        m.clear_stop();
+        m.debugger.clear_breakpoints();
+        m.resume();
+        m.run_cycles(100);
+        m.step_instruction();
+        let result = m.run_frame().unwrap();
+        assert!(!result.paused);
+        assert_eq!(m.frames, frames + 1, "the partial frame completes once");
+        let cycles = m.cpu.cycles;
+        let result = m.run_frame().unwrap();
+        assert!(!result.paused);
+        assert!(m.cpu.cycles > cycles);
+        assert_eq!(m.frames, frames + 2);
     }
 
     #[test]

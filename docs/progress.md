@@ -1,6 +1,30 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 21 B)
+Updated: 2026-12-23 (round 22 B)
+
+## Round 22 B results
+
+Branch `mao2009/r19-b-debugger`, start `02b779f`. Subagents were still unavailable
+in the working request (the tool only appears on a later request), so the lanes ran
+sequentially in one agent. No independent review is claimed.
+
+| Item | Result |
+|---|---|
+| CR21B-01 partial-frame save | `frame_progress` is part of save state v5. Version-4 states are still read and restored at a frame boundary (logged, not silent). Invalid progress is rejected. Mid-frame save/restore, repeated save/restore and mixed APIs are deterministic against a plain run. |
+| CR21B-02 module overlap | A same-base replacement is validated against every *other* region before the atomic swap; a rejected replacement keeps the old module. Tests cover expand/shrink, neighbour overlap, boundaries, order, overflow and invalid entries. Passive RAM overwrite is not claimed to be detected. |
+| CR21B-03 CD request IDs | Packet, accepted, READ, completion IDs are separate; the active READ keeps its ID across later commands. Interrupt/reset/media generations are recorded. |
+| CR21B-05 CD interrupts | Interrupt events are emitted only on a cause change or a delivery, with the cause bits; unchanged level checks produce nothing. Poll-mask changes are events. |
+| CR21B-06 CD units | Sector count, sector size (2048), queued bytes, remaining sectors and LBA are separate fields in the device event, the rich trace and the portable projection. |
+| CR21B-04 A/B SWI | Common frame model: task identity hook (Portfolio-specific discovery stays outside the emulator), session id, non-LIFO matching, superseded-frame discard, and `EXACT_MATCH`/`AMBIGUOUS`/`UNMATCHED`/`DISCARDED`/`SESSION_BOUNDARY` counters. A-lane PR #10 was not merged, so its CR20A findings are not claimed as integrated. |
+| CR21B-07 module entry | `module_entry` (reached) and `module_entry_executed` (retired) are separate. Real-ROM operamath: reached twice, executed twice, executed event once, `entry_executed=true`; the AIF branch target, RAM region and executed PC agree. |
+| CR21B-08 TraceBuffer | `drain()` now moves the events out, so a forgotten iterator cannot corrupt accounting. Tests include `mem::forget`, partial drain, clear/shrink/push and byte budgets. |
+| CR21B-09 execution APIs | Documented contract: only `run_frame` owns frame progress and `end_frame`; `run_cycles`/`step_instruction` never complete a frame. Mixed use is tested not to double count. |
+| SWI re-measurement | 158 calls, 152 paired, 23 ambiguous returns, 2 unmatched, 5 superseded frames, 1 frame left open, 0 task mismatches (no task identity supplied). |
+| Operator | Not fixed. No guest-visible emulation path was changed in this round, so the previously recorded `0xD13D1014` busy-flag evidence stands; it was not re-acquired at this HEAD. |
+| A/B/C/D integration | Not performed (branches not merged; no approved integration). |
+| Tests | `cargo test --workspace`: see the final report. |
+
+Updated: 2026-12-23 (round 22 B)
 
 ## Round 21 B results
 

@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -61,10 +61,75 @@ pub struct SaveState {
     pub frames: u64,
     pub input_buttons: [u16; 2],
     pub input_selected: usize,
+    /// Partial frame in progress `(start cycle, target cycle, instructions)`.
+    /// `None` means the state was taken at a frame boundary.
+    pub frame_progress: Option<(u64, u64, u64)>,
+    /// Set when a version-4 state was read: it has no frame progress, so it
+    /// can only be restored at a frame boundary. Not serialized.
+    #[serde(skip)]
+    pub legacy_frame_boundary: bool,
+}
+
+/// Version-4 save state layout, kept so old states can still be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SaveStateV4 {
+    version: u32,
+    cpu: Arm60,
+    ram: Vec<u8>,
+    rom_crc32: u32,
+    nvram: Nvram,
+    madam: Madam,
+    clio: Clio,
+    cdrom: Cdrom,
+    reset_request: Option<ResetKind>,
+    rom_overlay: bool,
+    media_paths: Vec<PathBuf>,
+    media_index: Option<usize>,
+    media_ejected: bool,
+    media_selection: usize,
+    swap_policy: String,
+    frames: u64,
+    input_buttons: [u16; 2],
+    input_selected: usize,
+}
+
+impl From<SaveStateV4> for SaveState {
+    fn from(old: SaveStateV4) -> Self {
+        Self {
+            version: STATE_VERSION,
+            cpu: old.cpu,
+            ram: old.ram,
+            rom_crc32: old.rom_crc32,
+            nvram: old.nvram,
+            madam: old.madam,
+            clio: old.clio,
+            cdrom: old.cdrom,
+            reset_request: old.reset_request,
+            rom_overlay: old.rom_overlay,
+            media_paths: old.media_paths,
+            media_index: old.media_index,
+            media_ejected: old.media_ejected,
+            media_selection: old.media_selection,
+            swap_policy: old.swap_policy,
+            frames: old.frames,
+            input_buttons: old.input_buttons,
+            input_selected: old.input_selected,
+            // A v4 state was always taken at a frame boundary (the machine
+            // had no partial-frame save), so restoring it as one is exact.
+            frame_progress: None,
+            legacy_frame_boundary: true,
+        }
+    }
 }
 
 impl SaveState {
-    pub fn from_bus(bus: &DeviceBus, cpu: &Arm60, frames: u64, rom_crc32: u32) -> Self {
+    pub fn from_bus(
+        bus: &DeviceBus,
+        cpu: &Arm60,
+        frames: u64,
+        rom_crc32: u32,
+        frame_progress: Option<(u64, u64, u64)>,
+    ) -> Self {
         Self {
             version: STATE_VERSION,
             cpu: cpu.clone(),
@@ -84,6 +149,8 @@ impl SaveState {
             frames,
             input_buttons: [bus.input.ports[0].buttons, bus.input.ports[1].buttons],
             input_selected: bus.input.selected,
+            frame_progress,
+            legacy_frame_boundary: false,
         }
     }
 
@@ -102,7 +169,7 @@ impl SaveState {
             return Err(StateError::BadMagic);
         }
         let version = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
-        if version != STATE_VERSION {
+        if version != STATE_VERSION && version != 4 {
             return Err(StateError::BadVersion(version));
         }
         // postcard only reads from the slice it is given, so bounding the
@@ -115,8 +182,19 @@ impl SaveState {
                 payload.len()
             )));
         }
-        let (state, rest): (SaveState, &[u8]) =
-            postcard::take_from_bytes(payload).map_err(|e| StateError::Corrupt(e.to_string()))?;
+        let (state, rest): (SaveState, &[u8]) = if version == STATE_VERSION {
+            postcard::take_from_bytes(payload).map_err(|e| StateError::Corrupt(e.to_string()))?
+        } else {
+            let (old, rest): (SaveStateV4, &[u8]) = postcard::take_from_bytes(payload)
+                .map_err(|e| StateError::Corrupt(format!("unsupported old state layout: {e}")))?;
+            if old.version != 4 {
+                return Err(StateError::Corrupt(format!(
+                    "payload version {} does not match header version 4",
+                    old.version
+                )));
+            }
+            (SaveState::from(old), rest)
+        };
         if !rest.is_empty() {
             return Err(StateError::Corrupt(format!(
                 "{} trailing bytes after save state payload",
@@ -127,7 +205,7 @@ impl SaveState {
         // payload carries its own version field, which a crafted or
         // partially rewritten file can disagree with; a v3 payload would be
         // interpreted with v4 field meanings.
-        if state.version != version {
+        if !state.legacy_frame_boundary && state.version != version {
             return Err(StateError::Corrupt(format!(
                 "payload version {} does not match header version {version}",
                 state.version
@@ -171,6 +249,17 @@ impl SaveState {
         };
         counter("cpu.cycles", self.cpu.cycles)?;
         counter("frames", self.frames)?;
+        if let Some((start, target, instructions)) = self.frame_progress {
+            let span = target.saturating_sub(start);
+            if target < start
+                || span > crate::machine::CYCLES_PER_FRAME * 2
+                || instructions > crate::machine::MAX_INSTRUCTIONS_PER_FRAME * 2
+            {
+                return Err(StateError::Corrupt(format!(
+                    "invalid frame progress (start {start}, target {target}, instructions {instructions})"
+                )));
+            }
+        }
         // Also checked by Madam::validate_state; kept here so every runtime
         // counter uses the same margin rule.
         counter("madam.frame_counter", self.madam.frame_counter)?;
@@ -363,6 +452,39 @@ mod tests {
         assert_eq!(state.ram, machine.bus.ram);
         // postcard is canonical: re-encoding a decoded state reproduces it.
         assert_eq!(state.encode(), bytes);
+    }
+
+    #[test]
+    fn version_four_state_is_read_at_a_frame_boundary() {
+        let state = sample_state();
+        let old = SaveStateV4 {
+            version: 4,
+            cpu: state.cpu.clone(),
+            ram: state.ram.clone(),
+            rom_crc32: state.rom_crc32,
+            nvram: state.nvram.clone(),
+            madam: state.madam.clone(),
+            clio: state.clio.clone(),
+            cdrom: state.cdrom.clone(),
+            reset_request: state.reset_request,
+            rom_overlay: state.rom_overlay,
+            media_paths: state.media_paths.clone(),
+            media_index: state.media_index,
+            media_ejected: state.media_ejected,
+            media_selection: state.media_selection,
+            swap_policy: state.swap_policy.clone(),
+            frames: state.frames,
+            input_buttons: state.input_buttons,
+            input_selected: state.input_selected,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&old).unwrap());
+        let decoded = SaveState::decode(&bytes).unwrap();
+        assert!(decoded.legacy_frame_boundary);
+        assert_eq!(decoded.frame_progress, None);
+        assert_eq!(decoded.version, STATE_VERSION);
     }
 
     #[test]

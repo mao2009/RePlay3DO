@@ -267,23 +267,40 @@ pub enum CdEvent {
         request: u64,
         lba: u32,
         sectors: u32,
+        sector_size: u32,
     },
     SectorReady {
         request: u64,
         lba: u32,
-        queued: u32,
+        queued_bytes: u32,
+        remaining_sectors: u32,
+    },
+    ReadComplete {
+        request: u64,
+        lba: u32,
     },
     ReadError {
         request: u64,
         status: u32,
     },
+    Abort {
+        request: u64,
+    },
     Interrupt {
         request: u64,
+        cause: u32,
         delivered: bool,
     },
-    Reset,
+    MaskChanged {
+        request: u64,
+        poll: u32,
+    },
+    Reset {
+        generation: u64,
+    },
     DiscChange {
         inserted: bool,
+        generation: u64,
     },
 }
 
@@ -296,9 +313,12 @@ impl CdEvent {
             Self::CommandAccepted { .. } => "command_accepted",
             Self::ReadBegin { .. } => "read_begin",
             Self::SectorReady { .. } => "sector_ready",
+            Self::ReadComplete { .. } => "read_complete",
             Self::ReadError { .. } => "read_error",
+            Self::Abort { .. } => "abort",
             Self::Interrupt { .. } => "interrupt",
-            Self::Reset => "reset",
+            Self::MaskChanged { .. } => "mask_changed",
+            Self::Reset { .. } => "reset",
             Self::DiscChange { .. } => "disc_change",
         }
     }
@@ -354,8 +374,26 @@ pub struct Cdrom {
     #[serde(skip)]
     pub event_limit: usize,
     /// Id of the current command packet; increments at its first byte.
-    #[serde(skip)]
+    #[serde(default)]
     pub request_id: u64,
+    /// Id of the command packet the device accepted.
+    #[serde(default)]
+    pub accepted_id: u64,
+    /// Id of the active asynchronous READ; stays fixed until it completes.
+    #[serde(default)]
+    pub read_id: u64,
+    /// Id of the last completed READ.
+    #[serde(default)]
+    pub completion_id: u64,
+    /// Increments on every media change.
+    #[serde(default)]
+    pub media_generation: u64,
+    /// Increments on every device reset.
+    #[serde(default)]
+    pub reset_generation: u64,
+    /// Last interrupt cause observed, to avoid logging an unchanged level.
+    #[serde(skip)]
+    last_interrupt_cause: u32,
 }
 
 impl Default for Cdrom {
@@ -398,6 +436,12 @@ impl Cdrom {
             events: std::collections::VecDeque::new(),
             event_limit: 0,
             request_id: 0,
+            accepted_id: 0,
+            read_id: 0,
+            completion_id: 0,
+            media_generation: 0,
+            reset_generation: 0,
+            last_interrupt_cause: 0,
         }
     }
 
@@ -506,7 +550,11 @@ impl Cdrom {
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
         self.ctrl_status.clear();
-        self.push_event(CdEvent::Reset);
+        self.reset_generation = self.reset_generation.wrapping_add(1);
+        self.last_interrupt_cause = 0;
+        self.push_event(CdEvent::Reset {
+            generation: self.reset_generation,
+        });
     }
 
     /// Called by the machine when a disc is inserted or ejected.
@@ -539,7 +587,11 @@ impl Cdrom {
         self.last_read_error = false;
         self.last_status = None;
         self.stats.disc_changes += 1;
-        self.push_event(CdEvent::DiscChange { inserted });
+        self.media_generation = self.media_generation.wrapping_add(1);
+        self.push_event(CdEvent::DiscChange {
+            inserted,
+            generation: self.media_generation,
+        });
     }
 
     /// Raise the media-change notification on both representations at once.
@@ -570,11 +622,37 @@ impl Cdrom {
     /// counted, which would otherwise inflate the counter per instruction.
     pub fn take_interrupt(&mut self) -> bool {
         let delivered = self.take_interrupt_inner();
-        self.push_event(CdEvent::Interrupt {
-            request: self.request_id,
-            delivered,
-        });
+        let cause = self.interrupt_cause();
+        if delivered || cause != self.last_interrupt_cause {
+            self.push_event(CdEvent::Interrupt {
+                request: if self.read_id != 0 {
+                    self.read_id
+                } else {
+                    self.accepted_id
+                },
+                cause,
+                delivered,
+            });
+            self.last_interrupt_cause = cause;
+        }
         delivered
+    }
+
+    /// Bit 0: status response, bit 1: data available, bit 2: media change.
+    pub fn interrupt_cause(&self) -> u32 {
+        let status_ready =
+            (!self.response.is_empty() && !self.transfer_active()) || !self.ctrl_status.is_empty();
+        let mut cause = 0;
+        if status_ready {
+            cause |= 1;
+        }
+        if self.data_available() {
+            cause |= 2;
+        }
+        if self.status & STATUS_MEDIA_CHANGED != 0 {
+            cause |= 4;
+        }
+        cause
     }
 
     fn take_interrupt_inner(&mut self) -> bool {
@@ -772,7 +850,14 @@ impl Cdrom {
             self.poll &= !POLL_POWER_ON;
         }
         self.clear_media_changed();
-        self.poll = (self.poll & POLL_POWER_ON) | (value & 0x0F);
+        let new_poll = (self.poll & POLL_POWER_ON) | (value & 0x0F);
+        if new_poll != self.poll {
+            self.poll = new_poll;
+            self.push_event(CdEvent::MaskChanged {
+                request: self.accepted_id,
+                poll: self.poll,
+            });
+        }
     }
 
     fn controller_write_command(&mut self, byte: u8) {
@@ -847,6 +932,17 @@ impl Cdrom {
             return 0xFF;
         }
         if let Some(b) = self.out.pop_front() {
+            if self.pending_sectors == 0
+                && self.out.is_empty()
+                && self.read_id != 0
+                && self.completion_id != self.read_id
+            {
+                self.completion_id = self.read_id;
+                self.push_event(CdEvent::ReadComplete {
+                    request: self.read_id,
+                    lba: self.current_lba,
+                });
+            }
             return b as u32;
         }
         if self.pending_sectors > 0 {
@@ -870,9 +966,10 @@ impl Cdrom {
                 self.pending_sectors -= 1;
                 self.stats.sectors_read += 1;
                 self.push_event(CdEvent::SectorReady {
-                    request: self.request_id,
+                    request: self.read_id,
                     lba,
-                    queued: self.out.len() as u32,
+                    queued_bytes: self.out.len() as u32,
+                    remaining_sectors: self.pending_sectors,
                 });
                 true
             }
@@ -881,7 +978,7 @@ impl Cdrom {
                 // as the final status; replace it with the error status.
                 self.fail_read();
                 self.push_event(CdEvent::ReadError {
-                    request: self.request_id,
+                    request: self.read_id,
                     status: self.status,
                 });
                 false
@@ -1017,6 +1114,7 @@ impl Cdrom {
         self.last_command = packet[0];
         self.refresh_disc_info(media);
         let request = self.request_id;
+        self.accepted_id = request;
         self.push_event(CdEvent::CommandAccepted {
             request,
             command: packet[0],
@@ -1048,14 +1146,18 @@ impl Cdrom {
                         request,
                         status: self.status,
                     });
+                    self.read_id = 0;
                     return;
                 }
                 self.current_lba = lba;
                 self.pending_sectors = count;
+                self.read_id = request;
+                self.completion_id = 0;
                 self.push_event(CdEvent::ReadBegin {
                     request,
                     lba,
                     sectors: count,
+                    sector_size: SECTOR_SIZE,
                 });
                 self.push_response(&[CMD_READ, self.drive_status()]);
             }
@@ -1219,6 +1321,12 @@ impl Cdrom {
     /// a new transaction, therefore the previous response is discarded here
     /// exactly as `execute_packet` does.
     fn execute_immediate_abort(&mut self) {
+        let request = if self.read_id != 0 {
+            self.read_id
+        } else {
+            self.request_id
+        };
+        self.push_event(CdEvent::Abort { request });
         self.response.clear();
         self.status &= !(STATUS_ERROR | STATUS_MESSAGE);
         self.stats.commands += 1;
@@ -1353,6 +1461,129 @@ mod tests {
         (0..cd.queued_status())
             .map(|_| cd.read_status_byte() as u8)
             .collect()
+    }
+
+    #[test]
+    fn read_request_id_survives_a_later_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.enable_events(256);
+        // MSF 00:02:18 -> LBA 18, two sectors.
+        send(&mut cd, &mut media, [0x10, 0x00, 0x02, 0x12, 0, 0, 2]);
+        assert_eq!(cd.read_id, 1);
+        assert_eq!(cd.accepted_id, 1);
+        let _ = cd.read_data_byte(&mut media);
+        // A status command while the READ is still active.
+        send(&mut cd, &mut media, [0x00, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.request_id, 2);
+        assert_eq!(cd.accepted_id, 2);
+        assert_eq!(cd.read_id, 1, "the active READ keeps its identity");
+        while cd.has_data() {
+            let _ = cd.read_data_byte(&mut media);
+        }
+        let events = cd.take_events();
+        let sector_requests: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                CdEvent::SectorReady { request, .. } => Some(*request),
+                _ => None,
+            })
+            .collect();
+        assert!(!sector_requests.is_empty());
+        assert!(
+            sector_requests.iter().all(|request| *request == 1),
+            "{sector_requests:?}"
+        );
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, CdEvent::ReadComplete { request: 1, .. })));
+    }
+
+    #[test]
+    fn sector_events_use_explicit_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.enable_events(256);
+        send(&mut cd, &mut media, [0x10, 0x00, 0x02, 0x12, 0, 0, 1]);
+        let _ = cd.read_data_byte(&mut media);
+        let events = cd.take_events();
+        let begin = events
+            .iter()
+            .find_map(|event| match event {
+                CdEvent::ReadBegin {
+                    sectors,
+                    sector_size,
+                    ..
+                } => Some((*sectors, *sector_size)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(begin, (1, SECTOR_SIZE));
+        let ready = events
+            .iter()
+            .find_map(|event| match event {
+                CdEvent::SectorReady { queued_bytes, .. } => Some(*queued_bytes),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ready, SECTOR_SIZE, "queued bytes, not sectors");
+    }
+
+    #[test]
+    fn interrupt_events_only_on_change_or_delivery() {
+        let mut cd = Cdrom::new();
+        cd.enable_events(256);
+        for _ in 0..10 {
+            let _ = cd.take_interrupt();
+        }
+        assert_eq!(cd.take_events().len(), 0, "idle checks are not events");
+
+        cd.poll |= POLL_ENABLE_STATUS;
+        cd.response.push_back(0x82);
+        assert!(cd.take_interrupt());
+        let events = cd.take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, CdEvent::Interrupt { .. }))
+                .count(),
+            1
+        );
+        for _ in 0..5 {
+            let _ = cd.take_interrupt();
+        }
+        assert!(!cd.take_events().iter().any(|event| matches!(
+            event,
+            CdEvent::Interrupt {
+                delivered: false,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn reset_and_disc_change_advance_generations() {
+        let mut cd = Cdrom::new();
+        cd.enable_events(256);
+        cd.reset();
+        cd.reset();
+        assert_eq!(cd.reset_generation, 2);
+        cd.notify_disc_change(true);
+        cd.notify_disc_change(false);
+        assert_eq!(cd.media_generation, 2);
+        let events = cd.take_events();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, CdEvent::Reset { generation: 2 })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CdEvent::DiscChange {
+                inserted: false,
+                generation: 2
+            }
+        )));
     }
 
     #[test]

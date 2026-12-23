@@ -34,6 +34,12 @@ pub enum EventKind {
         number: u32,
         reason: String,
     },
+    /// A Supervisor return matched no open SWI frame; nothing is invented.
+    SwiUnmatched {
+        return_pc: u32,
+        to_mode: String,
+        open_frames: u32,
+    },
     /// Any exception entry (SWI/IRQ/FIQ/undefined/abort/reset).
     Exception {
         exception: String,
@@ -63,8 +69,12 @@ pub enum EventKind {
         entry: u32,
         name: Option<String>,
     },
-    /// Control entered a registered module region.
+    /// Control reached a registered module region (the instruction has not
+    /// necessarily executed yet).
     ModuleEntry { base: u32, entry: u32 },
+    /// The instruction at the module entry actually retired. This is not a
+    /// claim that the module initialized or registered a folio.
+    ModuleEntryExecuted { base: u32, entry: u32 },
     /// A module region was replaced, unloaded or invalidated.
     ModuleUnload { base: u32, id: u64, reason: String },
     /// Execution reached a watched PC.
@@ -110,10 +120,24 @@ pub enum EventKind {
     CdTrace {
         request: u64,
         event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         lba: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sectors: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sector_size: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued_bytes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_sectors: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     /// XBUS device selection written by the guest.
     XbusSelect { device: u32 },
@@ -128,6 +152,7 @@ impl EventKind {
             Self::SwiCall { .. } => "swi_call",
             Self::SwiReturn { .. } => "swi_return",
             Self::SwiDiscarded { .. } => "swi_discarded",
+            Self::SwiUnmatched { .. } => "swi_unmatched",
             Self::Exception { .. } => "exception",
             Self::ExceptionReturn { .. } => "exception_return",
             Self::ModeChange { .. } => "mode_change",
@@ -139,6 +164,7 @@ impl EventKind {
             Self::Timer { .. } => "timer",
             Self::ModuleLoad { .. } => "module_load",
             Self::ModuleEntry { .. } => "module_entry",
+            Self::ModuleEntryExecuted { .. } => "module_entry_executed",
             Self::ModuleUnload { .. } => "module_unload",
             Self::PcReach { .. } => "pc_reach",
             Self::MemoryWrite { .. } => "memory_write",
@@ -159,6 +185,7 @@ impl EventKind {
     pub fn heap_bytes(&self) -> usize {
         match self {
             Self::SwiDiscarded { reason, .. } => reason.len(),
+            Self::SwiUnmatched { to_mode, .. } => to_mode.len(),
             Self::Exception {
                 exception,
                 from_mode,
@@ -199,6 +226,7 @@ impl EventKind {
             | Self::Breakpoint { address, .. } => Some(*address),
             Self::ModuleLoad { base, .. }
             | Self::ModuleEntry { base, .. }
+            | Self::ModuleEntryExecuted { base, .. }
             | Self::ModuleUnload { base, .. } => Some(*base),
             Self::PcReach { target } => Some(*target),
             Self::Nvram { address, .. } => Some(*address),

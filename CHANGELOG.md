@@ -2,6 +2,26 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 22 B
+
+### Added
+
+* Save state v5 keeps partial-frame progress; v4 states still load at a
+  frame boundary.
+* Common SWI frame model with task/session identity hooks and pairing
+  outcome counters.
+* `swi_unmatched` and `module_entry_executed` events; CD trace fields carry
+  explicit units and request/completion/media/reset generations.
+
+### Fixed
+
+* A same-base module replacement is checked against all other regions and
+  committed atomically.
+* The active CD READ keeps its request id across later commands, and
+  unchanged interrupt levels no longer produce events.
+* `TraceBuffer::drain` moves events out, so a forgotten iterator cannot
+  corrupt byte accounting.
+
 ## [Unreleased] - Round 21 B
 
 ### Fixed

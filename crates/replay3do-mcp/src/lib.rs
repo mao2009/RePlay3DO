@@ -602,6 +602,8 @@ impl McpServer {
                 "swi_frames_discarded": self.machine.debugger.swi_frames_discarded,
                 "swi_returns_unmatched": self.machine.debugger.swi_returns_unmatched,
                 "swi_returns_ambiguous": self.machine.debugger.swi_returns_ambiguous,
+                "swi_pairing": self.machine.debugger.swi_stats,
+                "swi_frames": self.machine.debugger.swi_frames(),
             }))),
             "debugger_get_registers" => Ok(text_content(json!({
                 "registers": self.machine.registers(),

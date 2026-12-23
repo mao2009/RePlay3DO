@@ -100,6 +100,15 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
             map.insert("swi_number".into(), json!(number));
             map.insert("reason".into(), json!(reason));
         }
+        EventKind::SwiUnmatched {
+            return_pc,
+            to_mode,
+            open_frames,
+        } => {
+            map.insert("return_pc".into(), json!(return_pc));
+            map.insert("to_mode".into(), json!(to_mode));
+            map.insert("open_frames".into(), json!(open_frames));
+        }
         EventKind::Exception { vector, .. } => {
             map.insert("vector".into(), json!(vector));
         }
@@ -126,7 +135,9 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
             map.insert("module_base".into(), json!(base));
             map.insert("module_id".into(), json!(id));
         }
-        EventKind::ModuleLoad { base, entry, .. } | EventKind::ModuleEntry { base, entry } => {
+        EventKind::ModuleLoad { base, entry, .. }
+        | EventKind::ModuleEntry { base, entry }
+        | EventKind::ModuleEntryExecuted { base, entry } => {
             map.insert("module_base".into(), json!(base));
             map.insert("module_entry".into(), json!(entry));
         }
@@ -193,19 +204,31 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
             command,
             lba,
             sectors,
+            sector_size,
+            queued_bytes,
+            remaining_sectors,
             status,
+            cause,
+            generation,
         } => {
             map.insert("request".into(), json!(request));
             map.insert("cd_event".into(), json!(event));
             for (key, value) in [
-                ("command", command),
-                ("lba", lba),
-                ("sectors", sectors),
-                ("status", status),
+                ("command", *command),
+                ("lba", *lba),
+                ("sectors", *sectors),
+                ("sector_size", *sector_size),
+                ("queued_bytes", *queued_bytes),
+                ("remaining_sectors", *remaining_sectors),
+                ("status", *status),
+                ("cause", *cause),
             ] {
                 if let Some(value) = value {
                     map.insert(key.into(), json!(value));
                 }
+            }
+            if let Some(generation) = generation {
+                map.insert("generation".into(), json!(generation));
             }
         }
         EventKind::XbusSelect { device } => {

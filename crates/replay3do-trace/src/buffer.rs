@@ -254,12 +254,21 @@ impl TraceBuffer {
         self.events.iter()
     }
 
-    /// Take every retained event. `VecDeque::drain` removes the whole range
-    /// even if the iterator is dropped early, so the byte accounting is reset
-    /// here and stays consistent for every consumption pattern.
-    pub fn drain(&mut self) -> impl Iterator<Item = TraceEvent> + '_ {
+    /// Take every retained event as an owning iterator.
+    ///
+    /// The events are moved out of the buffer, so the byte accounting is
+    /// correct even if the iterator is dropped early or forgotten with
+    /// `mem::forget` (the events then leak, but the buffer no longer claims
+    /// them).
+    pub fn drain(&mut self) -> impl Iterator<Item = TraceEvent> {
         self.retained_bytes = 0;
-        self.events.drain(..)
+        std::mem::take(&mut self.events).into_iter()
+    }
+
+    /// Take every retained event as an owned collection.
+    pub fn take_events(&mut self) -> VecDeque<TraceEvent> {
+        self.retained_bytes = 0;
+        std::mem::take(&mut self.events)
     }
 
     /// Write every retained event as JSONL.
@@ -455,6 +464,30 @@ mod tests {
         let all: Vec<_> = buffer.drain().collect();
         assert_eq!(all.len(), 1);
         assert_eq!(buffer.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn forgotten_drain_iterator_cannot_corrupt_accounting() {
+        let mut buffer = TraceBuffer::with_limits(100, 1 << 20);
+        for i in 0..3 {
+            buffer.push(event(
+                i,
+                EventKind::Marker {
+                    label: String::new(),
+                },
+            ));
+        }
+        std::mem::forget(buffer.drain());
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.retained_bytes(), 0);
+        buffer.push(event(
+            4,
+            EventKind::Marker {
+                label: String::new(),
+            },
+        ));
+        assert_eq!(buffer.len(), 1);
+        assert!(buffer.retained_bytes() > 0);
     }
 
     #[test]
