@@ -1,11 +1,36 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 15)
+Updated: 2026-12-23 (round 16)
 
 ## Current phase
 
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
+
+## Round 16 results
+
+Round 16 starts from the merged `mao2009/bullhead-r15` (`3788d68`) and
+`mao2009/bullhead` (`1a067af`) on `mao2009/bullhead-r16`. Baseline after the
+merge: 368 tests pass.
+
+| Item | Result |
+|---|---|
+| Save-state security (R-01..R-04) | Header/payload version mismatch rejected; states written through an exclusive random temp file in the destination directory then fsynced and renamed (symlink replaced, not followed; failures keep the old state and remove the temp file); reads go through one handle with a hard 64 MiB `take` limit; every device validates its decoded invariants (ARM pc/mode, MADAM sizes/VDL/width, CLIO counters, DSP phase/pc, CD-ROM FIFO/packet/pending-sector bounds, media index, input selection, swap policy) and a mutation test feeds crafted payloads to the decoder. |
+| CD-ROM (R-05..R-07) | Controller responses now assert the interrupt line like the poll register; the controller reply queue is bounded; disc change clears drive state but preserves bus-level controller state (documented and tested); `0xE1` documented as the observed controller persona (`0xE3` minus double speed), not "READY only". |
+| XBUS per-device windows | The drive FIFOs/conditions are visible only through device 0, the controller through `0x0F`; other slots read an open bus (conditions high, status/data `0xFF`) and their writes are discarded. This removed a 15x response replay loop. |
+| Command framing | `ABORT (0x08)` executes on its opcode byte alone, and `ABORT`/`FLUSH` answer with the 31-byte padded status. Previously a one-byte ABORT swallowed the next six command bytes and desynchronised the stream. |
+| Boot milestones | With oss-3do-bios (pinned build of `72caebf`, sha256 `22a16ce7...`) and Psychic Detective Disc 1: BIOS_RUNNING, CD_ACCESS_REACHED, OS_LOADED, OS_KERNEL_RUNNING, XBUS_PROBE_COMPLETED, CD_DRIVER_INITIALIZED, DMA_TRANSFER_VERIFIED, FILESYSTEM_READY. 147 sectors read, 86 XBUS DMA transfers. The next blocker is Operator folio startup: `couldn't open 'Operamath' folio, err -784527340` and `no shell task`. LaunchMe is not loaded and no game code runs. |
+| DMA evidence | A DMA target buffer was matched byte-for-byte against the disc image (LBA 306 user data at RAM `0x36500`), so the transfers move real sector data, not just a counter. |
+| 5DO reference | 5DO 1.27.0 with the same oss BIOS and disc reaches the game: single READ_ID, mode set, then continuous READs. Its command trace was used as the reference for the XBUS and framing fixes. |
+| license-analyzer-rs | v0.1.0 (`df9dc1b`) integrated as a development tool (see `docs/license-audit.md` 16.8). 7 MERGE_BLOCKER findings, all LIC024 on first-party crates without a license field (Owner decision); no third-party license finding. |
+| Tests | `cargo test --workspace`: 380 passed, 0 failed (368 baseline + 12 new). |
+
+Environment limits: no original 3DO BIOS is available on this host, so the
+pure-BIOS configurations (A/C) could not be run; the comparison uses
+oss-3do-bios with RePlay3DO (D) and with 5DO (B). The oss-3do-bios worktree is
+shared with another session and is being rebuilt concurrently, so its build is
+pinned by commit and sha256 for these results (a later uncommitted build read
+only 8 CD commands).
 
 ## Round 15 results (in progress)
 

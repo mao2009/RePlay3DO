@@ -2,6 +2,38 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 16
+
+### Fixed
+
+* XBUS windows are per device: the drive answers through slot 0, the
+  controller through `0x0F`, and unpopulated slots read an open bus (condition
+  bits high, status/data `0xFF`) with writes discarded. This removes the
+  fifteen-fold replay of one CD response that kept the OS in its probe loop.
+* One-byte `ABORT (0x08)` executes immediately instead of consuming the next
+  six command bytes; `ABORT`/`FLUSH` answer with the 31-byte padded status.
+  The boot now completes FileSystem startup and runs the first XBUS DMA
+  transfers.
+* Save-state decoding validates every device's invariants (ARM pc/mode,
+  MADAM sizes/VDL/width, CLIO counters, DSP phase/pc, CD-ROM FIFO/packet/
+  pending-sector bounds) plus media index, input selection and swap policy.
+* Save states reject a payload whose internal version disagrees with the
+  header, are written atomically through an exclusive temp file (a symlink at
+  the destination is replaced, not followed), and are read through one handle
+  with a hard 64 MiB limit.
+* CD-ROM controller responses assert the interrupt line like the poll
+  register, the controller reply queue is bounded, and a disc change preserves
+  bus-level controller state while clearing drive state.
+* MADAM: a zero VDL line width no longer underflows the frame-buffer address
+  increment, and scanline addressing uses wrapping arithmetic.
+
+### Added
+
+* license-analyzer-rs v0.1.0 integration (`scripts/license-analyze.sh`,
+  evidence in `docs/license-analysis/`, results in `docs/license-audit.md`
+  16.8).
+* `cpu_undefined` / `cpu_coprocessor` in the JSON diagnostics.
+
 ## [Unreleased] - Round 10
 
 ### Fixed

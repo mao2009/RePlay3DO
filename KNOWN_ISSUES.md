@@ -64,3 +64,15 @@ class.
 
 Include the RePlay3DO version, command line, disc/BIOS checksums, the JSON
 summary (`--json`) and log lines.
+
+## Round 16 update (2026-12-23)
+
+| ID | New state |
+|---|---|
+| KI-023 | A deterministic mutation test now feeds crafted and truncated payloads to the save-state decoder, but there is still no coverage-guided fuzzing in this environment. |
+| KI-024 | The OS now passes XBUS probing, drive init and FileSystem startup. The next blocker is Operator folio startup (`couldn't open 'Operamath' folio, err -784527340`, then `no shell task`); LaunchMe is not loaded and no game code runs. See KI-035. |
+| KI-025 | XBUS DMA now runs during boot: 86 transfers with the pinned oss-3do-bios build, and a transferred buffer was matched byte-for-byte against the disc image. |
+| KI-029 | Controller responses now reach the interrupt line, and the controller reply queue is bounded. Command-completion interrupt semantics are still level-based and unproven. |
+| KI-031 | READ_ID is implemented with the observed persona payload; the provenance question (observed, not specified) remains open. |
+| KI-035 | High | Operator | Folio startup fails after FileSystem init with err `0xD13D1014` for Operamath/graphics/audio and no shell task. The modules are present in RAM (including at the reference address `$040F00`), so the failure is in folio registration/task startup, not disc loading. Not yet diagnosed. |
+| KI-036 | Low | Reference BIOS | The oss-3do-bios worktree is shared with another session and rebuilt concurrently; pin a commit and sha256 for every emulator result. |

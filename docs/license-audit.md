@@ -733,10 +733,11 @@ a pass; the tool correctly reports it as `LIC060` CRITICAL.
 
 ### 16.8.1 Results (measured at `9fb7d9c` plus round-16 work)
 
-`scan`: status COMPLETE, 63 files / 371,398 bytes analysed, 2 diagnostics:
+`scan`: status COMPLETE, 3 diagnostics:
 
 | ID | Severity | Finding |
 |---|---|---|
+| LIC010 | MAJOR | "Unknown license text" for `scripts/license-analyze.sh` - a false-positive candidate: the script is license-analysis tooling that mentions license names, not a license grant, and it carries no license text |
 | LIC012 | MINOR | No project license declaration in the root manifest (Owner decision) |
 | LIC016 | INFO | 51 of 51 source files have no SPDX header (optional under the project license) |
 
@@ -764,6 +765,10 @@ Owner decision.
 
 ### 16.8.3 Feedback to license-analyzer-rs
 
+* `scan` reports LIC010 "Unknown license text" for a shell script that
+  merely mentions license names (the analyzer's own runner). A detector that
+  only fires on an actual license-text block, or that reports the matched
+  fragment, would make this a non-finding. Not filed separately (minor).
 * `provenance --format json` with no ledger present reports
   `provenance ledger path escapes the analysis root: provenance.toml`
   (LIC041 MAJOR). The path does not escape the root; the ledger is simply

@@ -23,20 +23,33 @@ if ! command -v "$LA" >/dev/null 2>&1; then
   exit 2
 fi
 
-"$LA" --path . scan --format json >"$OUT/scan.json"
+# Exit 1 means "findings", not "analysis failed": the JSON report is still
+# complete. Exit 2 (configuration/input error) is a real failure.
+run_report() {
+  local name=$1
+  shift
+  local code=0
+  "$LA" --path . "$@" --format json >"$OUT/$name.json" || code=$?
+  if [ "$code" -gt 1 ]; then
+    echo "license-analyzer $* failed with exit $code" >&2
+    exit "$code"
+  fi
+}
+
+run_report scan scan
 if ! grep -q "\"tool_version\": \"$PINNED_VERSION\"" "$OUT/scan.json"; then
   echo "license-analyzer is not the pinned $PINNED_VERSION release" >&2
   exit 2
 fi
 
-# Exit 1 is expected while the first-party crates have no license field; the
-# JSON report is still complete.
-"$LA" --path . dependencies --format json >"$OUT/dependencies.json" || true
+# The seven MERGE_BLOCKERs are first-party crates without a license field
+# (Owner decision), so exit 1 is expected here.
+run_report dependencies dependencies
 
 # `check` and `provenance` need an Owner-approved contract/ledger. Running them
 # without one reports a configuration error, not a clean result.
 if [ -f license.contract.toml ]; then
-  "$LA" --path . check --format json >"$OUT/check.json" || true
+  run_report check check
 else
   echo "no license.contract.toml: skipping check (Owner license decision)" >&2
 fi

@@ -13,21 +13,32 @@
   ],
   "scan": {
     "status": "COMPLETE",
-    "analyzed_files": 63,
+    "analyzed_files": 64,
     "summary": {
-      "diagnostics": 2,
-      "merge_blockers": 0,
+      "diagnostics": 3,
+      "merge_blockers": 1,
       "critical": 0,
-      "major": 0,
+      "major": 1,
       "medium": 0,
       "minor": 1,
       "info": 1,
       "by_id": {
+        "LIC010": 1,
         "LIC012": 1,
         "LIC016": 1
       }
     },
     "diagnostics": [
+      {
+        "id": "LIC010",
+        "severity": "MAJOR",
+        "disposition": "MERGE_BLOCKER",
+        "title": "Unknown license text",
+        "message": "scripts/license-analyze.sh did not match any known SPDX license signature",
+        "location": {
+          "path": "scripts/license-analyze.sh"
+        }
+      },
       {
         "id": "LIC012",
         "severity": "MINOR",
@@ -130,6 +141,13 @@
       }
     ]
   },
+  "false_positive_candidates": [
+    {
+      "id": "LIC010",
+      "path": "scripts/license-analyze.sh",
+      "why": "The script is license-analysis tooling, not a license grant; its prose mentions license names and the detector could not match a known license signature. It is our own script and carries no license text."
+    }
+  ],
   "notes": [
     "All seven MAJOR/MERGE_BLOCKER dependency findings are LIC024 on first-party workspace crates that declare no license; that is the Owner license decision, not a third-party incompatibility.",
     "No third-party dependency was flagged as a disallowed license by the analyzer at this version.",
