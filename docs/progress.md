@@ -1,6 +1,34 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 22 B)
+Updated: 2026-12-23 (round 23 B)
+
+## Round 23 B results
+
+Start `0e34f34`; B HEAD at the end of this round is on
+`mao2009/r19-b-debugger`. A/B/C/D were integrated on
+`mao2009/r23-integrated-validation` (Draft PR #14). Subagents were still not
+callable in the working request, so the lanes ran sequentially in one agent;
+no independent review is claimed.
+
+| Item | Result |
+|---|---|
+| CR22B-01 save-state v5 | Frame progress is validated with checked arithmetic: `start <= cpu.cycles`, `1 <= target-start <= CYCLES_PER_FRAME`, CPU at most one instruction past the target, instruction cap. Invalid states are rejected before any machine mutation (tested). |
+| CR22B-02 reset anchor | The frame clock is now one anchor serviced by every execution API. A reset restarts the anchor; the pre-reset progress is not reused. |
+| CR22B-03 API time | `run_frame`, `run_cycles`, `step_instruction`, debugger step and libretro all go through the same boundary service, so `end_frame` runs exactly once per frame and crossing several frames with `run_cycles` completes each one. A halted CPU completes no frame (`FrameResult.halted`). |
+| CR22B-04 non-LIFO SWI | A matching frame is removed by index; other tasks' frames are kept. Task/session identity hooks, explicit task termination, capacity accounting. |
+| CR22B-05 classification | PC/mode-only matches are `context_unverified`, never `EXACT_MATCH`. Real-ROM measurement: 158 frames created, 153 context-unverified, 24 unmatched returns, 0 exact, 0 task mismatch (no task identity available). |
+| CR22B-06 v4/v5 | v5 state from `0e34f34` loads with identical registers. v4 is explicitly rejected: the CD layout changed after v4 and postcard has no field boundaries, so it cannot be mapped safely (documented). |
+| CR22B-07 CD completion | `ReadComplete` is renamed `fifo_drained` and documented as drive-side FIFO completion, not OS I/O completion. |
+| CR22B-08 request IDs | IDs and generations are serialized in the CD device; `last_interrupt_cause` is resynchronized after restore. Debugger/trace state is not saved and starts a new session. |
+| CR22B-09 SWI stats | Frame counters (created/completed/discarded/pending) and return counters (exact/context_unverified/ambiguous/unmatched/task_mismatch) are separate, with discard reasons. |
+| CR22B-10 memory | Retained-byte budgets remain logical limits, not an RSS cap; RSS was not re-measured this round. |
+| CR22B-11..13 docs | `trace-api.md` corrected for v5/v4, event and classification updates; this section; `docs/rom-verification-manifest.md` records the evidence manifest. |
+| A/B/C/D integration | `mao2009/r23-integrated-validation` merges A (`276f0fe`), C (`9e5a573`, `8fd6bde`) and D (`53c799b`) onto B. Conflicts: `debugger.rs` (B model kept, A session-boundary adopted), `docs/progress.md`, `docs/license-audit.md` (C sections kept). `cargo test --workspace`: 517 passed, 0 failed. |
+| Operator | Not fixed. New device-level evidence shows the CD drive completed every READ (request 107 at frame 630, requests 113/114 at frame 930). The 300-frame gap is guest-side processing, not a stalled transfer. The `0x40000000` busy flag in `[r6+0x58]` is set/cleared by the OS. Root cause of the Operator folio failure is still not proven. |
+| Tests | B: 505+ passed (see the final report); integrated: 517 passed. |
+| Independent review | Not performed in this request. |
+
+Updated: 2026-12-23 (round 23 B)
 
 ## Round 22 B results
 
