@@ -2,6 +2,23 @@
 
 Updated: 2026-12-23 (round 23 B)
 
+## Round 22 C hardware checkpoint
+
+Branch `mao2009/r22-c-hardware`, started from the common integration base #14 `e81642b` (A+B+C+D, round 23 B) per O-22C-02, then the C commits were replayed: `c518732` (CD pacing + AudioFIQ), `8504d84` (CD/DSP comments and the two-sector DMA boundary test), `5dbd964` (paced request-id test).
+
+| Item | Result |
+|---|---|
+| Cherry-pick conflicts | `cdrom.rs` fields were merged keeping B's request/media generation fields and the C pacing fields. The `5773f28` debugger counter patch was dropped: B's round-23 SWI pairing is task-aware and supersedes the older return-address heuristic. Other C changes were kept. |
+| CD pacing | Same model as round 21: 83,333 cycles/sector at 2x, first sector immediate, one buffered sector, pacing phase `serde(skip)`. |
+| Pacing persistence | Not persisted. SaveState is v5 on this base; adding fields needs a v6 decision by the integration Supervisor. A restored state deterministically restarts the phase (first sector immediate). |
+| 24-bit READ count | Still not adopted. The round-21 deadlock evidence stands. |
+| AudioFIQ | DSP INT write (0x3EE) -> CLIO INT0 bit 11, one request at a time. |
+| Performance | Controlled 600-frame runs (same host/BIOS/disc/release/no-audio): `8fd6bde` 356-378 fps, `e81642b` 158-161 fps, this branch 169-174 fps. The 2.1-2.3x regression is in the merged A/B/D analysis path, not CD pacing. `perf` is blocked by `perf_event_paranoid`; debugger-inactivity and frame-boundary micro-optimizations were measured, did not recover the time, and were discarded. RSS 10.0-10.8 MB. |
+| Operator | No progress: the Operamath entry runs, SWI `0x10025` still completes via a task switch, `0xD13D1014` remains. No game boot claim. |
+| Tests | `cargo test --workspace`: 521 passed, 0 failed. |
+| Status | Condition D `PARTIAL / CHECKPOINT`; no external blocker. |
+
+
 ## Round 23 B results
 
 Start `0e34f34`; B HEAD at the end of this round is on

@@ -980,3 +980,24 @@ broke early BIOS boot and was rejected. The root cause is still open.
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The technical
 work does not decide the license, and Owner approval is still required for
 MIT adoption, LICENSE, copyright changes, merge and release.
+
+## 16.12 Round 22: hardware checkpoint on the common integration base
+
+Branch `mao2009/r22-c-hardware` from #14 `e81642b` with the C commits
+replayed (`c518732`, `8504d84`, `5dbd964`). This is a technical record, not a
+legal decision.
+
+| Item | State |
+|---|---|
+| CD pacing / AudioFIQ | `BEHAVIORAL_EVIDENCE_AVAILABLE` (reference schedule and DSP INT semantics); timing not hardware-measured |
+| Pacing save/restore | `INDEPENDENT_SPEC_PENDING`; SaveState v5 layout unchanged, a v6 change needs integration-Supervisor coordination |
+| READ 24-bit count | `INDEPENDENT_SPEC_PENDING`; one-byte interpretation retained after the measured Boot ROM deadlock |
+| Operator folio | unresolved; Operamath entry runs but SWI `0x10025` does not complete to its caller |
+| DSP independent spec/reimplementation | not established / not done |
+| `0x82`, `0x83`, `0x8D`, `0x85`, READ_ID persona, ROM wait, MADAM width table | unchanged |
+| Performance | a 2.1-2.3x host-side regression versus `8fd6bde` is measured on the merged analysis path; no hotspot identified yet (`perf` blocked) |
+
+Independent review of this branch's delta is pending. The C lane status is
+`PARTIAL / CHECKPOINT`; no game boot is claimed.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**
