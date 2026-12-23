@@ -1,11 +1,41 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 16)
+Updated: 2026-12-23 (round 19)
 
 ## Current phase
 
 Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
 `mao2009/bullhead` (Draft PR #1).
+
+## Round 19 results (game boot breakout, PARTIAL / CHECKPOINT)
+
+Round 19 starts from `5ad981a` (`mao2009/bullhead-r18`) on
+`mao2009/r19-a-gameplay`. Baseline `cargo test --workspace`: 384 passed,
+0 failed. The round-18 counters were rechecked: the exception counts are
+delivered exceptions, not interrupt-line samples, and no ARM counter is
+wrong on its own terms. The round-18 3000-frame baseline is reproduced
+exactly (SWI 337, IRQ 0, FIQ 5781 with the same diag tail).
+
+| Item | Result |
+|---|---|
+| Pinned reference BIOS | `oss-3do-bios` `72caebf` was rebuilt independently (separate clone, `arm-none-eabi-gcc` 13.2.1). The image is 1 MiB, 27,612 bytes used, and its SHA-256 is `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc`, matching the pinned value. |
+| 5DO reference | 5DO 1.27.0 with the same BIOS and disc runs the OS. `trace --stop-pc 0x40F00` (and `0x40F40`, `0x4a96c`, `0x41000`) never stops, with or without `--no-game-fixes`: the module code at those addresses is never executed by 5DO, so its `operamath ($040F00)`, `graphics`, `audio` banners are not produced by it (HLE is the likely source, not proven here). 5DO is therefore not a reference for the real OS module startup. |
+| Opera reference | The 4DO-lineage Opera core (`ad9d717`) was built and run under RetroArch 1.22.2 with the pinned BIOS. With the OS kprint channel enabled it prints no OS banner in 20,000 frames, so it is not a usable OS-internal reference in this environment either. |
+| OS handoff timing | RePlay3DO reaches the OS handoff at frame ~325 (5DO: ~68), a timing difference, not an observed behavioural divergence. The first behavioural divergence is the folio open below. |
+| First behavioural divergence | The Operator/FileSystem banners and `Filesystem startup completed.` are reached; then `oper: couldn't open 'Operamath' folio, err -784527340` (then graphics, audio, and `no shell task`). |
+| Module execution | A full PC-set over 3000 frames contains no instruction in `0x40F00..0x80000`, the range from the first observed PRIVFOLIO base to the end of the module window (the `0x40000..0x40EFF` part of the same region does execute, but it is the OS helper code at the FileSystem tail, not a module entry). The PRIVFOLIO images are loaded into the shared `0x40000+` region (at frame 600 `0x40F00` holds `Operamath`, at frame 3000 it holds `Audio`) but no module entry or relocation code ever executes. No word in RAM points at a module base. |
+| Task startup | At frames 600/900/1200/1600/2000 the task-name records in the OS task area are only `IdleTask`, `Operator` and `Catapult`. The shell/eventbroker/module tasks are never created. |
+| Error origin | `0xD13D1014` is not garbage: Operator stores the literal at `0x32250` into a request structure at `0x321D8` when that structure's flags word (`+0x58`) has bit 30 set. `OpenFolio` (SWI `0x10024`, kernel handler `0x1b0a4`) reaches the generic folio open `0x1ac28`, then `0x20b94`, then the message send `0x25990`/`0x25818`, whose negative result is propagated as the open error. The PrivServer port is cached as a valid id (`0x1b`) at `0x26bb4`, so this is not a missing server name lookup. |
+| ARM timing | The CPU core charges ~1 cycle per RAM instruction but ROM fetches dominate early boot, so the same guest milestone is reached at ~4.8x the cycles 5DO needs. This is a timing-model difference; it is not proven to cause the folio failure and no change was made for it. |
+
+Evidence: `/home/loach/r19-artifacts/` holds the run summaries, MMIO/PC/exception traces, RAM dumps and the 5DO/Opera logs. The baseline command is
+`replay3do run --bios <pinned oss-3do-bios.bin> --disc "Psychic Detective (USA) (Disc 1).cue" --frames 3000 --json`.
+
+No product-code change was made in this checkpoint: the module-startup
+failure is narrowed to the PrivServer request path, and no emulator defect
+has been proven yet. The next step is to follow the `0x25818` send into
+`0x1a760` and find who owns the PrivServer port and why its queue is not
+serviced.
 
 ## Round 17 results
 
