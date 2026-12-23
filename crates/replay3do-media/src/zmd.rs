@@ -329,6 +329,79 @@ mod tests {
         writer.finish().unwrap();
     }
 
+    /// Write a two-media ZMD archive with one MODE1/2048 data track each.
+    fn write_multi_fixture(path: &Path, disc1: &[u8], disc2: &[u8]) {
+        let manifest = Manifest::from_json(
+            r#"{
+              "format": "ZMD",
+              "version": "0.1.0-draft",
+              "game": {"platform": "3do", "titles": {"en": "Fixture"}},
+              "media": [
+                {"id": "disc1", "type": "optical-disc", "format": "bin-cue",
+                 "entry": "media/d1.cue", "files": ["media/d1.cue", "media/d1.bin"]},
+                {"id": "disc2", "type": "optical-disc", "format": "bin-cue",
+                 "entry": "media/d2.cue", "files": ["media/d2.cue", "media/d2.bin"]}
+              ]
+            }"#,
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut writer = ArchiveWriter::create(path, manifest, WriteOptions::default()).unwrap();
+        for (name, data) in [("d1", disc1), ("d2", disc2)] {
+            writer
+                .writer_mut()
+                .add_entry(
+                    format!("media/{name}.bin").as_str(),
+                    Cursor::new(data),
+                    Some(data.len() as u64),
+                    EntryRole::Media,
+                )
+                .unwrap();
+            writer
+                .writer_mut()
+                .add_entry(
+                    format!("media/{name}.cue").as_str(),
+                    Cursor::new(CUE_MODED1_2048.as_bytes()),
+                    Some(CUE_MODED1_2048.len() as u64),
+                    EntryRole::Companion,
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn multi_media_archive_selects_discs() {
+        let s1: [u8; MODE1_SECTOR_SIZE] = std::array::from_fn(|i| (i % 251) as u8);
+        let s2: [u8; MODE1_SECTOR_SIZE] = std::array::from_fn(|i| (255 - i % 256) as u8);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("replay3do-zmd-multi-{}-{nanos}.zmd", std::process::id()));
+
+        let result = (|| -> Result<()> {
+            write_multi_fixture(&path, &s1, &s2);
+            let mut disc = ZmdDisc::open(&path)?;
+            assert_eq!(disc.media_count(), 2);
+            let mut out = [0u8; MODE1_SECTOR_SIZE];
+            assert!(disc.read_sector(0, &mut out)?);
+            assert_eq!(out, s1);
+            disc.select_media(1)?;
+            assert!(disc.read_sector(0, &mut out)?);
+            assert_eq!(out, s2);
+            // Returning to the first disc re-reads its TOC and entry.
+            disc.select_media(0)?;
+            assert!(disc.read_sector(0, &mut out)?);
+            assert_eq!(out, s1);
+            assert!(disc.select_media(2).is_err());
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        result.unwrap();
+    }
+
     #[test]
     fn mode1_2048_track_returns_cooked_sector_bytes() {
         let sector0: [u8; MODE1_SECTOR_SIZE] = std::array::from_fn(|i| (i % 251) as u8);
