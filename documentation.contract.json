@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "documentTypes": [
+    {
+      "name": "adr",
+      "paths": [
+        "docs/adr/*.md"
+      ],
+      "filenamePattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+      "requiredMetadata": [
+        "id",
+        "status",
+        "date"
+      ],
+      "requiredSections": [
+        "Context",
+        "Decision",
+        "Alternatives",
+        "Consequences"
+      ],
+      "allowedStatuses": [
+        "proposed",
+        "accepted",
+        "rejected",
+        "deprecated",
+        "superseded"
+      ],
+      "uniqueIds": true,
+      "allowEmptySections": false
+    },
+    {
+      "name": "readme",
+      "paths": [
+        "README.md",
+        "README.ja.md"
+      ],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    },
+    {
+      "name": "engineering-notes",
+      "paths": [
+        "docs/*.md"
+      ],
+      "requiredMetadata": [],
+      "requiredSections": [],
+      "uniqueIds": false,
+      "allowEmptySections": true
+    }
+  ],
+  "changeRequirements": [],
+  "protected": {
+    "paths": [
+      "documentation.contract.json",
+      "schemas/*.json",
+      ".github/workflows/*.yml"
+    ]
+  },
+  "exceptions": [],
+  "overDocumentation": {
+    "maxBytesPerDocument": 2097152,
+    "maxAddedDocuments": 10
+  }
+}

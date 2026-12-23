@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/replay3do-cpu",
+  "crates/replay3do-media",
+  "crates/replay3do-dsp",
+  "crates/replay3do-madam",
+  "crates/replay3do-clio",
+  "crates/replay3do-core",
+  "crates/replay3do-cli",
+  "crates/replay3do-mcp",
+  "crates/replay3do-libretro",
+  "crates/replay3do-gui",
+  "crates/replay3do-test",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2021"
+rust-version = "1.88"
+repository = "https://github.com/mao2009/RePlay3DO"
+authors = ["RePlay3DO contributors"]
+
+[workspace.dependencies]
+replay3do-cpu = { path = "crates/replay3do-cpu" }
+replay3do-media = { path = "crates/replay3do-media" }
+replay3do-dsp = { path = "crates/replay3do-dsp" }
+replay3do-madam = { path = "crates/replay3do-madam" }
+replay3do-clio = { path = "crates/replay3do-clio" }
+replay3do-core = { path = "crates/replay3do-core" }
+replay3do-mcp = { path = "crates/replay3do-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+zmd-core = "0.2"
+minifb = "0.29"
+bincode = "1.3"
+crc32fast = "1"
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

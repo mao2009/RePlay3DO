@@ -1,0 +1,1223 @@
+//! 3DO system bus and memory map.
+//!
+//! Memory map (following the public 3DO hardware documentation):
+//! * `0x00000000..0x00300000` - 2 MiB DRAM followed by 1 MiB VRAM,
+//! * `0x03000000..0x030FFFFF` - BIOS ROM (overlayed at 0 on reset),
+//! * `0x03100000..0x031FFFFF` - NVRAM window (`+0x40000`) and diagnostic port,
+//! * `0x03200000..0x032FFFFF` - SPORT (controller ports),
+//! * `0x03300000..0x033007FF` - MADAM registers,
+//! * `0x03400000..0x034FFFFF` - CLIO (XBUS CD-ROM at `+0x500..0x600`),
+//! * `0x06000000..0x060FFFFF` - ANVIL ROM alias.
+//!
+//! The ARM60 is big-endian (BE-32): all multi-byte values use big-endian
+//! byte order.
+
+use replay3do_clio::{Clio, ClioEvent};
+use replay3do_cpu::Bus;
+use replay3do_madam::{Madam, REG_SPRSTRT};
+use replay3do_media::MediaManager;
+use serde::{Deserialize, Serialize};
+
+use crate::bios::BiosImage;
+use crate::cdrom::Cdrom;
+use crate::input::InputState;
+use crate::nvram::Nvram;
+
+pub const DRAM_SIZE: usize = 2 * 1024 * 1024;
+pub const VRAM_SIZE: usize = 1024 * 1024;
+pub const RAM_SIZE: usize = DRAM_SIZE + VRAM_SIZE;
+pub const ROM_SIZE: usize = 2 * 1024 * 1024;
+pub const NVRAM_SIZE: usize = 32 * 1024;
+
+/// Value returned for a read from an address with no mapped device.
+///
+/// This is RePlay3DO's own representation, not a hardware-defined value: an
+/// unterminated bus reads as all ones, which is also what the byte and halfword
+/// paths already return (`0xFF` / `0xFFFF`). Its top nibble is the ARM "never"
+/// condition, so if it is fetched as an instruction it never executes rather
+/// than being decoded as a real operation. Diagnostics use
+/// [`BusStats::unmapped_reads`], not this value.
+pub const UNMAPPED_READ: u32 = 0xFFFF_FFFF;
+
+/// XBUS/CD-ROM DMA enable bit in CLIO `0x304`.
+const CLIO_XBUS_DMA_ENABLE: u32 = 0x0010_0000;
+/// XBUS DMA done bit in CLIO `0x400`.
+const CLIO_XBUS_DMA_DONE: u32 = 0x80;
+/// FIQ pending bit raised when an XBUS DMA finishes.
+const CLIO_FIQ_XBUS_DMA: u32 = 1 << 29;
+/// MADAM register holding the XBUS DMA target address.
+const MADAM_DMA_ADDRESS: u32 = 0x540;
+/// MADAM register holding the XBUS DMA byte count minus four.
+const MADAM_DMA_LENGTH: u32 = 0x544;
+/// Length register value written when a DMA transfer finishes.
+const DMA_LENGTH_DONE: u32 = 0xFFFF_FFFC;
+
+/// Provisional ROM instruction-fetch cost in ARM cycles.
+///
+/// The ARM60 runs at 12.5 MHz, half of the 25 MHz system clock, and has no
+/// instruction cache, so ROM fetches dominate boot timing. Exact ROM wait
+/// states are not documented in this repository; this keeps the
+/// reference-observed `35/2 = 17.5` figure rounded down to 17. It is a
+/// provisional RePlay3DO timing model, not a hardware-confirmed value.
+const ROM_FETCH_CYCLES: u32 = 17;
+/// Fetch cost for RAM and other regions with no modelled wait states.
+const FAST_FETCH_CYCLES: u32 = 1;
+
+pub const MADAM_BASE: u32 = 0x0330_0000;
+pub const CLIO_BASE: u32 = 0x0340_0000;
+pub const NVRAM_BASE: u32 = 0x0314_0000;
+pub const DIAG_BASE: u32 = 0x0318_0000;
+pub const SPORT_BASE: u32 = 0x0320_0000;
+pub const ROM_BASE: u32 = 0x0300_0000;
+pub const ANVIL_ROM_BASE: u32 = 0x0600_0000;
+
+/// Kind of reset requested by a CLIO register write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResetKind {
+    Soft,
+    Dipir,
+}
+
+/// Bus diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BusStats {
+    pub unmapped_reads: u64,
+    pub unmapped_writes: u64,
+    pub rom_reads: u64,
+    pub rom_writes: u64,
+    pub madam_writes: u64,
+    pub clio_writes: u64,
+    pub cdrom_writes: u64,
+    pub sport_accesses: u64,
+    pub nvram_accesses: u64,
+    pub overlay_disabled_by_pc: Option<u32>,
+    pub last_unmapped_read: u32,
+    pub last_unmapped_write: u32,
+    pub xbus_dmas: u64,
+    /// XBUS DMAs that ran out of CD data before the requested length.
+    pub xbus_dma_underruns: u64,
+}
+
+/// The machine's memory and peripheral bus.
+pub struct DeviceBus {
+    pub ram: Vec<u8>,
+    pub rom: Vec<u8>,
+    pub nvram: Nvram,
+    pub madam: Madam,
+    pub clio: Clio,
+    pub input: InputState,
+    pub media: MediaManager,
+    pub cdrom: Cdrom,
+    pub rom_overlay: bool,
+    pub reset_request: Option<ResetKind>,
+    pub diag_out: Vec<u8>,
+    /// (op, address, value) MMIO trace; op 0 = read, 1 = write.
+    pub mmio_log: Vec<(u8, u32, u32, u32)>,
+    /// PC of the instruction currently being executed (for MMIO tracing).
+    pub current_pc: u32,
+    pub mmio_log_limit: usize,
+    pub stats: BusStats,
+}
+
+impl DeviceBus {
+    pub fn new(bios: BiosImage, media: MediaManager, nvram: Nvram) -> Self {
+        let mut rom = vec![0u8; ROM_SIZE];
+        let n = bios.data.len().min(ROM_SIZE);
+        rom[..n].copy_from_slice(&bios.data[..n]);
+        let mut madam = Madam::new();
+        madam.set_memory_config(
+            (DRAM_SIZE / 1_048_576) as u32,
+            (VRAM_SIZE / 1_048_576) as u32,
+        );
+        Self {
+            ram: vec![0; RAM_SIZE],
+            rom,
+            nvram,
+            madam,
+            clio: Clio::new(),
+            input: InputState::new(),
+            media,
+            cdrom: Cdrom::new(),
+            rom_overlay: true,
+            reset_request: None,
+            diag_out: Vec::new(),
+            mmio_log: Vec::new(),
+            current_pc: 0,
+            mmio_log_limit: 0,
+            stats: BusStats::default(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rom_overlay = true;
+        self.clio.reset();
+        self.madam.reset();
+        self.cdrom.reset();
+        self.reset_request = None;
+        self.input.ports[0].buttons = 0;
+    }
+
+    pub fn vram(&self) -> &[u8] {
+        &self.ram[DRAM_SIZE..RAM_SIZE]
+    }
+
+    pub fn vram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram[DRAM_SIZE..RAM_SIZE]
+    }
+
+    pub fn dram(&self) -> &[u8] {
+        &self.ram[..DRAM_SIZE]
+    }
+
+    /// Side-effect free byte read for debuggers and MCP clients.
+    ///
+    /// Unlike `Bus::read8` this never pops FIFOs, starts DMA or otherwise
+    /// changes device state.
+    pub fn peek8(&mut self, addr: u32) -> u8 {
+        if self.rom_overlay && addr < ROM_BASE {
+            let w = self.rom_word(addr & !3);
+            return (w >> ((3 - (addr & 3)) * 8)) as u8;
+        }
+        if (addr as usize) < RAM_SIZE {
+            return self.ram[addr as usize];
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            return self.nvram.read(i);
+        }
+        match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr);
+                (w >> ((3 - (addr & 3)) * 8)) as u8
+            }
+            0x032 => self.input.read(addr - SPORT_BASE) as u8,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> ((3 - (addr & 3)) * 8)) as u8
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                if (0x500..0x600).contains(&off) {
+                    match off {
+                        0x5C0..=0x5FF => self.cdrom.peek_data_byte() as u8,
+                        0x580..=0x5BF => self.cdrom.peek_status() as u8,
+                        _ => self.cdrom.peek_selected() as u8,
+                    }
+                } else {
+                    let w = self.clio.peek_raw(off & !3);
+                    (w >> ((3 - (addr & 3)) * 8)) as u8
+                }
+            }
+            _ => 0xFF,
+        }
+    }
+
+    fn rom_word(&self, addr: u32) -> u32 {
+        let bank = if self.clio.peek_raw(0x84) & 0x04 != 0 {
+            1
+        } else {
+            0
+        };
+        let index = (addr as usize) & 0x000F_FFFF;
+        let base = bank * 0x0010_0000;
+        let a = base + index;
+        match self.rom.get(a..a + 4) {
+            Some(s) => u32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+            None => 0,
+        }
+    }
+
+    /// Record and return the value for a read from an unmapped address.
+    fn unmapped_read(&mut self, addr: u32) -> u32 {
+        self.stats.unmapped_reads += 1;
+        self.stats.last_unmapped_read = addr;
+        UNMAPPED_READ
+    }
+
+    fn ram_word(&self, addr: u32) -> u32 {
+        let a = addr as usize;
+        let s = &self.ram[a..a + 4];
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    }
+
+    fn ram_write_word(&mut self, addr: u32, value: u32) {
+        let a = addr as usize;
+        self.ram[a..a + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a MADAM register with the reference's read-only semantics.
+    ///
+    /// MADAM `ID` and `MSYSBITS` are read-only in hardware. The reference
+    /// prints writes to `ID` on the host console (the in-disc OS uses it as a
+    /// debug sink) and ignores writes to `MSYSBITS`; neither is stored.
+    fn madam_write(&mut self, off: u32, value: u32) {
+        let off = off & !3;
+        match off {
+            // The MADAM ID register is read-only.  A write is the reference's
+            // debug character channel (kprint), so capture the byte instead of
+            // storing it.
+            replay3do_madam::REG_ID => {
+                self.diag_out.push(value as u8);
+                if self.diag_out.len() > 4096 {
+                    self.diag_out.remove(0);
+                }
+            }
+            replay3do_madam::REG_MSYSBITS => {}
+            _ => {
+                self.madam.poke(off, value);
+                if off == REG_SPRSTRT {
+                    let Self { madam, ram, .. } = self;
+                    madam.run_pending_cel(&mut ram[..RAM_SIZE]);
+                }
+            }
+        }
+    }
+
+    fn nvram_index(addr: u32) -> Option<usize> {
+        if (NVRAM_BASE..NVRAM_BASE + 0x40_000).contains(&addr) {
+            Some((((addr - NVRAM_BASE) >> 2) as usize) & (NVRAM_SIZE - 1))
+        } else {
+            None
+        }
+    }
+
+    /// Record up to `limit` MMIO accesses.
+    pub fn enable_mmio_trace(&mut self, limit: usize) {
+        self.mmio_log.clear();
+        self.mmio_log_limit = limit;
+    }
+
+    fn log_mmio(&mut self, op: u8, addr: u32, value: u32) {
+        if self.mmio_log_limit > 0 && self.mmio_log.len() < self.mmio_log_limit {
+            self.mmio_log.push((op, addr, value, self.current_pc));
+        }
+    }
+
+    fn read_word(&mut self, addr: u32) -> u32 {
+        let value = self.read_word_inner(addr);
+        if addr >= 0x0300_0000 {
+            self.log_mmio(0, addr, value);
+        }
+        value
+    }
+
+    fn read_word_inner(&mut self, addr: u32) -> u32 {
+        let addr = addr & !3;
+        if self.rom_overlay && addr < ROM_BASE {
+            self.stats.rom_reads += 1;
+            return self.rom_word(addr);
+        }
+        if (addr as usize) < RAM_SIZE {
+            return self.ram_word(addr);
+        }
+        match addr >> 20 {
+            0x030 => {
+                self.stats.rom_reads += 1;
+                self.rom_word(addr)
+            }
+            0x060 => {
+                self.stats.rom_reads += 1;
+                self.rom_word(addr)
+            }
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.last().copied().unwrap_or(0) as u32
+                } else if let Some(i) = Self::nvram_index(addr) {
+                    self.stats.nvram_accesses += 1;
+                    self.nvram.read(i) as u32
+                } else {
+                    self.unmapped_read(addr)
+                }
+            }
+            0x032 => {
+                self.stats.sport_accesses += 1;
+                self.input.read(addr - SPORT_BASE)
+            }
+            0x033 => self.madam.peek(addr - MADAM_BASE),
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                if (0x500..0x600).contains(&off) {
+                    match off {
+                        0x580..=0x5BF => self.cdrom.read_status_byte(),
+                        // The XBUS FIFOs are byte wide: a 32-bit load returns
+                        // one byte, zero-extended, and pops one byte.
+                        0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
+                        _ => self.cdrom.read(off, &mut self.media),
+                    }
+                } else {
+                    self.clio.peek(off)
+                }
+            }
+            _ => self.unmapped_read(addr),
+        }
+    }
+
+    /// Pop one byte for the XBUS DMA, or `None` when the FIFO cannot supply
+    /// one.
+    ///
+    /// `read_data_byte` returns 0 both for a real zero byte and for an empty
+    /// or failed FIFO, so availability is checked first and a failed sector
+    /// read is treated as a short transfer rather than as valid CD data.
+    fn cdrom_dma_byte(&mut self) -> Option<u8> {
+        if !self.cdrom.has_data() {
+            return None;
+        }
+        let byte = self.cdrom.read_data_byte(&mut self.media) as u8;
+        if self.cdrom.last_read_error && self.cdrom.queued_bytes() == 0 {
+            return None;
+        }
+        Some(byte)
+    }
+
+    /// Copy the CD-ROM data FIFO into memory, as the 3DO XBUS DMA does.
+    ///
+    /// Target address and length come from the MADAM DMA registers 0x540 and
+    /// 0x544. The length register counts bytes minus four, so 0 transfers one
+    /// word and a negative value transfers none. The transfer is clamped to
+    /// the RAM window: an out-of-range target performs no writes and a target
+    /// near the end transfers only the words that fit, leaving the rest of the
+    /// FIFO intact.
+    ///
+    /// A short transfer (the FIFO runs dry or a sector read fails) is counted
+    /// in [`BusStats::xbus_dma_underruns`], never padded with fabricated zero
+    /// bytes, and leaves the length register at the remaining byte count
+    /// instead of the completion sentinel. A transfer truncated by the RAM
+    /// window (or with an out-of-range target) also keeps the remaining-length
+    /// encoding rather than claiming completion; it is not a FIFO underrun.
+    /// Completion still clears the XBUS enable bit, sets the XBUS done bit in
+    /// CLIO 0x400 and raises the FIQ, so a short transfer does not leave the
+    /// guest waiting. Only a transfer that delivered every requested word
+    /// writes `0xFFFFFFFC` to the length register. A zero-word request is not
+    /// a completion: the length register keeps its value (which is the
+    /// sentinel only for the canonical `-4` zero-word encoding).
+    fn xbus_dma(&mut self) {
+        let target = self.madam.peek(MADAM_DMA_ADDRESS) & 0x00FF_FFFF;
+        let length = self.madam.peek(MADAM_DMA_LENGTH) as i32;
+        // Acknowledge only this channel; other DMA enable bits stay set.
+        self.clio.regs[(0x304 / 4) as usize] &= !CLIO_XBUS_DMA_ENABLE;
+        self.clio.regs[(0x400 / 4) as usize] &= !CLIO_XBUS_DMA_DONE;
+        let max_words = if (target as usize) < self.ram.len() {
+            ((self.ram.len() - target as usize) / 4) as u32
+        } else {
+            0
+        };
+        let requested_words = if length < 0 {
+            0
+        } else {
+            (length as u32).wrapping_add(4) / 4
+        };
+        let words = requested_words.min(max_words);
+        // A transfer clamped by the RAM window did not deliver everything the
+        // length register asked for, even though the FIFO may be untouched.
+        let truncated = words < requested_words;
+        let mut addr = target;
+        let mut transferred_bytes = 0u32;
+        let mut underrun = false;
+        for _ in 0..words {
+            let mut word = [0u8; 4];
+            let mut got = 0usize;
+            while got < word.len() {
+                match self.cdrom_dma_byte() {
+                    Some(byte) => {
+                        word[got] = byte;
+                        got += 1;
+                    }
+                    None => {
+                        underrun = true;
+                        break;
+                    }
+                }
+            }
+            let a = addr as usize;
+            // Only bytes the CD actually delivered are written; a short word
+            // leaves the rest of the target untouched.
+            self.ram[a..a + got].copy_from_slice(&word[..got]);
+            addr += got as u32;
+            transferred_bytes += got as u32;
+            if underrun {
+                break;
+            }
+        }
+        if underrun {
+            self.stats.xbus_dma_underruns += 1;
+        }
+        if underrun || truncated || requested_words == 0 {
+            // length counts bytes minus four, so subtracting the consumed
+            // bytes leaves the remaining count in the same encoding. For a
+            // zero-word request this preserves the value (the sentinel only
+            // for the canonical -4 encoding).
+            let remaining = (length as u32).wrapping_sub(transferred_bytes);
+            self.madam.poke(MADAM_DMA_LENGTH, remaining);
+        } else {
+            self.madam.poke(MADAM_DMA_LENGTH, DMA_LENGTH_DONE);
+        }
+        self.clio.regs[(0x400 / 4) as usize] |= CLIO_XBUS_DMA_DONE;
+        self.clio.raise_interrupt(CLIO_FIQ_XBUS_DMA);
+        self.stats.xbus_dmas += 1;
+    }
+
+    /// Write a CLIO register, running the XBUS DMA when the write newly
+    /// enables it.
+    ///
+    /// The enable bit lives in the 32-bit DMA enable register 0x304, but the
+    /// guest may set it with a byte or halfword store. The trigger therefore
+    /// looks at the updated register, not at the store width or value, and
+    /// only on the clear-to-set transition: the transfer clears the bit, so
+    /// each enable runs exactly one DMA.
+    fn clio_write(&mut self, off: u32, value: u32) -> ClioEvent {
+        let off = off & !3;
+        let was_enabled = self.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE != 0;
+        let event = self.clio.poke(off, value);
+        if off == 0x304 && !was_enabled && self.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE != 0 {
+            self.xbus_dma();
+        }
+        event
+    }
+
+    fn write_word(&mut self, addr: u32, value: u32) {
+        if addr >= 0x0300_0000 {
+            self.log_mmio(1, addr, value);
+        }
+        self.write_word_inner(addr, value)
+    }
+
+    fn write_word_inner(&mut self, addr: u32, value: u32) {
+        let addr = addr & !3;
+        if (addr as usize) < DRAM_SIZE && self.rom_overlay {
+            self.rom_overlay = false;
+            self.stats.overlay_disabled_by_pc = Some(addr);
+        }
+        if (addr as usize) < RAM_SIZE {
+            self.ram_write_word(addr, value);
+            return;
+        }
+        match addr >> 20 {
+            0x030 | 0x060 => {
+                self.stats.rom_writes += 1;
+            }
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.push(value as u8);
+                    if self.diag_out.len() > 4096 {
+                        self.diag_out.remove(0);
+                    }
+                } else if let Some(i) = Self::nvram_index(addr) {
+                    self.stats.nvram_accesses += 1;
+                    self.nvram.write(i, value as u8);
+                }
+            }
+            0x032 => {
+                self.stats.sport_accesses += 1;
+                self.input.write(addr - SPORT_BASE, value);
+            }
+            0x033 => {
+                self.stats.madam_writes += 1;
+                self.madam_write(addr - MADAM_BASE, value);
+            }
+            0x034 => {
+                self.stats.clio_writes += 1;
+                let off = addr - CLIO_BASE;
+                if (0x500..0x600).contains(&off) {
+                    self.stats.cdrom_writes += 1;
+                    match off {
+                        // The XBUS FIFOs are byte wide: a 32-bit store pushes
+                        // its low byte (the reference casts to uint8_t).
+                        0x580..=0x5BF => self
+                            .cdrom
+                            .write_command(&[(value & 0xFF) as u8], &mut self.media),
+                        0x5C0..=0x5FF => self
+                            .cdrom
+                            .write_param(&[(value & 0xFF) as u8], &mut self.media),
+                        _ => self.cdrom.write(off, value, &mut self.media),
+                    }
+                } else {
+                    match self.clio_write(off, value) {
+                        ClioEvent::None => {}
+                        ClioEvent::SoftReset => self.reset_request = Some(ResetKind::Soft),
+                        ClioEvent::DipirReset => self.reset_request = Some(ResetKind::Dipir),
+                    }
+                }
+            }
+            _ => {
+                self.stats.unmapped_writes += 1;
+                self.stats.last_unmapped_write = addr;
+            }
+        }
+    }
+}
+
+impl Bus for DeviceBus {
+    fn read8(&mut self, addr: u32) -> u32 {
+        if self.rom_overlay && addr < ROM_BASE {
+            let w = self.rom_word(addr & !3);
+            return (w >> ((3 - (addr & 3)) * 8)) & 0xFF;
+        }
+        if (addr as usize) < RAM_SIZE {
+            return self.ram[addr as usize] as u32;
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            return self.nvram.read(i) as u32;
+        }
+        match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr & !3);
+                (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+            }
+            0x032 => self.input.read(addr - SPORT_BASE) & 0xFF,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                match off {
+                    0x580..=0x5BF => self.cdrom.read_status_byte(),
+                    0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        // Non-FIFO CD registers are 32-bit words: extract the
+                        // addressed byte (big-endian) like other CLIO registers.
+                        let w = self.cdrom.read(off & !3, &mut self.media);
+                        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+                    }
+                    _ => {
+                        // Use the live register view for every CLIO offset so
+                        // sub-word reads agree with word reads.
+                        let w = self.clio.peek(off & !3);
+                        (w >> ((3 - (addr & 3)) * 8)) & 0xFF
+                    }
+                }
+            }
+            _ => self.unmapped_read(addr) & 0xFF,
+        }
+    }
+
+    fn read16(&mut self, addr: u32) -> u32 {
+        if self.rom_overlay && addr < ROM_BASE {
+            let w = self.rom_word(addr & !3);
+            return (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF;
+        }
+        if (addr as usize) + 1 < RAM_SIZE {
+            let a = addr as usize;
+            return u16::from_be_bytes([self.ram[a], self.ram[a + 1]]) as u32;
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            return self.nvram.read(i) as u32;
+        }
+        match addr >> 20 {
+            0x030 | 0x060 => {
+                let w = self.rom_word(addr & !3);
+                (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+            }
+            0x032 => self.input.read(addr - SPORT_BASE) & 0xFFFF,
+            0x033 => {
+                let w = self.madam.peek(addr - MADAM_BASE & !3);
+                (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                match off {
+                    0x580..=0x5BF => self.cdrom.read_status_byte(),
+                    // Byte-wide FIFO: a halfword load still yields one byte.
+                    0x5C0..=0x5FF => self.cdrom.read_data_byte(&mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        // Non-FIFO CD registers are 32-bit words: extract the
+                        // addressed halfword (big-endian).
+                        let w = self.cdrom.read(off & !3, &mut self.media);
+                        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+                    }
+                    _ => {
+                        let w = self.clio.peek(off & !3);
+                        (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
+                    }
+                }
+            }
+            _ => self.unmapped_read(addr) & 0xFFFF,
+        }
+    }
+
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.read_word(addr)
+    }
+
+    fn write8(&mut self, addr: u32, value: u32) {
+        if (addr as usize) < DRAM_SIZE && self.rom_overlay {
+            self.rom_overlay = false;
+            self.stats.overlay_disabled_by_pc = Some(addr);
+        }
+        if (addr as usize) < RAM_SIZE {
+            self.ram[addr as usize] = value as u8;
+            return;
+        }
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            self.nvram.write(i, value as u8);
+            return;
+        }
+        match addr >> 20 {
+            0x032 => self.input.write(addr - SPORT_BASE, value),
+            0x033 => {
+                let off = addr - MADAM_BASE;
+                let shift = (3 - (addr & 3)) * 8;
+                let old = self.madam.peek(off & !3);
+                let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                self.madam_write(off, new);
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                match off {
+                    0x580..=0x5BF => self.cdrom.write_command(&[value as u8], &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&[value as u8], &mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.write(off & !3, value, &mut self.media)
+                    }
+                    _ => {
+                        let shift = (3 - (addr & 3)) * 8;
+                        let old = self.clio.peek_raw(off & !3);
+                        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                        self.clio_write(off & !3, new);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write16(&mut self, addr: u32, value: u32) {
+        if (addr as usize) < DRAM_SIZE && self.rom_overlay {
+            self.rom_overlay = false;
+            self.stats.overlay_disabled_by_pc = Some(addr);
+        }
+        if (addr as usize) + 1 < RAM_SIZE {
+            let a = addr as usize;
+            self.ram[a..a + 2].copy_from_slice(&(value as u16).to_be_bytes());
+            return;
+        }
+        match addr >> 20 {
+            0x032 => self.input.write(addr - SPORT_BASE, value),
+            0x033 => {
+                let off = addr - MADAM_BASE;
+                let shift = if addr & 2 == 0 { 16 } else { 0 };
+                let old = self.madam.peek(off & !3);
+                let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
+                self.madam_write(off, new);
+            }
+            0x034 => {
+                let off = addr - CLIO_BASE;
+                let byte = [(value & 0xFF) as u8];
+                match off {
+                    0x580..=0x5BF => self.cdrom.write_command(&byte, &mut self.media),
+                    0x5C0..=0x5FF => self.cdrom.write_param(&byte, &mut self.media),
+                    _ if (0x500..0x600).contains(&off) => {
+                        self.cdrom.write(off & !3, value, &mut self.media)
+                    }
+                    _ => {
+                        let shift = if addr & 2 == 0 { 16 } else { 0 };
+                        let old = self.clio.peek_raw(off & !3);
+                        let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
+                        self.clio_write(off & !3, new);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.write_word(addr, value);
+    }
+
+    fn fetch32(&mut self, addr: u32) -> u32 {
+        // Instruction fetches are not MMIO accesses and are not logged.
+        self.read_word_inner(addr & !3)
+    }
+
+    fn fetch_cycles(&mut self, addr: u32) -> u32 {
+        // No instruction cache on the 3DO: ROM fetches dominate the cost.
+        if self.rom_overlay && addr < ROM_BASE {
+            ROM_FETCH_CYCLES
+        } else {
+            match addr >> 20 {
+                0x030 | 0x060 => ROM_FETCH_CYCLES,
+                _ => FAST_FETCH_CYCLES,
+            }
+        }
+    }
+
+    fn tick(&mut self, cycles: u32) {
+        self.clio.tick(cycles);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bios::BiosImage;
+    use crate::nvram::Nvram;
+
+    fn bus() -> DeviceBus {
+        DeviceBus::new(
+            BiosImage::absent(),
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        )
+    }
+
+    /// Bus with a mounted 20-sector ISO whose bytes follow `index % 251`.
+    fn iso_bus() -> (DeviceBus, tempfile::TempDir, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let image: Vec<u8> = (0..2048 * 20).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&iso, &image).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        (
+            DeviceBus::new(BiosImage::absent(), media, Nvram::new()),
+            dir,
+            image,
+        )
+    }
+
+    /// Queue a one-sector READ packet for LBA 0 on the XBUS command FIFO.
+    fn request_one_sector(b: &mut DeviceBus) {
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+    }
+
+    #[test]
+    fn sub_word_mmio_access_is_big_endian() {
+        let mut b = bus();
+        // MADAM MCTL register.
+        b.write32(MADAM_BASE + 0x008, 0x1122_3344);
+        assert_eq!(b.read8(MADAM_BASE + 0x008), 0x11);
+        assert_eq!(b.read8(MADAM_BASE + 0x009), 0x22);
+        assert_eq!(b.read8(MADAM_BASE + 0x00A), 0x33);
+        assert_eq!(b.read8(MADAM_BASE + 0x00B), 0x44);
+        assert_eq!(b.read16(MADAM_BASE + 0x008), 0x1122);
+        assert_eq!(b.read16(MADAM_BASE + 0x00A), 0x3344);
+        b.write8(MADAM_BASE + 0x009, 0xAA);
+        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3344);
+        b.write16(MADAM_BASE + 0x00A, 0xBBCC);
+        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_BBCC);
+    }
+
+    #[test]
+    fn peek8_does_not_consume_cdrom_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        let mut b = DeviceBus::new(BiosImage::absent(), media, Nvram::new());
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        // Nothing is fetched until the data FIFO is actually read.
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        let _ = b.peek8(CLIO_BASE + 0x5C0);
+        assert_eq!(b.cdrom.queued_bytes(), 0, "peek must not fetch a sector");
+        let _ = b.read8(CLIO_BASE + 0x5C0);
+        let before = b.cdrom.queued_bytes();
+        assert_eq!(before, 2047);
+        let _ = b.peek8(CLIO_BASE + 0x5C0);
+        assert_eq!(b.cdrom.queued_bytes(), before, "peek must not pop");
+        let _ = b.read8(CLIO_BASE + 0x5C0);
+        assert_eq!(b.cdrom.queued_bytes(), before - 1);
+    }
+
+    #[test]
+    fn mmio_trace_logs_data_accesses_but_not_fetches() {
+        let mut b = bus();
+        b.enable_mmio_trace(10);
+        let _ = b.fetch32(0x0300_0000);
+        assert!(b.mmio_log.is_empty(), "fetches must not be logged");
+        let _ = b.read32(MADAM_BASE + 0x008);
+        assert_eq!(b.mmio_log.len(), 1);
+        assert_eq!(b.mmio_log[0].0, 0);
+        assert_eq!(b.mmio_log[0].1, MADAM_BASE + 0x008);
+        b.write32(MADAM_BASE + 0x008, 0x1234);
+        assert_eq!(b.mmio_log.len(), 2);
+        assert_eq!(b.mmio_log[1].0, 1);
+    }
+
+    #[test]
+    fn xbus_word_store_pushes_one_command_byte() {
+        let mut b = bus();
+        b.write32(CLIO_BASE + 0x580, 0x0000_008B);
+        // One byte assembled: six more complete the packet.
+        for _ in 0..6 {
+            b.write32(CLIO_BASE + 0x580, 0);
+        }
+        assert_eq!(b.cdrom.stats.commands, 1);
+        assert_eq!(b.cdrom.stats.last_command, 0x8B);
+    }
+
+    #[test]
+    fn xbus_status_and_data_registers_have_distinct_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        std::fs::write(&iso, vec![0u8; 2048 * 20]).unwrap();
+        let mut media = MediaManager::new(replay3do_media::SwapPolicy::AutoReset);
+        media.open(&iso).unwrap();
+        let mut b = DeviceBus::new(BiosImage::absent(), media, Nvram::new());
+        // READ packet for MSF 00:02:00 (LBA 0), one sector.
+        for byte in [0x10u32, 0x00, 0x02, 0x00, 0, 0, 1] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        // Response FIFO at 0x580: command echo then end marker.
+        assert_eq!(b.read8(CLIO_BASE + 0x580), 0x10);
+        assert_eq!(b.read8(CLIO_BASE + 0x580), 0xE3);
+        // Data FIFO at 0x5C0: the sector bytes.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), 0x00);
+    }
+
+    #[test]
+    fn xbus_data_fifo_returns_one_byte_per_access_regardless_of_width() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        // A 32-bit and a 16-bit load each return exactly one byte of the
+        // byte-wide FIFO, zero-extended, just like the 8-bit load.
+        assert_eq!(b.read32(CLIO_BASE + 0x5C0), image[0] as u32);
+        assert_eq!(b.read16(CLIO_BASE + 0x5C0), image[1] as u32);
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[2] as u32);
+        assert_eq!(b.cdrom.queued_bytes(), 2048 - 3);
+        // The remaining 2045 word loads drain the sector exactly once: every
+        // byte is delivered in order and the FIFO never runs dry early.
+        for i in 3..2048 {
+            assert_eq!(b.read32(CLIO_BASE + 0x5C0), image[i] as u32, "byte {i}");
+        }
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        assert_eq!(b.cdrom.stats.sectors_read, 1);
+        // Further loads return 0 without fetching another sector.
+        assert_eq!(b.read32(CLIO_BASE + 0x5C0), 0);
+        assert_eq!(b.cdrom.stats.sectors_read, 1);
+    }
+
+    #[test]
+    fn fetch_cost_depends_on_the_region() {
+        let mut b = bus();
+        assert_eq!(b.fetch_cycles(0), 17, "ROM fetch while overlay is on");
+        b.write32(0x1000, 0);
+        assert!(!b.rom_overlay);
+        assert_eq!(b.fetch_cycles(0x1000), 1, "DRAM fetch");
+        assert_eq!(b.fetch_cycles(0x0300_0000), 17, "ROM window fetch");
+    }
+
+    #[test]
+    fn unmapped_reads_return_open_bus_and_are_counted() {
+        let mut b = bus();
+        // 0x03100000 is below the NVRAM window and the diagnostic port.
+        assert_eq!(b.read32(0x0310_0000), UNMAPPED_READ);
+        assert_eq!(b.stats.unmapped_reads, 1);
+        assert_eq!(b.stats.last_unmapped_read, 0x0310_0000);
+        // Entirely unmapped region: word, halfword and byte views agree.
+        assert_eq!(b.read32(0x0400_0000), UNMAPPED_READ);
+        assert_eq!(b.read16(0x0400_0000), 0xFFFF);
+        assert_eq!(b.read8(0x0400_0000), 0xFF);
+        assert_eq!(b.fetch32(0x0500_0000), UNMAPPED_READ);
+        assert_eq!(b.stats.unmapped_reads, 5);
+        // The representation is the ARM "never" condition, so a fetch of it
+        // can never decode as an executable instruction.
+        assert_eq!(UNMAPPED_READ >> 28, 0xF);
+    }
+
+    #[test]
+    fn cd_non_fifo_sub_word_reads_use_the_byte_lane() {
+        let mut b = bus();
+        // 0x500 holds the selected-device register as a 32-bit word.
+        b.write32(CLIO_BASE + 0x500, 0x1122_3344);
+        assert_eq!(b.read8(CLIO_BASE + 0x500), 0x11);
+        assert_eq!(b.read8(CLIO_BASE + 0x501), 0x22);
+        assert_eq!(b.read8(CLIO_BASE + 0x502), 0x33);
+        assert_eq!(b.read8(CLIO_BASE + 0x503), 0x44);
+        assert_eq!(b.read16(CLIO_BASE + 0x500), 0x1122);
+        assert_eq!(b.read16(CLIO_BASE + 0x502), 0x3344);
+    }
+
+    #[test]
+    fn xbus_dma_is_triggered_by_byte_and_halfword_enable_writes() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        // Byte lane 1 carries the XBUS enable bit (0x00100000).
+        b.write8(CLIO_BASE + 0x305, 0x10);
+        assert_eq!(b.stats.xbus_dmas, 1);
+        assert_eq!(&b.ram[0x1000..0x1008], &image[..8]);
+        assert_eq!(b.clio.peek_raw(0x304) & CLIO_XBUS_DMA_ENABLE, 0);
+
+        // Each new enable runs exactly one more DMA.
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1008);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        b.write16(CLIO_BASE + 0x304, 0x0010);
+        assert_eq!(b.stats.xbus_dmas, 2);
+        assert_eq!(&b.ram[0x1008..0x1010], &image[8..16]);
+    }
+
+    #[test]
+    fn xbus_dma_reports_underrun_without_fabricating_data() {
+        let (mut b, _dir, _image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // One sector is 2048 bytes; ask for 2052 (513 words).
+        b.madam.poke(MADAM_DMA_LENGTH, 2048);
+        b.ram[0x1800..0x1804].fill(0xAA);
+        b.xbus_dma();
+
+        assert_eq!(b.stats.xbus_dma_underruns, 1);
+        assert_eq!(b.stats.xbus_dmas, 1);
+        assert_eq!(b.cdrom.queued_bytes(), 0, "the sector was drained");
+        assert!(
+            b.ram[0x1800..0x1804].iter().all(|&x| x == 0xAA),
+            "the missing word is not padded with zeros"
+        );
+        assert_ne!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            DMA_LENGTH_DONE,
+            "a short transfer does not claim completion"
+        );
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "completion is still signalled"
+        );
+        assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
+    }
+
+    #[test]
+    fn xbus_status_done_is_cleared_through_0x400_not_0x404() {
+        let mut b = bus();
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "done/ready is set at reset"
+        );
+        // 0x404 belongs to the CLIO FIFO channel registers (reference
+        // `opera_clio_fifo_write`), not to an XBUS acknowledge, so writing
+        // 0x80 there must leave the status bit alone.
+        b.write32(CLIO_BASE + 0x404, 0x80);
+        assert_eq!(
+            b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // The guest clears the status by writing 0x400 itself.
+        b.write32(CLIO_BASE + 0x400, 0);
+        assert_eq!(b.clio.peek_raw(0x400) & CLIO_XBUS_DMA_DONE, 0);
+    }
+
+    #[test]
+    fn rom_sub_word_reads_after_overlay() {
+        let mut b = bus();
+        b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        b.rom_overlay = false;
+        assert_eq!(b.read8(0x0300_0000), 0x11);
+        assert_eq!(b.read8(0x0300_0001), 0x22);
+        assert_eq!(b.read16(0x0300_0002), 0x3344);
+    }
+
+    #[test]
+    fn rom_word_at_the_end_of_a_bank_does_not_panic() {
+        let mut b = bus();
+        b.clio.regs[(0x84 / 4) as usize] |= 0x04; // select ROM bank 1
+        let _ = b.peek8(0x030F_FFFF);
+        let _ = b.read32(0x030F_FFFF);
+    }
+
+    #[test]
+    fn xbus_dma_transfers_fifo_to_ram_and_completes() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 8); // byte count - 4: three words
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE | 0x4000_0000);
+
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &image[..12],
+            "FIFO bytes land in order"
+        );
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            DMA_LENGTH_DONE,
+            "length register is updated"
+        );
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE,
+            "completion bit is set"
+        );
+        assert_ne!(
+            b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA,
+            0,
+            "completion raises the XBUS FIQ"
+        );
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize] & CLIO_XBUS_DMA_ENABLE,
+            0,
+            "XBUS enable is acknowledged"
+        );
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize] & 0x4000_0000,
+            0x4000_0000,
+            "other DMA enable bits are preserved"
+        );
+        assert_eq!(b.cdrom.queued_bytes(), 2048 - 12, "FIFO is consumed");
+        assert_eq!(b.stats.xbus_dmas, 1);
+    }
+
+    #[test]
+    fn xbus_dma_stops_at_the_end_of_ram() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, (RAM_SIZE - 8) as u32);
+        b.madam.poke(MADAM_DMA_LENGTH, 0x100); // 65 words requested
+        b.xbus_dma();
+
+        assert_eq!(&b.ram[RAM_SIZE - 8..], &image[..8], "only two words fit");
+        assert_eq!(
+            b.cdrom.queued_bytes(),
+            2048 - 8,
+            "only those words are popped"
+        );
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x100 - 8,
+            "the remaining count is kept, not the completion sentinel"
+        );
+        assert_eq!(b.stats.xbus_dma_underruns, 0, "the FIFO did not run dry");
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+    }
+
+    #[test]
+    fn xbus_dma_with_an_out_of_range_target_reads_nothing() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, RAM_SIZE as u32);
+        b.madam.poke(MADAM_DMA_LENGTH, 0x7FFF_FFFF);
+        b.xbus_dma();
+
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0x7FFF_FFFF,
+            "nothing was transferred, so the request is not complete"
+        );
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // The sector is still queued: the first data byte is the first byte.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[0] as u32);
+    }
+
+    #[test]
+    fn xbus_dma_invalid_negative_length_does_not_claim_completion() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        // -8 is below the canonical zero-word encoding (-4), so it is invalid.
+        b.madam.poke(MADAM_DMA_LENGTH, 0xFFFF_FFF8);
+        b.xbus_dma();
+        assert_eq!(
+            b.madam.peek(MADAM_DMA_LENGTH),
+            0xFFFF_FFF8,
+            "an invalid length is left untouched"
+        );
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        // Nothing was consumed: the sector is still queued for the guest.
+        assert_eq!(b.read8(CLIO_BASE + 0x5C0), image[0] as u32);
+    }
+
+    #[test]
+    fn xbus_dma_with_no_words_still_completes() {
+        let mut b = bus();
+        for byte in &mut b.ram[0x1000..0x1010] {
+            *byte = 0xAA;
+        }
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 0xFFFF_FFFC); // -4: zero words
+        b.xbus_dma();
+
+        assert!(
+            b.ram[0x1000..0x1010].iter().all(|&x| x == 0xAA),
+            "no writes"
+        );
+        assert_eq!(b.cdrom.queued_bytes(), 0);
+        assert_eq!(b.madam.peek(MADAM_DMA_LENGTH), DMA_LENGTH_DONE);
+        assert_eq!(
+            b.clio.regs[(0x400 / 4) as usize] & CLIO_XBUS_DMA_DONE,
+            CLIO_XBUS_DMA_DONE
+        );
+        assert_ne!(b.clio.regs[(0x40 / 4) as usize] & CLIO_FIQ_XBUS_DMA, 0);
+    }
+
+    #[test]
+    fn xbus_dma_enable_write_ors_with_other_channels() {
+        let (mut b, _dir, image) = iso_bus();
+        request_one_sector(&mut b);
+        // Two words, with another DMA channel enabled first: no XBUS
+        // transfer happens until the XBUS bit is written.
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x1000);
+        b.madam.poke(MADAM_DMA_LENGTH, 4);
+        b.write32(CLIO_BASE + 0x304, 0x4000_0000);
+        assert_eq!(b.clio.regs[(0x304 / 4) as usize], 0x4000_0000);
+        assert_eq!(b.stats.xbus_dmas, 0);
+        // Enabling XBUS ORs into the register and runs the transfer.
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE);
+        assert_eq!(
+            b.clio.regs[(0x304 / 4) as usize],
+            0x4000_0000,
+            "the XBUS bit is acknowledged, the other channel stays enabled"
+        );
+        assert_eq!(&b.ram[0x1000..0x1008], &image[..8]);
+        assert_eq!(b.stats.xbus_dmas, 1);
+    }
+
+    #[test]
+    fn xbus_dma_clear_register_disables_channels() {
+        let mut b = bus();
+        b.write32(CLIO_BASE + 0x304, 0x4000_0000);
+        b.write32(CLIO_BASE + 0x308, 0x4000_0000);
+        assert_eq!(b.clio.regs[(0x304 / 4) as usize], 0);
+    }
+
+    #[test]
+    fn madam_id_and_msysbits_writes_are_ignored() {
+        let mut b = bus();
+        let id = b.read32(MADAM_BASE);
+        let msys = b.read32(MADAM_BASE + 4);
+        b.write32(MADAM_BASE, 0x41); // debug character sink in the OS
+        b.write32(MADAM_BASE + 4, 0x99);
+        b.write8(MADAM_BASE + 3, 0x7F);
+        assert_eq!(b.read32(MADAM_BASE), id, "ID is read-only");
+        assert_eq!(b.read32(MADAM_BASE + 4), msys, "MSYSBITS is read-only");
+    }
+
+    #[test]
+    fn clio_sub_word_read_matches_word_read() {
+        let mut b = bus();
+        b.clio.poke(replay3do_clio::REG_INT0_MASK, 0x4);
+        b.clio.poke(replay3do_clio::REG_INT0_PENDING, 0x4);
+        let pending = replay3do_clio::REG_INT0_PENDING;
+        let word = b.read32(CLIO_BASE + pending);
+        assert_eq!(b.read16(CLIO_BASE + pending + 2), word & 0xFFFF);
+        assert_eq!(b.read8(CLIO_BASE + pending + 3), word & 0xFF);
+    }
+
+    #[test]
+    fn rom_overlay_reads_big_endian_sub_words() {
+        let mut b = bus();
+        b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        assert!(b.rom_overlay);
+        assert_eq!(b.read8(0), 0x11);
+        assert_eq!(b.read8(1), 0x22);
+        assert_eq!(b.read16(2), 0x3344);
+    }
+}

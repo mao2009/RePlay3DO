@@ -1,0 +1,180 @@
+# Changelog
+
+All notable changes to RePlay3DO are documented here.
+
+## [Unreleased] - Round 10
+
+### Fixed
+
+* XBUS CD-ROM FIFO is byte-wide: 32/16-bit reads of the data register pop one
+  byte, matching the guest drain loop (`LDR` + `STRB`). The in-disc 3DO OS now
+  loads into RAM and receives control.
+* CD-ROM poll reports data-ready (`POLDT`) and status-ready (`POLST`) during a
+  READ transfer instead of returning 0; the Boot ROM consumes real sectors.
+* CD-ROM disc-change and successful-read error state clearing; atomic
+  whole-or-nothing response FIFO; poll control bits preserved on read.
+* CLIO timer register layout (count/reload stride 8, control nibbles at
+  0x200/0x208, odd-timer INT0 mapping) and VINT0/VINT1 interrupt bits; the
+  early-OS FIQ handler no longer loops forever.
+* XBUS DMA: channel-scoped acknowledge, completion on zero-word transfers,
+  RAM-window bounds, done bit and FIQ 29.
+* ARMv3 exception entry/exit, abort hooks, undefined/coprocessor handling,
+  register-shifted load/store offset decode.
+
+### Added
+
+* CD-ROM interrupt delivered from CLIO INT0 bit 2 to the ARM FIQ input.
+* Line-accurate VDL walker, VINT gating and CEL transparency/overlay modes in
+  MADAM.
+* Similarity comparator v2 (local windows, number mode, cross-language,
+  reproducibility JSON) with a self-authored fixture suite.
+* Headless RetroArch runner script; the libretro core was verified loading and
+  running under RetroArch 1.22.2.
+
+### Changed
+
+* The FreeDO-derived `0xBADACCE5` unmapped-read sentinel is replaced by a
+  documented RePlay3DO open-bus convention plus unmapped-read counters.
+* Save-state format version bumped to 2 (MADAM VDL state).
+
+## [0.1.0-alpha.1] - 2026-12-22
+
+First alpha release candidate. This is a platform milestone, not a playable
+emulator.
+
+### Added
+
+* Rust workspace with 11 crates and a shared `Machine` core.
+* ARM60 (ARMv3) interpreter: data processing, multiplies, swaps,
+  halfword/signed transfers, single/block transfers, branches, MRS/MSR,
+  SWI/exceptions, banked registers and big-endian memory.
+* 3DO system bus with DRAM/VRAM, BIOS ROM overlay, NVRAM, SPORT, MADAM, CLIO,
+  ANVIL ROM alias and the XBUS CD-ROM window.
+* MADAM register file, VDL display walker (16 bpp direct and 8 bpp CLUT),
+  framebuffer and a basic CCoB CEL blitter.
+* CLIO interrupt pairs, timers and DSP memory/control window.
+* DSP memories, DAC and 44.1 kHz sample timing with unsupported-instruction
+  accounting.
+* Optical media layer: CUE/BIN, ISO, M3U, ZMD (`zmd-core`), multi-disc manager
+  and selectable disc-swap policies (auto-reset default, no-reset,
+  manual-reset).
+* BIOS loading/identification, NVRAM persistence and versioned save states.
+* Headless CLI: `run`, `inspect`, `screenshot`, `benchmark`, `debug`,
+  `verify`, `mcp` with JSON output, exit codes and timeouts.
+* MCP stdio server with 20 tools, path sandboxing, bounded runs and
+  debug-only memory writes.
+* libretro core (video/audio/input, save states, memory interface, disk
+  control, core options, BIOS search).
+* Minimal minifb GUI with an in-window disc browser.
+* Integration tests for BIOS overlay boot, media, disk swap policy and save
+  state round trips.
+* Documentation set (README EN/JA, architecture, build, MCP, compatibility,
+  known issues, third-party notices).
+
+### Round 2 corrections (same version, development branch)
+
+* CPU: fixed MLA accumulating the wrong register; corrected SBC/RSC carry-in
+  and flag updates without the S bit; 26 CPU tests.
+* Bus/MMIO: big-endian sub-word lanes; byte/halfword writes no longer
+  read-modify-write FIFOs.
+* MADAM/CEL: full 3 MiB RAM addressing, axis-aligned nearest-neighbour
+  scaling, PLUT and packed PRE0 handling, VDL line rendering from full RAM.
+* CLIO: reachable reset events, VINT/HCNT/VCNT registers, VDL interrupt.
+* DSP: ALU operations, shifter subset, flags, operand fetch/writeback and
+  basic control flow.
+* CD-ROM: SCSI CDB phase model, media-derived TOC, ISO disc ID, status FIFO,
+  tray state, interrupt pending; fixed the INQUIRY buffer overflow.
+* Media: CHD backend via `chd-rs`; ZMD multi-media selection; track-to-file
+  CUE association and checked offsets; Mode 2 Form 2 payloads.
+* Save states: include CD-ROM, reset request, input and ZMD selection; bounded
+  and validated decoding; media reopened before any state is replaced.
+* libretro: disk control replace/add/select/eject/initial image, callbacks
+  outside the lock, logged frame errors, honest extension list and BIOS
+  message.
+* Analyzer-rs: architecture/documentation/knowledge-base/quality-scope
+  contracts added and run.
+
+### Round 3 (boot attempt, same version)
+
+* Found and used the real Opera Boot ROM (`trapexit/opera-boot`, GPL-2.0-only)
+  for local verification; it is not committed.
+* Fixed MADAM `MSYSBITS` memory-size reporting, which corrupted the boot stack.
+* Added region-based instruction fetch cost (17 cycles from ROM), matching the
+  reference instruction rate.
+* Added live VCNT/HCNT scanline counters and the VINT compare interrupt.
+* Added the XBUS DMA path (CLIO 0x304, MADAM 0x540/0x544, done bit + FIQ).
+* Added side-effect free `peek8` for MCP/debugger memory reads.
+* Restored ZMD media selection before replacing machine state; sandbox tests
+  for symlink escapes.
+* CD-ROM MODE SENSE(6).
+* Established with the reference emulator that the OS on the Psychic Detective
+  disc loads by frame 600 in Opera; RePlay3DO does not reach it yet.
+
+### Round 4 (boot differential and license audit)
+
+* CLIO power-on state (`0x28 = 1`, `0x400 = 0x80`) from reference observation;
+  the Boot ROM now issues CD-ROM commands.
+* PC-tagged MMIO trace for differential verification.
+* License audit (`docs/license-audit.md`), generated third-party license
+  bundle and dependency inventory, `deny.toml`, CI license job.
+* Known advisory follow-ups: `bincode` unmaintained; `zip` advisories through
+  `zmd-core`.
+
+### Round 5 (CD-ROM/XBUS and provenance)
+
+* XBUS register direction corrected (`0x580` status, `0x5C0` data), which
+  changes how the Boot ROM and CD-ROM exchange data.
+* Additional license audit: per-subsystem provenance comparison, audit target
+  record, FreeDO commercial-condition classification, missing license texts,
+  ZMD/zip advisory assessment.
+* Shared differential-analysis reuse notes.
+
+### Round 6 (3DO CD-ROM packet protocol)
+
+* CD-ROM rewritten around the real 3DO protocol: 7-byte packets at `0x580`,
+  responses at `0x580`, data at `0x5C0`, MSF-addressed read command `0x10`.
+* XBUS command writes now push one byte per 32-bit store, matching the
+  reference byte-wide FIFO.
+* Drive identification responses (`0x82`, `0x8B`, `0x8C`, `0x8D`) and a data
+  FIFO fed from the disc.
+* The Boot ROM issues read packets; sector transfer and OS load are still not
+  reached (poll handshake).
+
+### Round 7 (CD-ROM state fixes and MIT eligibility audit)
+
+* CD-ROM: poll state after commands, full transfer-state reset on disc change,
+  READ replaces an unconsumed transfer, FIFO reset clears partial packets,
+  bounded response FIFO, ISO volume id keeps interior spaces.
+* Tests: full-sector and multi-sector reads, poll transitions, disc change,
+  READ competition, error path, volume id.
+* License: round-7 deep audit with independent license and provenance reviews;
+  MIT verdict `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; trapexit credit added.
+
+### Round 8 (full-code similarity measurement and audit)
+
+* Local cross-language token-similarity comparator and measured coverage.
+* 4DO mirror inspected (no LICENSE file) and license-analyzer-rs checked
+  (no implementation).
+* CD-ROM: disc change clears leadout/disc id/error; read failure is
+  distinguishable from valid zero data.
+
+### Round 9 (poll control split)
+
+* XBUS poll register separated into control bits and the derived
+  response-pending state; the power-on control bit is cleared by writing
+  `0x80`.
+* Zero command packet returns the observed `0x82` response.
+* Instruction-window alignment against the reference localized the first
+  divergence to the CD driver state after the read packet.
+* Audit document: overstated MIT sentence corrected.
+
+### Known issues
+
+See [KNOWN_ISSUES.md](../KNOWN_ISSUES.md). Highlights: DSP instruction
+semantics, CHD, CEL scaling, CD-ROM completeness; BIOS boot and game boot are
+`BLOCKED_ENVIRONMENT` (no BIOS available).
+
+### Not included
+
+* No BIOS, font ROM, game data, NVRAM or save states.
+* No finalized project license (pending Owner decision).

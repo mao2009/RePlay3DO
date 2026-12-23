@@ -1,0 +1,85 @@
+# Development Progress
+
+Updated: 2026-12-22 (round 14)
+
+## Current phase
+
+Round 10: Boot ROM now loads and starts the in-disc 3DO OS. Candidate on
+`mao2009/bullhead` (Draft PR #1).
+
+## Round 14 results
+
+Round 14 ran large parallel development at HEAD `6e5ee23` on
+`mao2009/bullhead` (Draft PR #1).
+
+| Item | Result |
+|---|---|
+| XBUS device gating | The CD-ROM answers only for XBUS device 0; device `0x0F` is the controller with its own poll/status/READ_ID path; other devices are absent. Before this the OS device table held 14 phantom drives (the reference holds only device 0). |
+| R-01 / R-02 | One documented CD status-byte rule; `0x82`/`0x00` replay the last command status; explicit media presence; media-change raise/clear unified. |
+| R-03 | Per-CEL work budget covers perspective texels and scanline rows, not only drawn pixels. |
+| R-05 | `d-a.out` / `pd-diag.out` run logs removed and ignored. |
+| R-06 | DSP registers decode only in the low 1 KiB window; semaphore handshake modelled. |
+| R-07 | CD sub-word byte lanes; width-independent XBUS DMA trigger; short DMA no longer padded with zeros and no longer claims completion. |
+| Security | Save-state media paths confined to the allowed root; MCP memory-tool address truncation rejected; ZMD MODE1/2048 sector shift fixed; CEL denial-of-service bounded. |
+| CPU | ARMv3 halfword-store encodings trap as undefined; spec-derived differential and semantics tests. |
+| MADAM/VDL | Colors-only control word, 5-bit palette window, background channel truncation, CCoB video-memory bound. |
+| Libretro | Clamped video dimensions, negotiated pixel format, joypad mapping, audio remainder, FFI guards. |
+| License | `CONTRIBUTING.md` + `DCO` added; provenance ledger updated. No LICENSE file and no `license` field remains an Owner decision; verdict unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`. |
+| Tests | `cargo test --workspace`: 351 passed, 0 failed. |
+| Frontend | RetroArch 1.22.2 loads the release core and runs 1200 frames of Psychic Detective Disc 1 (exit 0, non-black output). |
+| Independent review | 0 MERGE_BLOCKER; 3 MEDIUM and 5 MINOR findings, MEDIUMs fixed with tests. |
+
+Boot status: the OS boots, shows the disc banner, reads 137 sectors of the
+in-disc OS and then stops. The reference at the same point continues with
+`0x02/0x8B/0x8C/0x8D/0x85/0x09` and streams the game in 24-sector reads;
+RePlay3DO instead repeats `READ_ID`/last-status polls and never loads
+`LaunchMe`. The next blocker is the OS wait on XBUS device-1 status after the
+OS image load.
+
+## Round 10 results
+
+| Item | Result |
+|---|---|
+| First divergence cause | CD-ROM poll returned 0 during a READ transfer (the 0x530 branch is `BLNE`, Z-flag only, not a signed `BLT`) |
+| CD-ROM poll | Reports data-ready/status-ready; Boot ROM drains real sectors |
+| CD-ROM FIFO width | Byte-wide for 32/16-bit reads (guest drain loop is `LDR` + `STRB`) |
+| Sectors consumed | 137 by frame 1200, 0 XBUS DMA |
+| OS load | In-disc OS (`Sherry`/`Operator`/`FileSystem`) present in RAM; control transfer to DRAM confirmed |
+| CPU stall | Early-OS FIQ loop fixed (CLIO timer layout, VINT0/VINT1 bits); CPU now runs the OS |
+| `0x83` READ_ID | Not the first-divergence cause (refuted), but the OS now issues it and it remains unsupported |
+| Game boot | Not reached |
+| RetroArch | Core loads and runs 600 frames under RetroArch 1.22.2 (headless Xvfb/llvmpipe) |
+| Similarity v2 | 0 whole-file flags, 1 local flag (0.649, normalization false positive), fixtures 6/8 expected, 0 false positives |
+
+## Round 9 results
+
+| Item | Result |
+|---|---|
+| Poll register | Split into control (power-on 0x80, clear-on-write) and response-pending state |
+| Zero command | Returns the observed 0x82 response |
+| Divergence method | Aligned instruction windows after the fifth command packet |
+| First divergence | 35,143 instructions after the packet: reference branches at PC 0x530 on a driver state variable; RePlay3DO falls through |
+| CD commands | 8 by frame 1200 |
+| Sector consumption | 0 |
+| OS load | not reached |
+
+## Build results
+
+| Command | Result |
+|---|---|
+| `cargo build --workspace` | PASS |
+| `cargo build --release --workspace` | PASS |
+| `cargo test --workspace` | PASS |
+| `cargo fmt --all --check` | PASS |
+| `cargo clippy --workspace --all-targets` | PASS with warnings |
+
+## Remaining blockers
+
+1. CD-ROM response stream: the driver state differs after the read packet.
+2. OS load and game boot.
+3. Legal review of the FreeDO/Opera knowledge clause.
+4. Owner decisions: license, merge/tag/release, advisories.
+
+## Elapsed time
+
+See the final report.
