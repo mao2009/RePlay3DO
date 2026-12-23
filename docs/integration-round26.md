@@ -82,7 +82,9 @@ Psychic Detective (USA) Disc 1, no audio changes.
 
 `5DO` reaches the OS shell and prints `Press STOP to quit.` by **frame 220**.
 `operamath`, `graphics`, `audio` and `eventbroker` are all started.
-This is the normal path for the same BIOS and disc.
+This is the normal path for the same BIOS and disc. It also reaches the shell
+within 500 frames with `--cd-speed 2x` and `--cd-speed 1x`, so CD pacing alone
+does not explain the RePlay3DO failure.
 
 ### 5.2 RePlay3DO at the integration head
 

@@ -190,7 +190,6 @@ impl McpServer {
     /// Read a file inside the allowed root through one descriptor, bounded by
     /// the save-state limit.
     fn read_state_bytes(&self, p: &str) -> Result<(PathBuf, Vec<u8>), ToolError> {
-        use std::io::Read;
         let path = self.check_path(p)?;
         let mut file = std::fs::File::open(&path)
             .map_err(|e| ToolError::new(format!("cannot open {}: {e}", path.display())))?;

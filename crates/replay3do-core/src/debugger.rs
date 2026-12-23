@@ -807,7 +807,7 @@ impl Debugger {
         let mut index = 0;
         while index < self.swi_stack.len() {
             if self.swi_stack[index].task == Some(task) {
-                let swi = self.swi_stack.remove(index);
+                self.swi_stack.remove(index);
                 self.swi_stats.frames_discarded += 1;
                 self.swi_stats.discarded_task_terminated += 1;
             } else {
