@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use replay3do_core::debugger::{BreakCondition, WatchAccess};
 use replay3do_core::{
     FrameResult, Machine, Performance, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT,
     PAD_START, PAD_UP,
 };
+use replay3do_trace::TraceFilter;
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -27,11 +29,23 @@ pub const MAX_FRAMES_PER_CALL: u64 = 600;
 /// Upper bound for the optional wall-clock budget of `run_frames`.
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_MEMORY_READ: usize = 65536;
+/// Maximum events returned by one debugger query.
+pub const MAX_EVENT_QUERY: usize = 1000;
+/// Maximum breakpoints, watchpoints or modules registered at once.
+pub const MAX_DEBUG_ENTRIES: usize = 256;
+/// Default structured event ring size.
+pub const DEFAULT_EVENT_LIMIT: usize = 65_536;
+/// Maximum structured event ring size.
+pub const MAX_EVENT_LIMIT: usize = 1_000_000;
+/// Maximum instructions in one disassembly reply.
+pub const MAX_DISASSEMBLY: usize = 256;
+/// Maximum serialized bytes of structured events in one reply.
+pub const MAX_TOOL_RESPONSE_BYTES: usize = 4 << 20;
 /// Downscaled framebuffer digest grid (columns x rows).
 const DIGEST_COLS: u32 = 16;
 const DIGEST_ROWS: u32 = 12;
 /// Highest valid address in the 3DO memory map (ANVIL ROM alias + 1 MiB).
-pub const ADDRESS_SPACE_LIMIT: u32 = 0x0800_0000;
+pub const ADDRESS_SPACE_LIMIT: u32 = replay3do_core::debugger::ADDRESS_SPACE_LIMIT;
 
 /// A tool-level error returned to the MCP client.
 #[derive(Debug, Clone)]
@@ -40,6 +54,12 @@ pub struct ToolError(pub String);
 impl ToolError {
     fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
+    }
+}
+
+impl From<replay3do_core::DebuggerError> for ToolError {
+    fn from(value: replay3do_core::DebuggerError) -> Self {
+        Self(value.to_string())
     }
 }
 
@@ -232,6 +252,30 @@ impl McpServer {
             tool("get_logs", "Recent machine log lines.", json!({"type": "object", "properties": {"limit": {"type": "integer"}}})),
             tool("get_performance", "Performance counters.", json!({"type": "object", "properties": {}})),
         ]);
+        tools.extend([
+            tool("debugger_status", "Pause state, stop reason, breakpoints, watchpoints, modules and trace counters.", json!({"type": "object", "properties": {}})),
+            tool("debugger_get_registers", "Live ARM60 registers plus banked r13/r14/SPSR per mode.", json!({"type": "object", "properties": {}})),
+            tool("debugger_get_memory_map", "Static 3DO address map as modelled by RePlay3DO.", json!({"type": "object", "properties": {}})),
+            tool("debugger_disassemble", "Disassemble guest memory (read-only, bounded).", json!({"type": "object", "properties": {"address": {"type": "integer"}, "count": {"type": "integer", "minimum": 1, "maximum": MAX_DISASSEMBLY}}, "required": ["address"]})),
+            tool("debugger_get_events", "Retained structured events (bounded, oldest first).", json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_EVENT_QUERY}, "after_sequence": {"type": "integer"}, "kind": {"type": "array", "items": {"type": "string"}}, "address_min": {"type": "integer"}, "address_max": {"type": "integer"}}})),
+            tool("debugger_trace_query", "Counts and filtered events from the current trace.", json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_EVENT_QUERY}, "kind": {"type": "array", "items": {"type": "string"}}, "address_min": {"type": "integer"}, "address_max": {"type": "integer"}, "pc_min": {"type": "integer"}, "pc_max": {"type": "integer"}}})),
+        ]);
+        if self.debug {
+            tools.extend([
+                tool("debugger_pause", "Pause emulation.", json!({"type": "object", "properties": {}})),
+                tool("debugger_resume", "Resume emulation and clear the last stop reason.", json!({"type": "object", "properties": {}})),
+                tool("debugger_step", "Execute a bounded number of instructions and stop.", json!({"type": "object", "properties": {"count": {"type": "integer", "minimum": 0, "maximum": 1_000_000}}, "required": ["count"]})),
+                tool("debugger_set_breakpoint", "Set a PC breakpoint with an optional condition.", json!({"type": "object", "properties": {"address": {"type": "integer"}, "condition": {"type": "object"}}, "required": ["address"]})),
+                tool("debugger_clear_breakpoints", "Remove every breakpoint.", json!({"type": "object", "properties": {}})),
+                tool("debugger_set_watchpoint", "Watch a memory range for reads/writes, optionally by value.", json!({"type": "object", "properties": {"address": {"type": "integer"}, "end_address": {"type": "integer"}, "access": {"type": "string", "enum": ["read", "write", "read_write"]}, "value": {"type": "integer"}}, "required": ["address"]})),
+                tool("debugger_clear_watchpoints", "Remove every watchpoint.", json!({"type": "object", "properties": {}})),
+                tool("debugger_add_value_watch", "Stop when a value appears in a register or a memory write.", json!({"type": "object", "properties": {"value": {"type": "integer"}, "registers": {"type": "boolean"}, "memory": {"type": "boolean"}}, "required": ["value"]})),
+                tool("debugger_trace_start", "Start bounded structured event tracing.", json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": MAX_EVENT_LIMIT}, "kind": {"type": "array", "items": {"type": "string"}}, "address_min": {"type": "integer"}, "address_max": {"type": "integer"}}})),
+                tool("debugger_trace_stop", "Stop structured event tracing.", json!({"type": "object", "properties": {}})),
+                tool("debugger_scan_modules", "Scan DRAM for AIF headers and register them as modules (mutates debugger state only).", json!({"type": "object", "properties": {}})),
+                tool("debugger_run_until", "Run at most max_instructions, stopping at an optional PC or any breakpoint/watchpoint.", json!({"type": "object", "properties": {"address": {"type": "integer"}, "max_instructions": {"type": "integer", "minimum": 1, "maximum": 10_000_000}}, "required": ["max_instructions"]})),
+            ]);
+        }
         if self.debug {
             tools.push(tool(
                 "write_memory",
@@ -396,10 +440,16 @@ impl McpServer {
                     }
                     last = self.machine.run_frame()?;
                     frames_run += 1;
+                    if last.paused || last.halted {
+                        break;
+                    }
                 }
                 Ok(text_content(json!({
                     "frames": count,
                     "frames_run": frames_run,
+                    "paused": last.paused,
+                    "halted": last.halted,
+                    "stop_reason": self.machine.stop_reason(),
                     "timed_out": timed_out,
                     "last_frame": last.frame,
                     "cycles": last.cycles,
@@ -532,6 +582,257 @@ impl McpServer {
                     json!({"address": address, "written": data.len()}),
                 ))
             }
+            "debugger_status" => Ok(text_content(json!({
+                "paused": self.machine.is_paused(),
+                "running": self.machine.is_running(),
+                "stop_reason": self.machine.stop_reason(),
+                "steps_remaining": self.machine.debugger.steps_remaining(),
+                "breakpoints": self.machine.debugger.breakpoints,
+                "watchpoints": self.machine.debugger.watchpoints,
+                "value_watches": self.machine.debugger.value_watches,
+                "modules": self.machine.debugger.modules,
+                "trace_enabled": self.machine.debugger.event_trace_enabled(),
+                "events_retained": self.machine.debugger.trace.len(),
+                "events_dropped": self.machine.debugger.trace.dropped(),
+                "events_emitted": self.machine.debugger.events_emitted,
+                "events_rejected_oversized": self.machine.debugger.trace.rejected_oversized(),
+                "retained_bytes": self.machine.debugger.trace.retained_bytes(),
+                "peak_bytes": self.machine.debugger.trace.peak_bytes(),
+                "instructions_retained": self.machine.debugger.instruction_trace.len(),
+                "swi_frames_open": self.machine.debugger.swi_frames_open(),
+                "swi_frames_discarded": self.machine.debugger.swi_frames_discarded,
+                "swi_returns_unmatched": self.machine.debugger.swi_returns_unmatched,
+                "swi_returns_ambiguous": self.machine.debugger.swi_returns_ambiguous,
+                "swi_pairing": self.machine.debugger.swi_stats,
+                "swi_frames": self.machine.debugger.swi_frames(),
+            }))),
+            "debugger_get_registers" => Ok(text_content(json!({
+                "registers": self.machine.registers(),
+                "banked": self.machine.banked_registers(),
+            }))),
+            "debugger_get_memory_map" => Ok(text_content(json!(self.machine.memory_map()))),
+            "debugger_disassemble" => {
+                let address = arg_u32(args, "address")?;
+                check_address(address, 4)?;
+                let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(16);
+                if !(1..=MAX_DISASSEMBLY as u64).contains(&count) {
+                    return Err(ToolError::new(format!(
+                        "count must be between 1 and {MAX_DISASSEMBLY}"
+                    )));
+                }
+                let count = count as usize;
+                Ok(text_content(json!({
+                    "address": address,
+                    "count": count,
+                    "lines": self.machine.disassemble(address, count)?,
+                })))
+            }
+            "debugger_get_events" => {
+                let filter = trace_filter(args)?;
+                let limit = query_limit(args)?;
+                let after = args.get("after_sequence").and_then(|v| v.as_u64());
+                let (events, truncated) =
+                    event_values(self.machine.query_events(&filter, limit, after));
+                Ok(text_content(json!({
+                    "count": events.len(),
+                    "truncated": truncated,
+                    "events": events,
+                })))
+            }
+            "debugger_trace_query" => {
+                let filter = trace_filter(args)?;
+                let limit = query_limit(args)?;
+                let (events, truncated) =
+                    event_values(self.machine.query_events(&filter, limit, None));
+                Ok(text_content(json!({
+                    "counts": self.machine.trace_counts(),
+                    "retained": self.machine.debugger.trace.len(),
+                    "retained_bytes": self.machine.debugger.trace.retained_bytes(),
+                    "dropped": self.machine.debugger.trace.dropped(),
+                    "dropped_by_bytes": self.machine.debugger.trace.dropped_by_bytes(),
+                    "truncated": truncated,
+                    "events": events,
+                })))
+            }
+            "debugger_run_until" if self.debug => {
+                let max = args
+                    .get("max_instructions")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ToolError::new("debugger_run_until requires 'max_instructions'")
+                    })?;
+                if max == 0 || max > 10_000_000 {
+                    return Err(ToolError::new(
+                        "max_instructions must be between 1 and 10000000",
+                    ));
+                }
+                let address = optional_u32(args, "address")?;
+                if let Some(address) = address {
+                    check_address(address, 4)?;
+                }
+                let breakpoint = match address {
+                    Some(address) => {
+                        if self.machine.debugger.breakpoints.len() >= MAX_DEBUG_ENTRIES {
+                            return Err(ToolError::new("breakpoint limit reached"));
+                        }
+                        self.machine.set_breakpoint(address, None)
+                    }
+                    None => None,
+                };
+                self.machine.clear_stop();
+                let mut executed = 0u64;
+                while executed < max && !self.machine.is_paused() {
+                    let stepped = self.machine.step_instruction();
+                    if stepped == 0 {
+                        break;
+                    }
+                    executed += 1;
+                }
+                if let Some(index) = breakpoint {
+                    self.machine.debugger.remove_breakpoint(index);
+                }
+                Ok(text_content(json!({
+                    "executed": executed,
+                    "max_instructions": max,
+                    "paused": self.machine.is_paused(),
+                    "stop_reason": self.machine.stop_reason(),
+                    "registers": self.machine.registers(),
+                })))
+            }
+            "debugger_scan_modules" if self.debug => {
+                let found = self.machine.scan_modules();
+                Ok(text_content(json!({
+                    "found": found,
+                    "modules": self.machine.debugger.modules,
+                })))
+            }
+            "debugger_pause" if self.debug => {
+                self.machine.pause();
+                Ok(text_content(json!({"paused": true})))
+            }
+            "debugger_resume" if self.debug => {
+                self.machine.clear_stop();
+                self.machine.resume();
+                Ok(text_content(json!({"paused": false})))
+            }
+            "debugger_step" if self.debug => {
+                let count = args
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| ToolError::new("debugger_step requires 'count'"))?;
+                if count > 1_000_000 {
+                    return Err(ToolError::new("count must be at most 1000000"));
+                }
+                self.machine.debugger_step(count);
+                let mut executed = 0u64;
+                while !self.machine.is_paused() && executed < count {
+                    executed += self.machine.step_instruction();
+                }
+                Ok(text_content(json!({
+                    "requested": count,
+                    "executed": executed,
+                    "paused": self.machine.is_paused(),
+                    "stop_reason": self.machine.stop_reason(),
+                    "registers": self.machine.registers(),
+                })))
+            }
+            "debugger_set_breakpoint" if self.debug => {
+                let address = arg_u32(args, "address")?;
+                check_address(address, 4)?;
+                if self.machine.debugger.breakpoints.len() >= MAX_DEBUG_ENTRIES {
+                    return Err(ToolError::new("breakpoint limit reached"));
+                }
+                let condition = args
+                    .get("condition")
+                    .filter(|v| !v.is_null())
+                    .map(parse_break_condition)
+                    .transpose()?;
+                let index = self.machine.set_breakpoint(address, condition);
+                Ok(text_content(
+                    json!({"index": index, "breakpoints": self.machine.debugger.breakpoints}),
+                ))
+            }
+            "debugger_clear_breakpoints" if self.debug => {
+                self.machine.clear_breakpoints();
+                Ok(text_content(json!({"breakpoints": 0})))
+            }
+            "debugger_set_watchpoint" if self.debug => {
+                let address = arg_u32(args, "address")?;
+                let end = match args.get("end_address") {
+                    Some(_) => arg_u32(args, "end_address")?,
+                    None => address,
+                };
+                if end < address {
+                    return Err(ToolError::new("end_address must not be below address"));
+                }
+                check_address(address, 1)?;
+                check_address(end, 1)?;
+                if self.machine.debugger.watchpoints.len() >= MAX_DEBUG_ENTRIES {
+                    return Err(ToolError::new("watchpoint limit reached"));
+                }
+                let access = match args
+                    .get("access")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("read_write")
+                {
+                    "read" => WatchAccess::Read,
+                    "write" => WatchAccess::Write,
+                    "read_write" | "rw" => WatchAccess::ReadWrite,
+                    other => return Err(ToolError::new(format!("invalid access '{other}'"))),
+                };
+                let value = match args.get("value") {
+                    Some(value) => Some(
+                        u32::try_from(
+                            value
+                                .as_u64()
+                                .ok_or_else(|| ToolError::new("value must be an integer"))?,
+                        )
+                        .map_err(|_| ToolError::new("value must fit in 32 bits"))?,
+                    ),
+                    None => None,
+                };
+                let index = self.machine.set_watchpoint(address, end, access, value);
+                Ok(text_content(
+                    json!({"index": index, "watchpoints": self.machine.debugger.watchpoints}),
+                ))
+            }
+            "debugger_clear_watchpoints" if self.debug => {
+                self.machine.clear_watchpoints();
+                Ok(text_content(json!({"watchpoints": 0})))
+            }
+            "debugger_add_value_watch" if self.debug => {
+                let value = arg_u32(args, "value")?;
+                if self.machine.debugger.value_watches.len() >= MAX_DEBUG_ENTRIES {
+                    return Err(ToolError::new("value watch limit reached"));
+                }
+                let registers = args
+                    .get("registers")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let memory = args.get("memory").and_then(|v| v.as_bool()).unwrap_or(true);
+                let index = self.machine.add_value_watch(value, registers, memory);
+                Ok(text_content(
+                    json!({"index": index, "value": value, "registers": registers, "memory": memory}),
+                ))
+            }
+            "debugger_trace_start" if self.debug => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(DEFAULT_EVENT_LIMIT as u64);
+                if limit == 0 || limit > MAX_EVENT_LIMIT as u64 {
+                    return Err(ToolError::new(format!(
+                        "limit must be between 1 and {MAX_EVENT_LIMIT}"
+                    )));
+                }
+                let filter = trace_filter(args)?;
+                self.machine.start_event_trace(limit as usize, filter);
+                Ok(text_content(json!({"tracing": true, "limit": limit})))
+            }
+            "debugger_trace_stop" if self.debug => {
+                self.machine.stop_event_trace();
+                Ok(text_content(json!({"tracing": false})))
+            }
             _ => Err(ToolError::new(format!("unknown tool '{name}'"))),
         }
     }
@@ -581,6 +882,124 @@ fn boot_stage(frames: u64, performance: &Performance, framebuffer_changed: bool)
     } else {
         "rendering"
     }
+}
+
+fn arg_u32(args: &Value, key: &str) -> Result<u32, ToolError> {
+    let value = args
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| ToolError::new(format!("'{key}' is required and must be an integer")))?;
+    u32::try_from(value).map_err(|_| ToolError::new(format!("'{key}' must fit in 32 bits")))
+}
+
+fn optional_u32(args: &Value, key: &str) -> Result<Option<u32>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => Ok(Some(arg_u32(args, key)?)),
+    }
+}
+
+fn check_address(address: u32, length: u64) -> Result<(), ToolError> {
+    if address as u64 + length > ADDRESS_SPACE_LIMIT as u64 {
+        return Err(ToolError::new(format!(
+            "address range must stay below 0x{ADDRESS_SPACE_LIMIT:08x}"
+        )));
+    }
+    Ok(())
+}
+
+fn query_limit(args: &Value) -> Result<usize, ToolError> {
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
+    if limit == 0 || limit > MAX_EVENT_QUERY as u64 {
+        return Err(ToolError::new(format!(
+            "limit must be between 1 and {MAX_EVENT_QUERY}"
+        )));
+    }
+    Ok(limit as usize)
+}
+
+fn trace_filter(args: &Value) -> Result<TraceFilter, ToolError> {
+    let mut include = Vec::new();
+    if let Some(list) = args.get("kind").and_then(|v| v.as_array()) {
+        if list.len() > 32 {
+            return Err(ToolError::new("at most 32 event kinds may be filtered"));
+        }
+        for item in list {
+            let name = item
+                .as_str()
+                .ok_or_else(|| ToolError::new("event kind filters must be strings"))?;
+            if name.is_empty() || name.len() > 64 {
+                return Err(ToolError::new("invalid event kind filter"));
+            }
+            include.push(name.to_string());
+        }
+    }
+    Ok(TraceFilter {
+        include,
+        address_min: optional_u32(args, "address_min")?,
+        address_max: optional_u32(args, "address_max")?,
+        pc_min: optional_u32(args, "pc_min")?,
+        pc_max: optional_u32(args, "pc_max")?,
+        ..TraceFilter::default()
+    })
+}
+
+fn parse_break_condition(value: &Value) -> Result<BreakCondition, ToolError> {
+    let kind = value
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::new("condition requires 'type'"))?;
+    match kind {
+        "register_equals" => {
+            let register = value
+                .get("register")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| ToolError::new("register_equals requires 'register'"))?;
+            if register > 15 {
+                return Err(ToolError::new("register must be 0..15"));
+            }
+            Ok(BreakCondition::RegisterEquals {
+                register: register as u8,
+                value: arg_u32(value, "value")?,
+            })
+        }
+        "memory_equals" => {
+            let address = arg_u32(value, "address")?;
+            check_address(address, 4)?;
+            Ok(BreakCondition::MemoryEquals {
+                address,
+                value: arg_u32(value, "value")?,
+            })
+        }
+        "mode_is" => Ok(BreakCondition::ModeIs {
+            mode: value
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::new("mode_is requires 'mode'"))?
+                .to_string(),
+        }),
+        other => Err(ToolError::new(format!("unknown condition type '{other}'"))),
+    }
+}
+
+/// Serialize events until the reply byte budget is reached.
+fn event_values(events: Vec<&replay3do_trace::TraceEvent>) -> (Vec<Value>, bool) {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for event in events {
+        let value = serde_json::to_value(event).unwrap_or(Value::Null);
+        let size = serde_json::to_string(&value)
+            .map(|text| text.len())
+            .unwrap_or(0);
+        if bytes + size > MAX_TOOL_RESPONSE_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes += size;
+        out.push(value);
+    }
+    (out, truncated)
 }
 
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
@@ -815,6 +1234,202 @@ mod tests {
         assert_eq!(resp["result"]["structuredContent"]["frames_run"], 2);
         assert_eq!(resp["result"]["structuredContent"]["timed_out"], false);
         assert_eq!(s.machine.frames, 2);
+    }
+
+    fn tool_names(server: &mut McpServer) -> Vec<String> {
+        let resp = server
+            .handle_message(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .unwrap();
+        resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn call(server: &mut McpServer, name: &str, arguments: Value) -> Value {
+        server
+            .handle_message(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .unwrap()
+    }
+
+    #[test]
+    fn debugger_tools_are_gated_by_debug_mode() {
+        let mut read_only = server();
+        let names = tool_names(&mut read_only);
+        assert!(names.contains(&"debugger_status".to_string()));
+        assert!(names.contains(&"debugger_get_registers".to_string()));
+        assert!(names.contains(&"debugger_disassemble".to_string()));
+        assert!(!names.contains(&"debugger_set_breakpoint".to_string()));
+        assert!(!names.contains(&"debugger_trace_start".to_string()));
+
+        let mut debug = server_with_debug(true);
+        let names = tool_names(&mut debug);
+        for required in [
+            "debugger_pause",
+            "debugger_resume",
+            "debugger_step",
+            "debugger_set_breakpoint",
+            "debugger_set_watchpoint",
+            "debugger_trace_start",
+            "debugger_trace_stop",
+            "debugger_trace_query",
+            "debugger_get_events",
+        ] {
+            assert!(names.contains(&required.to_string()), "missing {required}");
+        }
+    }
+
+    #[test]
+    fn breakpoint_stops_run_frames_and_is_reported() {
+        let mut s = server_with_debug(true);
+        let resp = call(&mut s, "debugger_set_breakpoint", json!({"address": 0}));
+        assert_eq!(resp["result"]["structuredContent"]["index"], 0);
+        let resp = call(&mut s, "run_frames", json!({"count": 10}));
+        let body = &resp["result"]["structuredContent"];
+        assert_eq!(body["paused"], true);
+        assert_eq!(body["stop_reason"]["type"], "breakpoint");
+        assert_eq!(s.machine.cpu.stats.instructions, 0);
+    }
+
+    #[test]
+    fn trace_start_run_query_roundtrip() {
+        let mut s = server_with_debug(true);
+        let resp = call(&mut s, "debugger_trace_start", json!({"limit": 100}));
+        assert_eq!(resp["result"]["structuredContent"]["tracing"], true);
+        call(&mut s, "debugger_set_breakpoint", json!({"address": 0}));
+        call(&mut s, "run_frames", json!({"count": 1}));
+        let resp = call(
+            &mut s,
+            "debugger_trace_query",
+            json!({"kind": ["breakpoint"]}),
+        );
+        let body = &resp["result"]["structuredContent"];
+        assert_eq!(body["counts"]["breakpoint"], 1);
+        assert_eq!(body["events"].as_array().unwrap().len(), 1);
+        let resp = call(&mut s, "debugger_trace_stop", json!({}));
+        assert_eq!(resp["result"]["structuredContent"]["tracing"], false);
+    }
+
+    #[test]
+    fn debugger_step_is_bounded_and_reports_state() {
+        let mut s = server_with_debug(true);
+        let resp = call(&mut s, "debugger_step", json!({"count": 3}));
+        let body = &resp["result"]["structuredContent"];
+        assert_eq!(body["requested"], 3);
+        assert_eq!(body["executed"], 3);
+        assert_eq!(body["paused"], true);
+        assert_eq!(s.machine.cpu.stats.instructions, 3);
+        let resp = call(&mut s, "debugger_step", json!({"count": 1000001}));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1000000"));
+    }
+
+    #[test]
+    fn debugger_disassemble_rejects_out_of_range_address() {
+        let mut s = server();
+        let resp = call(
+            &mut s,
+            "debugger_disassemble",
+            json!({"address": ADDRESS_SPACE_LIMIT}),
+        );
+        assert!(resp["error"]["message"].as_str().unwrap().contains("below"));
+        let resp = call(
+            &mut s,
+            "debugger_disassemble",
+            json!({"address": 0, "count": 2}),
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["lines"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn debugger_registers_include_banked_state() {
+        let mut s = server();
+        let resp = call(&mut s, "debugger_get_registers", json!({}));
+        let body = &resp["result"]["structuredContent"];
+        assert!(body["registers"]["pc"].is_u64());
+        assert!(body["banked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry[0] == "svc_r13"));
+    }
+
+    fn state_digest(server: &McpServer) -> (Vec<u32>, u64, u64, u64, usize, usize) {
+        let ram = server.machine.bus.ram.iter().fold(0u64, |acc, byte| {
+            acc.wrapping_mul(131).wrapping_add(*byte as u64)
+        });
+        (
+            server.machine.cpu.r.to_vec(),
+            server.machine.cpu.cycles,
+            server.machine.cpu.stats.instructions,
+            ram,
+            server.machine.debugger.trace.len(),
+            server.machine.debugger.trace.retained_bytes(),
+        )
+    }
+
+    #[test]
+    fn read_only_debugger_tools_do_not_change_machine_state() {
+        let mut s = server_with_debug(true);
+        call(&mut s, "debugger_trace_start", json!({"limit": 1000}));
+        call(&mut s, "run_frames", json!({"count": 1}));
+        let before = state_digest(&s);
+        for (name, arguments) in [
+            ("debugger_status", json!({})),
+            ("debugger_get_registers", json!({})),
+            ("debugger_get_memory_map", json!({})),
+            ("debugger_disassemble", json!({"address": 0, "count": 4})),
+            ("debugger_get_events", json!({"limit": 10})),
+            ("debugger_trace_query", json!({"limit": 10})),
+            ("get_performance", json!({})),
+            ("read_registers", json!({})),
+        ] {
+            let resp = call(&mut s, name, arguments);
+            assert!(resp.get("error").is_none(), "{name}: {resp}");
+        }
+        assert_eq!(before, state_digest(&s));
+    }
+
+    #[test]
+    fn module_scan_mutates_debugger_state_and_is_debug_only() {
+        let mut read_only = server();
+        let names = tool_names(&mut read_only);
+        assert!(!names.contains(&"debugger_scan_modules".to_string()));
+        let mut debug = server_with_debug(true);
+        let resp = call(&mut debug, "debugger_scan_modules", json!({}));
+        assert!(resp["result"]["structuredContent"]["found"].is_u64());
+    }
+
+    #[test]
+    fn debugger_run_until_is_bounded_and_removes_its_breakpoint() {
+        let mut s = server_with_debug(true);
+        let resp = call(&mut s, "debugger_run_until", json!({"max_instructions": 5}));
+        assert_eq!(resp["result"]["structuredContent"]["executed"], 5);
+        assert_eq!(s.machine.cpu.stats.instructions, 5);
+        let pc = s.machine.cpu.pc();
+        let resp = call(
+            &mut s,
+            "debugger_run_until",
+            json!({"address": pc, "max_instructions": 100}),
+        );
+        assert_eq!(resp["result"]["structuredContent"]["executed"], 0);
+        assert_eq!(resp["result"]["structuredContent"]["paused"], true);
+        assert!(s.machine.debugger.breakpoints.is_empty());
+        let resp = call(&mut s, "debugger_run_until", json!({"max_instructions": 0}));
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_instructions"));
     }
 
     #[test]

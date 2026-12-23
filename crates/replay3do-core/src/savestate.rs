@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -61,10 +61,19 @@ pub struct SaveState {
     pub frames: u64,
     pub input_buttons: [u16; 2],
     pub input_selected: usize,
+    /// Partial frame in progress `(start cycle, target cycle, instructions)`.
+    /// `None` means the state was taken at a frame boundary.
+    pub frame_progress: Option<(u64, u64, u64)>,
 }
 
 impl SaveState {
-    pub fn from_bus(bus: &DeviceBus, cpu: &Arm60, frames: u64, rom_crc32: u32) -> Self {
+    pub fn from_bus(
+        bus: &DeviceBus,
+        cpu: &Arm60,
+        frames: u64,
+        rom_crc32: u32,
+        frame_progress: Option<(u64, u64, u64)>,
+    ) -> Self {
         Self {
             version: STATE_VERSION,
             cpu: cpu.clone(),
@@ -84,6 +93,7 @@ impl SaveState {
             frames,
             input_buttons: [bus.input.ports[0].buttons, bus.input.ports[1].buttons],
             input_selected: bus.input.selected,
+            frame_progress,
         }
     }
 
@@ -102,6 +112,15 @@ impl SaveState {
             return Err(StateError::BadMagic);
         }
         let version = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+        if version == 4 {
+            // Version 4 cannot be mapped safely: the CD device gained
+            // serialized fields afterwards and postcard has no field
+            // boundaries, so old bytes would be reinterpreted as new fields.
+            return Err(StateError::Corrupt(
+                "version 4 save states are not readable; re-save with a build from round 22 or later"
+                    .to_string(),
+            ));
+        }
         if version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
@@ -171,6 +190,38 @@ impl SaveState {
         };
         counter("cpu.cycles", self.cpu.cycles)?;
         counter("frames", self.frames)?;
+        if let Some((start, target, instructions)) = self.frame_progress {
+            // The frame clock is anchored at `start`: it can never be in the
+            // future, its span is one frame, and the CPU cannot be more than
+            // one instruction past the target. All arithmetic is checked.
+            let span = target.checked_sub(start).ok_or_else(|| {
+                StateError::Corrupt(format!("frame target {target} is before its start {start}"))
+            })?;
+            if span == 0 || span > crate::machine::CYCLES_PER_FRAME {
+                return Err(StateError::Corrupt(format!(
+                    "frame span {span} is outside 1..={}",
+                    crate::machine::CYCLES_PER_FRAME
+                )));
+            }
+            if start > self.cpu.cycles {
+                return Err(StateError::Corrupt(format!(
+                    "frame starts at {start}, after the CPU cycle {}",
+                    self.cpu.cycles
+                )));
+            }
+            let elapsed = self.cpu.cycles - start;
+            if elapsed > span + 64 {
+                return Err(StateError::Corrupt(format!(
+                    "CPU is {elapsed} cycles into a {span}-cycle frame"
+                )));
+            }
+            if instructions > crate::machine::MAX_INSTRUCTIONS_PER_FRAME {
+                return Err(StateError::Corrupt(format!(
+                    "frame has {instructions} instructions, limit is {}",
+                    crate::machine::MAX_INSTRUCTIONS_PER_FRAME
+                )));
+            }
+        }
         // Also checked by Madam::validate_state; kept here so every runtime
         // counter uses the same margin rule.
         counter("madam.frame_counter", self.madam.frame_counter)?;
@@ -363,6 +414,19 @@ mod tests {
         assert_eq!(state.ram, machine.bus.ram);
         // postcard is canonical: re-encoding a decoded state reproduces it.
         assert_eq!(state.encode(), bytes);
+    }
+
+    #[test]
+    fn version_four_state_is_explicitly_rejected() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        let err = SaveState::decode(&bytes).unwrap_err();
+        match err {
+            StateError::Corrupt(message) => assert!(message.contains("version 4")),
+            other => panic!("unexpected {other}"),
+        }
     }
 
     #[test]

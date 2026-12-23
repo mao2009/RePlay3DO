@@ -8,6 +8,7 @@ members = [
   "crates/replay3do-dsp",
   "crates/replay3do-madam",
   "crates/replay3do-clio",
+  "crates/replay3do-trace",
   "crates/replay3do-core",
   "crates/replay3do-cli",
   "crates/replay3do-mcp",
@@ -29,6 +30,7 @@ replay3do-media = { path = "crates/replay3do-media" }
 replay3do-dsp = { path = "crates/replay3do-dsp" }
 replay3do-madam = { path = "crates/replay3do-madam" }
 replay3do-clio = { path = "crates/replay3do-clio" }
+replay3do-trace = { path = "crates/replay3do-trace" }
 replay3do-core = { path = "crates/replay3do-core" }
 replay3do-mcp = { path = "crates/replay3do-mcp" }
 serde = { version = "1", features = ["derive"] }

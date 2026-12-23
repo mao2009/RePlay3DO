@@ -128,6 +128,73 @@ pub struct ExceptionCounts {
     pub fiq: u64,
 }
 
+/// Exception kind recorded in the CPU event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExceptionKind {
+    Reset,
+    Undefined,
+    Swi,
+    PrefetchAbort,
+    DataAbort,
+    Irq,
+    Fiq,
+}
+
+impl ExceptionKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Undefined => "undefined",
+            Self::Swi => "swi",
+            Self::PrefetchAbort => "prefetch_abort",
+            Self::DataAbort => "data_abort",
+            Self::Irq => "irq",
+            Self::Fiq => "fiq",
+        }
+    }
+}
+
+/// One entry in the optional CPU event log.
+///
+/// The log is a bounded ring used by debuggers and trace importers. It is not
+/// part of the save state and is disabled (and allocation free) by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuEventKind {
+    Exception {
+        exception: ExceptionKind,
+        vector: u32,
+        from_mode: Mode,
+        to_mode: Mode,
+        lr: u32,
+        spsr: u32,
+        swi_number: Option<u32>,
+    },
+    Return {
+        from_mode: Mode,
+        to_mode: Mode,
+        pc: u32,
+        spsr: u32,
+    },
+    ModeChange {
+        from: Mode,
+        to: Mode,
+    },
+}
+
+/// CPU event with the context needed to attribute it to a trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuEvent {
+    pub kind: CpuEventKind,
+    /// PC of the instruction that produced the event.
+    pub pc: u32,
+    /// Retired instructions before this event.
+    pub instruction: u64,
+    /// CPU cycles before this event.
+    pub cycle: u64,
+    /// CPSR at the time of the event.
+    pub cpsr: u32,
+}
+
 /// Result of a single [`Arm60::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepResult {
@@ -158,6 +225,18 @@ pub struct Arm60 {
     branched: bool,
     #[serde(skip)]
     pub last_pc: u32,
+    /// Encoding of the instruction executed by the last [`Arm60::step`].
+    #[serde(skip)]
+    pub last_insn: u32,
+    /// False when the last step entered an exception instead of executing
+    /// the instruction at `last_pc` (so `last_insn` is stale).
+    #[serde(skip)]
+    pub last_insn_valid: bool,
+    /// Bounded CPU event log (debugger/trace support, not saved).
+    #[serde(skip)]
+    pub events: std::collections::VecDeque<CpuEvent>,
+    #[serde(skip)]
+    pub event_limit: usize,
 }
 
 impl Default for Arm60 {
@@ -180,6 +259,10 @@ impl Default for Arm60 {
             exceptions: ExceptionCounts::default(),
             branched: false,
             last_pc: 0,
+            last_insn: 0,
+            last_insn_valid: false,
+            events: std::collections::VecDeque::new(),
+            event_limit: 0,
         };
         cpu.reset();
         cpu
@@ -212,6 +295,9 @@ impl Arm60 {
         self.exceptions.reset = 1;
         self.branched = false;
         self.last_pc = 0;
+        self.last_insn = 0;
+        self.last_insn_valid = false;
+        self.events.clear();
     }
 
     /// Check the invariants a decoded save state must satisfy.
@@ -238,6 +324,61 @@ impl Arm60 {
     #[inline]
     pub fn pc(&self) -> u32 {
         self.r[15]
+    }
+
+    /// Start recording CPU events, keeping at most `limit` of them.
+    /// `limit == 0` disables the log and releases its memory.
+    pub fn enable_event_log(&mut self, limit: usize) {
+        self.events.clear();
+        self.event_limit = limit;
+    }
+
+    /// Take the recorded events (oldest first), leaving the log empty.
+    pub fn drain_events(&mut self) -> Vec<CpuEvent> {
+        self.events.drain(..).collect()
+    }
+
+    /// Banked r13/r14/SPSR for every ARM mode, plus the live FIQ r8-r12 view.
+    ///
+    /// Read-only debugger view; it does not switch modes or change state.
+    pub fn banked_registers(&self) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        for mode in [
+            Mode::User,
+            Mode::Fiq,
+            Mode::Irq,
+            Mode::Supervisor,
+            Mode::Abort,
+            Mode::Undefined,
+        ] {
+            let bank = mode.bank();
+            out.push((format!("{}_r13", mode.name()), self.bank_r13[bank]));
+            out.push((format!("{}_r14", mode.name()), self.bank_r14[bank]));
+            out.push((format!("{}_spsr", mode.name()), self.bank_spsr[bank]));
+        }
+        for (index, value) in self.fiq_r8_12.iter().enumerate() {
+            out.push((format!("fiq_r{}", index + 8), *value));
+        }
+        for (index, value) in self.user_r8_12.iter().enumerate() {
+            out.push((format!("usr_r{}", index + 8), *value));
+        }
+        out
+    }
+
+    fn push_event(&mut self, pc: u32, kind: CpuEventKind) {
+        if self.event_limit == 0 {
+            return;
+        }
+        if self.events.len() == self.event_limit {
+            self.events.pop_front();
+        }
+        self.events.push_back(CpuEvent {
+            kind,
+            pc,
+            instruction: self.stats.instructions,
+            cycle: self.cycles,
+            cpsr: self.cpsr,
+        });
     }
 
     #[inline]
@@ -315,6 +456,10 @@ impl Arm60 {
     }
 
     fn write_cpsr(&mut self, value: u32, mask: u32) {
+        self.write_cpsr_inner(value, mask, true);
+    }
+
+    fn write_cpsr_inner(&mut self, value: u32, mask: u32, record_mode_change: bool) {
         // In User mode only the condition flags are writable; writes to the
         // control and interrupt fields are ignored.
         let mask = if self.mode == Mode::User {
@@ -328,14 +473,21 @@ impl Arm60 {
         let new_cpsr = (self.cpsr & !mask) | (value & mask);
         let new_mode = Mode::from_bits(new_cpsr);
         if mask & 0x1F != 0 && self.mode != Mode::User && new_mode != self.mode {
+            let from = self.mode;
             self.switch_mode(new_mode);
+            if record_mode_change {
+                self.push_event(
+                    self.last_pc,
+                    CpuEventKind::ModeChange { from, to: new_mode },
+                );
+            }
         }
         let new_cpsr = (new_cpsr & !0x1F) | self.mode.bits();
         self.cpsr = new_cpsr;
     }
 
     fn restore_cpsr(&mut self, value: u32) {
-        self.write_cpsr(value, 0xFFFF_FFFF);
+        self.write_cpsr_inner(value, 0xFFFF_FFFF, false);
     }
 
     fn user_reg(&self, i: usize) -> u32 {
@@ -390,7 +542,15 @@ impl Arm60 {
     ///
     /// Interrupt masking follows ARMv3: FIQ entry sets I and F, IRQ and SWI
     /// entry set I, and abort and undefined entry leave both masks unchanged.
-    fn enter_exception(&mut self, vector: u32, mode: Mode, return_offset: u32) {
+    fn enter_exception(
+        &mut self,
+        vector: u32,
+        mode: Mode,
+        return_offset: u32,
+        swi_number: Option<u32>,
+    ) {
+        let from_mode = self.mode;
+        let pc = self.r[15];
         let spsr = self.cpsr;
         self.switch_mode(mode);
         self.spsr = spsr;
@@ -406,6 +566,27 @@ impl Arm60 {
         self.r[14] = self.r[15].wrapping_add(return_offset);
         self.r[15] = vector;
         self.branched = true;
+        let exception = match vector {
+            VECTOR_UNDEFINED => ExceptionKind::Undefined,
+            VECTOR_SWI => ExceptionKind::Swi,
+            VECTOR_PREFETCH_ABORT => ExceptionKind::PrefetchAbort,
+            VECTOR_DATA_ABORT => ExceptionKind::DataAbort,
+            VECTOR_IRQ => ExceptionKind::Irq,
+            VECTOR_FIQ => ExceptionKind::Fiq,
+            _ => ExceptionKind::Reset,
+        };
+        self.push_event(
+            pc,
+            CpuEventKind::Exception {
+                exception,
+                vector,
+                from_mode,
+                to_mode: mode,
+                lr: self.r[14],
+                spsr,
+                swi_number,
+            },
+        );
     }
 
     /// Entry hook for a failed instruction fetch.
@@ -417,7 +598,7 @@ impl Arm60 {
     /// register, so the handler recovers the address from the instruction.
     pub fn take_prefetch_abort(&mut self) {
         self.exceptions.prefetch_abort += 1;
-        self.enter_exception(VECTOR_PREFETCH_ABORT, Mode::Abort, 4);
+        self.enter_exception(VECTOR_PREFETCH_ABORT, Mode::Abort, 4, None);
     }
 
     /// Entry hook for a failed data access.
@@ -428,7 +609,7 @@ impl Arm60 {
     /// returns with `SUBS PC, LR, #8`.
     pub fn take_data_abort(&mut self) {
         self.exceptions.data_abort += 1;
-        self.enter_exception(VECTOR_DATA_ABORT, Mode::Abort, 8);
+        self.enter_exception(VECTOR_DATA_ABORT, Mode::Abort, 8, None);
     }
 
     /// Take the undefined-instruction exception, recording the encoding.
@@ -436,7 +617,7 @@ impl Arm60 {
         self.stats.undefined += 1;
         self.stats.last_undefined = insn;
         self.exceptions.undefined += 1;
-        self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4);
+        self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4, None);
     }
 
     /// Execute one instruction.
@@ -446,14 +627,16 @@ impl Arm60 {
         }
         if self.fiq_line && !self.flag(FLAG_F) {
             self.exceptions.fiq += 1;
-            self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4);
+            self.last_insn_valid = false;
+            self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4, None);
             self.cycles += 4;
             bus.tick(4);
             return StepResult::Executed;
         }
         if self.irq_line && !self.flag(FLAG_I) {
             self.exceptions.irq += 1;
-            self.enter_exception(VECTOR_IRQ, Mode::Irq, 4);
+            self.last_insn_valid = false;
+            self.enter_exception(VECTOR_IRQ, Mode::Irq, 4, None);
             self.cycles += 4;
             bus.tick(4);
             return StepResult::Executed;
@@ -462,6 +645,8 @@ impl Arm60 {
         let cost = bus.fetch_cycles(pc).max(1);
         let insn = bus.fetch32(pc & !3);
         self.last_pc = pc;
+        self.last_insn = insn;
+        self.last_insn_valid = true;
         self.branched = false;
         self.execute(bus, insn);
         if !self.branched {
@@ -554,7 +739,7 @@ impl Arm60 {
             _ => {
                 if insn & 0x0F00_0000 == 0x0F00_0000 {
                     self.exceptions.swi += 1;
-                    self.enter_exception(VECTOR_SWI, Mode::Supervisor, 4);
+                    self.enter_exception(VECTOR_SWI, Mode::Supervisor, 4, Some(insn & 0x00FF_FFFF));
                 } else {
                     // Coprocessor space: CDP, MCR, MRC, LDC and STC. The ARM60
                     // has no coprocessor, so all of them are undefined.
@@ -795,7 +980,18 @@ impl Arm60 {
 
         if write {
             if rd == 15 && s {
+                let from_mode = self.mode;
+                let spsr = self.spsr;
                 self.restore_cpsr(self.spsr);
+                self.push_event(
+                    self.last_pc,
+                    CpuEventKind::Return {
+                        from_mode,
+                        to_mode: self.mode,
+                        pc: result,
+                        spsr,
+                    },
+                );
                 self.r[15] = result;
                 self.branched = true;
             } else {
@@ -1052,7 +1248,19 @@ impl Arm60 {
             }
         }
         if return_from_exception {
+            let from_mode = self.mode;
+            let spsr = self.spsr;
+            let pc = self.r[15];
             self.restore_cpsr(self.spsr);
+            self.push_event(
+                self.last_pc,
+                CpuEventKind::Return {
+                    from_mode,
+                    to_mode: self.mode,
+                    pc,
+                    spsr,
+                },
+            );
             self.branched = true;
         }
     }
@@ -1245,6 +1453,76 @@ mod tests {
         assert_eq!(cpu.r[15], VECTOR_SWI);
         assert_eq!(cpu.r[14], 4);
         assert!(cpu.cpsr & FLAG_I != 0);
+    }
+
+    #[test]
+    fn exception_delivery_invalidates_the_last_instruction() {
+        let mut bus = bus_with(&[0xE1A0_0000]);
+        let mut cpu = Arm60::new();
+        cpu.irq_line = true;
+        cpu.cpsr &= !FLAG_I;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.mode, Mode::Irq);
+        assert!(
+            !cpu.last_insn_valid,
+            "an exception entry is not an instruction"
+        );
+    }
+
+    #[test]
+    fn event_log_records_swi_entry_and_return() {
+        let mut bus = bus_with(&[0xEF00_0042]);
+        bus.write_word(VECTOR_SWI, 0xE1B0_F00E); // movs pc, lr
+        let mut cpu = Arm60::new();
+        cpu.cpsr = MODE_USER_BITS;
+        cpu.mode = Mode::User;
+        cpu.enable_event_log(16);
+        cpu.step(&mut bus);
+        let events = cpu.drain_events();
+        assert_eq!(events.len(), 1);
+        match events[0].kind {
+            CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                swi_number: Some(0x42),
+                from_mode: Mode::User,
+                to_mode: Mode::Supervisor,
+                ..
+            } => {}
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        cpu.r[0] = 0x1234;
+        cpu.step(&mut bus);
+        let events = cpu.drain_events();
+        assert_eq!(events.len(), 1);
+        match events[0].kind {
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::User,
+                pc: 4,
+                ..
+            } => {}
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn event_log_is_bounded_and_disabled_by_default() {
+        let mut bus = bus_with(&[0xEF00_0001]);
+        let mut cpu = Arm60::new();
+        cpu.step(&mut bus);
+        assert!(cpu.drain_events().is_empty());
+        cpu.enable_event_log(1);
+        cpu.r[15] = 0;
+        cpu.step(&mut bus);
+        cpu.r[15] = 0;
+        cpu.step(&mut bus);
+        let events = cpu.drain_events();
+        assert_eq!(events.len(), 1);
+        match events[0].kind {
+            CpuEventKind::Exception { swi_number, .. } => assert_eq!(swi_number, Some(1)),
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 
     #[test]
