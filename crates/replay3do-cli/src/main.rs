@@ -726,6 +726,7 @@ fn cmd_run(args: RunArgs) -> Result<ExitCode, Failure> {
         "cdrom_last_command": perf.cdrom_last_command,
         "cdrom_unsupported": perf.cdrom_unsupported,
         "xbus_dmas": perf.xbus_dmas,
+        "xbus_dma_underruns": perf.xbus_dma_underruns,
         "registers": machine.registers(),
         "logs": machine.logs.iter().rev().take(10).collect::<Vec<_>>(),
         "diag": String::from_utf8_lossy(&machine.bus.diag_out),
@@ -1035,6 +1036,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
         "cdrom_last_command": perf.cdrom_last_command,
         "cdrom_unsupported": perf.cdrom_unsupported,
         "xbus_dmas": perf.xbus_dmas,
+        "xbus_dma_underruns": perf.xbus_dma_underruns,
         },
     }));
 

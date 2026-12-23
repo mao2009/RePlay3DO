@@ -115,6 +115,7 @@ pub struct Performance {
     pub cdrom_last_command: u8,
     pub cdrom_unsupported: u64,
     pub xbus_dmas: u64,
+    pub xbus_dma_underruns: u64,
 }
 
 /// The emulated 3DO.
@@ -909,6 +910,7 @@ impl Machine {
             cdrom_last_command: self.bus.cdrom.stats.last_command,
             cdrom_unsupported: self.bus.cdrom.stats.unsupported_commands,
             xbus_dmas: self.bus.stats.xbus_dmas,
+            xbus_dma_underruns: self.bus.stats.xbus_dma_underruns,
         }
     }
 
@@ -1328,6 +1330,48 @@ mod tests {
             assert!(!result.paused);
         }
         assert_eq!(snapshot(&restored), expected);
+    }
+
+    #[test]
+    fn cd_read_pacing_survives_save_and_restore() {
+        use crate::cdrom::SECTOR_CYCLES_2X;
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("disc.iso");
+        let mut data = vec![0u8; 2048 * 8];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+        std::fs::write(&iso, data).unwrap();
+        let config = || MachineConfig {
+            disc_path: Some(iso.clone()),
+            ..MachineConfig::default()
+        };
+        let mut running = Machine::new(config()).unwrap();
+        let mut restored = Machine::new(config()).unwrap();
+        // READ 4 sectors from LBA 0, then advance into the paced transfer.
+        running
+            .bus
+            .cdrom
+            .write_command(&[0x10, 0, 2, 0, 0, 0, 4], &mut running.bus.media);
+        running.bus.cdrom.tick(3 * SECTOR_CYCLES_2X as u32 + 123);
+        let _ = running.bus.cdrom.read_data_byte(&mut running.bus.media);
+        restored.load_state_bytes(&running.state_bytes()).unwrap();
+
+        let mut a_out = Vec::new();
+        let mut b_out = Vec::new();
+        for _ in 0..(SECTOR_CYCLES_2X / 1000 + 3) {
+            running.bus.cdrom.tick(1000);
+            restored.bus.cdrom.tick(1000);
+            while running.bus.cdrom.has_data() {
+                a_out.push(running.bus.cdrom.read_data_byte(&mut running.bus.media));
+            }
+            while restored.bus.cdrom.has_data() {
+                b_out.push(restored.bus.cdrom.read_data_byte(&mut restored.bus.media));
+            }
+        }
+        assert!(!a_out.is_empty(), "the read produced data");
+        assert_eq!(a_out, b_out, "restored pacing delivers the same bytes");
+        assert_eq!(running.bus.ram, restored.bus.ram);
     }
 
     #[test]

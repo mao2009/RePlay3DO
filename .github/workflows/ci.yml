@@ -46,8 +46,7 @@ jobs:
       - name: Build libretro core
         run: cargo build --release -p replay3do-libretro
       - name: Check exported ABI
-        run: |
-          nm -D target/release/libreplay3do_libretro.so | grep -c ' T retro_'
+        run: sh scripts/check-libretro-abi.sh
 
   android-libretro:
     runs-on: ubuntu-latest
@@ -62,7 +61,10 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
           if [ -z "$ANDROID_NDK_HOME" ]; then
-            echo "No Android NDK configured; skipping (BLOCKED_ENVIRONMENT)"
+            # A skipped build is not a passing build. Keep the job green so
+            # unrelated PRs are not blocked, but report the state explicitly.
+            echo "::warning title=Android libretro unverified::No Android NDK is configured; the aarch64-linux-android build was NOT run."
+            echo "Android libretro cross-build: BLOCKED_ENVIRONMENT (not verified)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64

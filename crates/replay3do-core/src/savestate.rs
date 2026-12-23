@@ -125,7 +125,7 @@ impl SaveState {
             // serialized fields afterwards and postcard has no field
             // boundaries, so old bytes would be reinterpreted as new fields.
             return Err(StateError::Corrupt(
-                "version 4 save states are not readable; re-save with a build from round 22 or later"
+                "version 4 save states are not readable: the CD layout changed after v4 and postcard has no field boundaries, so they cannot be migrated; start a new session"
                     .to_string(),
             ));
         }
@@ -362,6 +362,8 @@ impl SaveState {
 /// sync failure) the new state is already installed and the error is
 /// reported as [`StateError::DurabilityUnknown`].
 pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), StateError> {
+    // Never write a state this build would reject on load (CR26-04).
+    state.validate()?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
@@ -722,6 +724,19 @@ mod tests {
         let mut frame_counter = base;
         frame_counter.frames = u64::MAX;
         assert!(rejected(&frame_counter));
+    }
+
+    #[test]
+    fn write_state_refuses_a_state_it_could_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.bin");
+        let mut state = sample_state();
+        state.cpu.r[15] = 2; // not word aligned
+        assert!(matches!(
+            write_state(&path, &state),
+            Err(StateError::Corrupt(_))
+        ));
+        assert!(!path.exists(), "a rejected state must not be written");
     }
 
     #[cfg(unix)]
