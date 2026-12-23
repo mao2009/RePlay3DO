@@ -926,12 +926,6 @@ impl Cdrom {
                     return;
                 }
                 let lba = msf_to_lba(minutes, seconds, frames);
-                // A zero-length read transfers no data; it only answers the
-                // status, like the reference.
-                if count == 0 {
-                    self.push_response(&[CMD_READ, self.drive_status()]);
-                    return;
-                }
                 // The reference validates the whole requested range before
                 // starting the transfer and answers a tagged error status
                 // (`end_address`) instead of a completion response.
@@ -1053,13 +1047,10 @@ impl Cdrom {
                 };
                 let entry = toc.as_ref().and_then(|toc| {
                     if requested == 0xAA {
-                        let last = toc.tracks.last();
-                        Some((
-                            0xAA,
-                            last.map(|t| control(t.kind)).unwrap_or(0x14),
-                            lba_to_msf(toc.leadout_lba),
-                        ))
+                        let last = toc.tracks.last()?;
+                        Some((0xAA, control(last.kind), lba_to_msf(toc.leadout_lba)))
                     } else if requested > 0 && requested < 100 {
+                        // Red Book numbering is 1..=99.
                         toc.tracks
                             .iter()
                             .find(|t| t.number == requested)
@@ -1344,6 +1335,26 @@ mod tests {
         assert_eq!(sector[0], 0);
         assert_eq!(sector[1], 1);
         assert_eq!(cd.stats.sectors_read, 1);
+    }
+
+    #[test]
+    fn read_rejects_out_of_range_msf_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 5000));
+        let mut cd = Cdrom::new();
+        // Frames 75 would alias the next second; LBA 75 is inside the disc,
+        // so only the field check can reject it.
+        send(&mut cd, &mut media, [0x10, 0, 2, 75, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_STATUS_ERROR]);
+        assert_eq!(cd.pending_sectors, 0);
+        // Seconds 60 would alias the next minute; LBA 4350 is in range.
+        send(&mut cd, &mut media, [0x10, 0, 60, 0, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_STATUS_ERROR]);
+        assert_eq!(cd.pending_sectors, 0);
+        // The largest valid fields are accepted.
+        send(&mut cd, &mut media, [0x10, 0, 2, 74, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_END]);
+        assert_eq!(cd.pending_sectors, 1);
     }
 
     #[test]

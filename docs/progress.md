@@ -21,7 +21,7 @@ Round 20 starts from `9e5a573` on `mao2009/r20-supervisor`.
 | CLIO `0x308` | Read mirror of `0x304` implemented and tested. |
 | Operator folio | Still failing (`0xD13D1014`). Module registry empty, module header never read by the kernel. Root cause open; ARM exception paths reviewed with no defect found. |
 | Agents | 2 parallel investigations (max 2); 1 launch failure (deprecated model), 1 completed; 1 delegate completed. |
-| Tests | `cargo test --workspace`: 392 passed, 0 failed. |
+| Tests | `cargo test --workspace`: 393 passed, 0 failed. |
 | License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.11. |
 
 ## Round 19 C results (provenance reimplementation)

@@ -963,7 +963,11 @@ broke early BIOS boot and was rejected. The root cause is still open.
 * Newly explained: the 5DO ~300-sector difference.
 * Not resolved: the Operator folio startup failure, the READ 24-bit count,
   AudioFIQ, and the remaining fixed responses.
-* Tests at this HEAD: `cargo test --workspace` 392 passed, 0 failed.
+* Independent review of `fd59b99`: 0 MERGE_BLOCKER, 1 MEDIUM (missing test
+  for the READ MSF field rejection) and 3 MINOR/OPTIONAL notes. The MSF
+  rejection test was added, the unreachable zero-count branch was removed and
+  the `0xAA` lead-out path no longer fabricates an entry for an empty TOC.
+* Tests at this HEAD: `cargo test --workspace` 393 passed, 0 failed.
 
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** The technical
 work does not decide the license, and Owner approval is still required for
