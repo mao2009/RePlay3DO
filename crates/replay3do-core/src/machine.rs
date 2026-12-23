@@ -278,6 +278,9 @@ impl Machine {
             if self.pc_trace_limit > 0 {
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
+                while self.pc_trace.len() > self.pc_trace_limit {
+                    self.pc_trace.pop_front();
+                }
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
@@ -353,6 +356,9 @@ impl Machine {
             if self.pc_trace_limit > 0 {
                 self.pc_trace
                     .push_back((self.cpu.pc(), self.cpu.r[13], self.cpu.r[14]));
+                while self.pc_trace.len() > self.pc_trace_limit {
+                    self.pc_trace.pop_front();
+                }
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
