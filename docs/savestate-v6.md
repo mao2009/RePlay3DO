@@ -35,9 +35,11 @@ immediate.
 ## AudioFIQ
 
 A DSP INT write sets the `audio_fiq` latch and CLIO consumes it in the same
-tick. A pending latch at a save boundary is therefore a mid-tick state. It is
-**rejected** by `Dsp::validate_state` rather than saved or silently dropped.
-A restored state always has no request pending.
+tick. The latch is runtime-only (`serde(skip)`): a decoded state always has no
+request pending. `Dsp::validate_state` rejects a live pending latch, but the
+save path neither serializes nor validates it; because CLIO consumes it in the
+same tick, it is not expected at a frame boundary. A pending latch would be
+dropped by save/restore, not restored.
 
 ## DMA, interrupts and CD pacing
 

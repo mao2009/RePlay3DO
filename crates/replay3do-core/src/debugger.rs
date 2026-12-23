@@ -2464,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_trace_session_discards_pending_swi_frames() {
+    fn a_new_trace_session_resets_session_counters() {
         let mut debugger = Debugger::new();
         let bus = bus();
         let cpu = cpu();
@@ -2572,7 +2572,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_swi_return_discards_stale_frames_once() {
+    fn out_of_order_swi_return_pairs_by_index_and_keeps_other_frames() {
         let debugger = paired_swi_test(&[
             swi_event(0x10, Mode::User, 0x100),
             swi_event(0x11, Mode::User, 0x200),

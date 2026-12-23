@@ -56,8 +56,8 @@ history; neither side was discarded mechanically.
 
 Three merged tests encoded older expectations and were updated to the
 integrated model with an explanatory comment (not deleted or skipped):
-`a_new_trace_session_discards_pending_swi_frames` (A; the unmatched return is
-now reported explicitly), `out_of_order_swi_return_discards_stale_frames_once`
+`a_new_trace_session_resets_session_counters` (A; the unmatched return is
+now reported explicitly), `out_of_order_swi_return_pairs_by_index_and_keeps_other_frames`
 and `swi_return_is_not_paired_across_a_task_switch` (C round 21; the round-23 B
 model pairs by index and keeps the other frames instead of discarding them).
 The independent review noted the mismatch between "two" and the three
@@ -133,7 +133,7 @@ as evidence, not as a fix.
 - VCNT timing model at the wrap boundary.
 - SaveState v6 contract (CD pacing phase, DMA progress, interrupt/FIQ state):
   contract written in `docs/savestate-v6.md`; CD pacing phase is persisted
-  (`STATE_VERSION = 6`), AudioFIQ pending is rejected rather than saved.
+  (`STATE_VERSION = 6`), the AudioFIQ latch stays runtime-only and is not persisted.
 - `main` history reconciliation (Owner decision).
 - Performance regression versus `8fd6bde` (kept as backlog; not a merge
   blocker for this round).

@@ -736,7 +736,7 @@ impl Cdrom {
     /// Sector delivery is paced by the drive speed: one sector every
     /// [`SECTOR_CYCLES_2X`] cycles at double speed (75 sectors/s at 1x,
     /// derived from the CD frame rate and the ARM clock). The clock is
-    /// runtime state and is not saved.
+    /// persisted in a save state since v6.
     pub fn tick(&mut self, cycles: u32) {
         self.clock = self.clock.saturating_add(cycles as u64);
     }
@@ -1017,8 +1017,8 @@ impl Cdrom {
             // is one full period after the later of the old deadline and the
             // current clock. Taking `max` before adding (not after) is what
             // keeps a long idle from making the following sector immediate.
-            // A restored state has `next_sector_cycle == 0`, so its first
-            // sector is immediate and the deadline starts from the clock.
+            // The deadline is persisted since v6, so a restored state keeps
+            // this phase instead of restarting it.
             self.next_sector_cycle = self
                 .next_sector_cycle
                 .max(self.clock)
