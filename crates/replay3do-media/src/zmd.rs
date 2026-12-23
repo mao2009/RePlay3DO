@@ -378,8 +378,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("replay3do-zmd-multi-{}-{nanos}.zmd", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "replay3do-zmd-multi-{}-{nanos}.zmd",
+            std::process::id()
+        ));
 
         let result = (|| -> Result<()> {
             write_multi_fixture(&path, &s1, &s2);

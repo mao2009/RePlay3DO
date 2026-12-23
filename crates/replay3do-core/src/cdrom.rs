@@ -500,8 +500,7 @@ impl Cdrom {
     /// and the upper condition bits are derived from the drive state.
     fn poll_value(&self) -> u32 {
         let mut value = self.poll & (POLL_POWER_ON | 0x0F);
-        if (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active()
-        {
+        if (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active() {
             value |= POLL_RESPONSE;
         }
         if self.data_available() {
@@ -1695,10 +1694,7 @@ mod tests {
         assert!(cd.disc_changed);
         assert!(cd.status & STATUS_MEDIA_CHANGED != 0);
         assert!(cd.take_interrupt());
-        assert_eq!(
-            cd.read(0x540, &mut media),
-            POLL_ENABLE_MEDIA | POLL_MEDIA
-        );
+        assert_eq!(cd.read(0x540, &mut media), POLL_ENABLE_MEDIA | POLL_MEDIA);
         assert!(cd.take_interrupt());
         assert!(cd.take_interrupt(), "still asserted until acknowledged");
         cd.write(0x540, 0, &mut media);
