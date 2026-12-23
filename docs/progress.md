@@ -22,7 +22,7 @@ Round 15 runs from `c4c1e2b` on `mao2009/bullhead-r15` (Draft PR #1 target).
 | Kernel diagnostics | Writes to MADAM `ID` are captured as the OS kernel debug stream and exposed in the CLI JSON (`diag`), which makes OS boot messages visible. |
 | PC trace | The trace ring now evicts, so `--trace-pc` is bounded by its limit instead of growing without bound. |
 | Frontend | RetroArch 1.22.2 loads the release core; Psychic Detective Disc 1 renders its boot splash at 2400 frames (960x720 screenshot, 98.27% non-black). D no Shokutaku Disc 1 stays on the boot/OS screen. |
-| Boot status | The OS boots and reads the disc, but task/folio startup fails: `LCCD: Could not find xbus device`, then `oper: couldn't open 'Operamath'/'graphics'/'audio' folio, err -715722493` (`0xD556F103`), and on the 23.10 OS a shell-launch retry loop ends in `give up`. FiveDo boots the same BIOS/disc past this point, so this remains an emulation gap, not a disc problem. |
+| Boot status | Before the round-15 CD fix the OS retried the shell launch 20 times and hung in `give up` (53 CD commands). The XBUS poll register is now one shared latch that powers on as `0x0F` (matching the FiveDo reference trace), the drive FIFO window is not gated by the selected device, and `0x02`/`0x85`/`0x09` are answered: the OS now passes the give-up loop, reaches the drive-init sequence and issues 78 CD commands. The next blocker is a wait after the `0x80` data-path-check sequence. Game boot is still not reached; FiveDo boots the same BIOS/disc further. |
 | License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.7. |
 
 ## Round 14 results
