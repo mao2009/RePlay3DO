@@ -491,8 +491,8 @@ impl Cdrom {
                 self.disc_changed, self.status
             ));
         }
-        // A READ packet's sector count is one byte (and zero is normalised
-        // to one), so no legitimate transfer exceeds 255 sectors.
+        // A READ packet's sector count is currently one byte (zero is
+        // normalised to one), so no legitimate transfer exceeds 255 sectors.
         if self.pending_sectors > 255 {
             return Err(format!(
                 "pending_sectors {} exceeds the one-byte packet field",
@@ -931,7 +931,8 @@ impl Cdrom {
             // Open bus on an unpopulated slot.
             return 0xFF;
         }
-        self.response.pop_front().unwrap_or(0) as u32
+        let b = self.response.pop_front().unwrap_or(0);
+        b as u32
     }
 
     /// Read one data byte (register `0x5C0`).
@@ -1143,12 +1144,30 @@ impl Cdrom {
                 self.push_response(&[0x82, last]);
             }
             0x10 => {
+                // READ: `[0x10, minutes, seconds, frames, .., count]`.
+                //
+                // The reference reads the count as a 24-bit field
+                // (`cmd[4]<<16 | cmd[5]<<8 | cmd[6]`). This model uses the
+                // low byte (zero means one sector) because the data path is
+                // unpaced: adopting the full field made the Boot ROM over-read
+                // a 0x010000-sector request and fail before the label read
+                // (round-19 experiment). Matching the reference needs paced
+                // sector delivery first; until then the narrower count is the
+                // behaviour the boot path was verified with.
                 self.command_name = "READ".into();
-                let lba = msf_to_lba(packet[1], packet[2], packet[3]);
+                let (minutes, seconds, frames) = (packet[1], packet[2], packet[3]);
                 let count = (packet[6] as u32).max(1);
                 // A new READ replaces any unconsumed transfer.
                 self.out.clear();
                 self.pending_sectors = 0;
+                // An MSF address is invalid when its seconds or frames field
+                // is out of range (minutes have no field limit).
+                if seconds >= 60 || frames >= 75 {
+                    self.command_name = "READ (bad address)".into();
+                    self.fail_read();
+                    return;
+                }
+                let lba = msf_to_lba(minutes, seconds, frames);
                 // The reference validates the whole requested range before
                 // starting the transfer and answers a tagged error status
                 // (`end_address`) instead of a completion response.
@@ -1257,40 +1276,65 @@ impl Cdrom {
                 ]);
             }
             0x8C => {
-                // READ_TOC: the eight-byte TOC entry of the first track
-                // (`res0, CDCTL, track, res1, MSF, res2`) followed by the
-                // live status byte.
+                // READ_TOC: packet byte 2 selects a track number; `0xAA`
+                // selects the lead-out. The response is the selected
+                // eight-byte TOC entry (`res0, CDCTL, track, res1, MSF,
+                // res2`) followed by the live status byte.
                 //
-                // Derived from the inserted disc's TOC. CDCTL is the Q
-                // sub-channel control/ADR byte: ADR 1 in the high nibble,
-                // plus the data-track bit for data tracks. Start MSF is the
-                // track's start LBA in absolute MSF. Pre-emphasis and copy
-                // control bits are not modelled (no source in the TOC), so
-                // an audio track reports the plain audio control byte.
+                // CDCTL is the Q sub-channel control/ADR byte: ADR 1 in the
+                // high nibble plus the data-track bit for data tracks. Start
+                // MSF is the track start LBA in absolute MSF. Pre-emphasis and
+                // copy control bits are not modelled (no source in the TOC).
+                // The lead-out entry uses the last track's control bits.
+                //
+                // A request that is not an existing track (including 0, and a
+                // gap in non-contiguous track numbering) is answered with the
+                // two-byte tagged error `[opcode, status]`, ERROR set and
+                // READY clear. This matches the drive protocol observed in the
+                // reference; the real hardware response is not independently
+                // documented.
                 self.command_name = "READ_TOC".into();
-                let entry = media.toc().and_then(|toc| toc.tracks.first().cloned());
-                let mut response = [0x8C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                if let Some(track) = entry {
-                    let control = match track.kind {
-                        TrackKind::Data => 0x14,
-                        TrackKind::Audio => 0x10,
-                    };
-                    let start = lba_to_msf(track.start_lba);
-                    response = [
+                let requested = packet[2];
+                let toc = media.toc();
+                let control = |kind: TrackKind| match kind {
+                    TrackKind::Data => 0x14,
+                    TrackKind::Audio => 0x10,
+                };
+                let entry = toc.as_ref().and_then(|toc| {
+                    if requested == 0xAA {
+                        let last = toc.tracks.last()?;
+                        Some((0xAA, control(last.kind), lba_to_msf(toc.leadout_lba)))
+                    } else if requested > 0 && requested < 100 {
+                        // Red Book numbering is 1..=99.
+                        toc.tracks
+                            .iter()
+                            .find(|t| t.number == requested)
+                            .map(|t| (t.number, control(t.kind), lba_to_msf(t.start_lba)))
+                    } else {
+                        None
+                    }
+                });
+                match entry {
+                    Some((number, control, start)) => self.push_response(&[
                         0x8C,
                         0,
                         control,
-                        track.number,
+                        number,
                         0,
                         start[0],
                         start[1],
                         start[2],
                         0,
-                        0,
-                    ];
+                        self.drive_status(),
+                    ]),
+                    None => {
+                        let mut status = self.drive_status();
+                        status |= DRIVE_STATUS_ERROR;
+                        status &= !DRIVE_STATUS_READY;
+                        self.status |= STATUS_ERROR;
+                        self.push_response(&[0x8C, status]);
+                    }
                 }
-                response[response.len() - 1] = self.drive_status();
-                self.push_response(&response);
             }
             0x8D => {
                 // READ_SESSION_INFO.
@@ -1678,6 +1722,26 @@ mod tests {
     }
 
     #[test]
+    fn read_rejects_out_of_range_msf_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 5000));
+        let mut cd = Cdrom::new();
+        // Frames 75 would alias the next second; LBA 75 is inside the disc,
+        // so only the field check can reject it.
+        send(&mut cd, &mut media, [0x10, 0, 2, 75, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_STATUS_ERROR]);
+        assert_eq!(cd.pending_sectors, 0);
+        // Seconds 60 would alias the next minute; LBA 4350 is in range.
+        send(&mut cd, &mut media, [0x10, 0, 60, 0, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_STATUS_ERROR]);
+        assert_eq!(cd.pending_sectors, 0);
+        // The largest valid fields are accepted.
+        send(&mut cd, &mut media, [0x10, 0, 2, 74, 0, 0, 1]);
+        assert_eq!(drain_status(&mut cd), vec![0x10, RESPONSE_END]);
+        assert_eq!(cd.pending_sectors, 1);
+    }
+
+    #[test]
     fn msf_addresses_include_the_two_second_lead_in() {
         assert_eq!(msf_to_lba(0, 2, 0), 0);
         assert_eq!(msf_to_lba(0, 2, 1), 1);
@@ -1723,11 +1787,11 @@ mod tests {
     }
 
     #[test]
-    fn toc_response_is_the_first_track_entry() {
+    fn toc_response_is_the_requested_track_entry() {
         let dir = tempfile::tempdir().unwrap();
         let mut media = media(&iso_sized(dir.path(), 100));
         let mut cd = Cdrom::new();
-        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        send(&mut cd, &mut media, [0x8C, 0, 1, 0, 0, 0, 0]);
         // res0, CDCTL (ADR 1 | data track), track 1, res1, start MSF 00:02:00,
         // res2, status. The start MSF is track 1's LBA 0 + 150 frames.
         let response: Vec<u8> = (0..cd.queued_status())
@@ -1737,6 +1801,94 @@ mod tests {
             response,
             vec![0x8C, 0, 0x14, 1, 0, 0, 2, 0, 0, RESPONSE_END]
         );
+        // A track that is not on the disc gets an error status and no entry.
+        send(&mut cd, &mut media, [0x8C, 0, 2, 0, 0, 0, 0]);
+        let response: Vec<u8> = (0..cd.queued_status())
+            .map(|_| cd.read_status_byte() as u8)
+            .collect();
+        assert_eq!(response, vec![0x8C, RESPONSE_STATUS_ERROR]);
+    }
+
+    /// Multi-file CUE: a 20-sector data track followed by a 300-sector audio
+    /// file split into track 2 (150 sectors) and track 3 (150 sectors).
+    fn multi_track_cue(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::write(dir.join("data.bin"), vec![0u8; 2352 * 20]).unwrap();
+        std::fs::write(dir.join("audio.bin"), vec![0u8; 2352 * 300]).unwrap();
+        let cue = dir.join("multi.cue");
+        std::fs::write(
+            &cue,
+            "FILE \"data.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n             FILE \"audio.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n             \x20 TRACK 03 AUDIO\n    INDEX 01 00:02:00\n",
+        )
+        .unwrap();
+        cue
+    }
+
+    #[test]
+    fn multi_track_media_reports_every_track_and_the_leadout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&multi_track_cue(dir.path()));
+        let mut cd = Cdrom::new();
+        // Track starts: 1 at LBA 0, 2 at 20 (after the data file), 3 at 170
+        // (150 audio sectors later); lead-out 320. In absolute MSF (LBA+150):
+        // 00:02:00, 00:02:20, 00:04:20 and 00:06:20.
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            drain_status(&mut cd),
+            vec![0x8B, 0, 1, 3, 0, 6, 0x14, RESPONSE_END]
+        );
+        for (track, expected) in [
+            (1u8, vec![0x8C, 0, 0x14, 1, 0, 0, 2, 0, 0, RESPONSE_END]),
+            (2, vec![0x8C, 0, 0x10, 2, 0, 0, 2, 0x14, 0, RESPONSE_END]),
+            (3, vec![0x8C, 0, 0x10, 3, 0, 0, 4, 0x14, 0, RESPONSE_END]),
+            // 0xAA is the lead-out entry: last track control, lead-out MSF.
+            (
+                0xAA,
+                vec![0x8C, 0, 0x10, 0xAA, 0, 0, 6, 0x14, 0, RESPONSE_END],
+            ),
+        ] {
+            send(&mut cd, &mut media, [0x8C, 0, track, 0, 0, 0, 0]);
+            assert_eq!(drain_status(&mut cd), expected, "track {track:#04x}");
+        }
+        // No track 4 on this disc.
+        send(&mut cd, &mut media, [0x8C, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(drain_status(&mut cd), vec![0x8C, RESPONSE_STATUS_ERROR]);
+    }
+
+    #[test]
+    fn disc_change_replaces_the_reported_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = iso_sized(dir.path(), 20);
+        let second = iso_sized(dir.path(), 100);
+        let mut media = media(&first);
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            drain_status(&mut cd),
+            vec![0x8B, 0, 1, 1, 0, 2, 0x14, RESPONSE_END]
+        );
+        assert_eq!(cd.queued_status(), 0, "the response queue is drained");
+        assert_eq!(cd.disc_id.leadout_lba, 20);
+
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let ejected = drain_status(&mut cd);
+        assert_eq!(&ejected[..7], &[0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ejected[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0
+        );
+        assert_eq!(cd.disc_id, DiscId::default(), "old disc identity is gone");
+
+        media.open(&second).unwrap();
+        cd.notify_disc_change(true);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            drain_status(&mut cd),
+            vec![0x8B, 0, 1, 1, 0, 3, 25, RESPONSE_END],
+            "the new disc's 100-sector geometry is reported"
+        );
+        assert_eq!(cd.disc_id.leadout_lba, 100);
     }
 
     #[test]
@@ -1756,11 +1908,56 @@ mod tests {
         );
         send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
         let toc = drain_status(&mut cd);
-        assert_eq!(&toc[..9], &[0x8C, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(toc.len(), 2, "an error response has no TOC entry");
+        assert_eq!(toc[0], 0x8C);
+        assert_eq!(toc[1] & DRIVE_STATUS_ERROR, DRIVE_STATUS_ERROR);
+        assert_eq!(toc[1] & DRIVE_STATUS_READY, 0);
+        assert_eq!(toc[1] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP), 0);
+    }
+
+    #[test]
+    fn absolute_msf_boundaries_saturate_at_the_cd_limit() {
+        // MSF fields are one byte each; a CD address is at most 99:59:74
+        // (absolute frame 449999, LBA 449849). The conversion is the inverse
+        // of msf_to_lba inside that range and saturates outside it.
+        assert_eq!(lba_to_msf(0), [0, 2, 0]);
+        assert_eq!(lba_to_msf(74), [0, 2, 74]);
+        assert_eq!(lba_to_msf(75), [0, 3, 0]);
+        assert_eq!(lba_to_msf(449848), [99, 59, 73]);
+        assert_eq!(lba_to_msf(449849), [99, 59, 74]);
+        assert_eq!(lba_to_msf(449850), [99, 59, 74]);
+        assert_eq!(lba_to_msf(u32::MAX), [99, 59, 74]);
+        assert_eq!(msf_to_lba(99, 59, 74), 449849);
+    }
+
+    #[test]
+    fn drive_state_distinguishes_tray_open_from_disc_inserted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = iso(dir.path());
+        let mut media = media(&path);
+        let mut cd = Cdrom::new();
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let open = drain_status(&mut cd);
+        assert_eq!(&open[..7], &[0x8B, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
-            toc[9] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            open[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
             0,
-            "no TOC entry is reported"
+            "no disc while the tray is open"
+        );
+        assert_eq!(open[7] & DRIVE_STATUS_READY, DRIVE_STATUS_READY);
+        assert_eq!(open[7] & DRIVE_STATUS_ERROR, 0);
+
+        media.open(&path).unwrap();
+        cd.notify_disc_change(true);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let inserted = drain_status(&mut cd);
+        assert_eq!(&inserted[..7], &[0x8B, 0, 1, 1, 0, 2, 0x14]);
+        assert_eq!(
+            inserted[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP,
+            "disc present after insertion"
         );
     }
 

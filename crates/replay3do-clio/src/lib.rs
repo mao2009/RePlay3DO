@@ -314,6 +314,9 @@ impl Clio {
             REG_INT1_MASK_CLEAR => self.peek(REG_INT1_MASK),
             REG_TIMER_CONTROL0_CLEAR => self.reg(REG_TIMER_CONTROL0),
             REG_TIMER_CONTROL1_CLEAR => self.reg(REG_TIMER_CONTROL1),
+            // The reference mirrors the DMA clear register onto the enable
+            // register for reads (`opera_clio_peek`: 0x308 returns 0x304).
+            REG_DMA_CLEAR => self.reg(REG_DMA_ENABLE),
             REG_DSP_SEMAPHORE => self.dsp.arm_semaphore_read(),
             0x3800..=0x3BFF => {
                 let addr = ((offset - 0x3800) >> 1) as u16;
@@ -857,6 +860,11 @@ mod tests {
         c.poke(REG_DMA_ENABLE, 0x4000_0000);
         c.poke(REG_DMA_ENABLE, 0x0010_0000);
         assert_eq!(c.reg(REG_DMA_ENABLE), 0x4010_0000, "0x304 ORs on write");
+        assert_eq!(
+            c.peek(REG_DMA_CLEAR),
+            c.reg(REG_DMA_ENABLE),
+            "0x308 reads back as 0x304"
+        );
         c.poke(REG_DMA_CLEAR, 0x4000_0000);
         assert_eq!(c.reg(REG_DMA_ENABLE), 0x0010_0000, "0x308 clears bits");
     }
