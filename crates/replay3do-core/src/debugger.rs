@@ -1545,7 +1545,7 @@ impl Debugger {
             if header_fits {
                 let word = (0..4).fold(0u32, |acc, i| (acc << 8) | bus.peek8(candidate + i) as u32);
                 if word == replay3do_trace::AIF_MAGIC {
-                    self.register_aif(bus, base, cpu, frame, bios_crc32, media);
+                    self.register_aif(bus, base, end, cpu, frame, bios_crc32, media);
                 }
             }
             candidate = match candidate.checked_add(4) {
@@ -1561,6 +1561,7 @@ impl Debugger {
         &mut self,
         bus: &mut DeviceBus,
         base: u32,
+        limit_end: u32,
         cpu: &Arm60,
         frame: u64,
         bios_crc32: u32,
@@ -1586,6 +1587,13 @@ impl Debugger {
             return;
         };
         if image_end > DRAM_SIZE as u32 {
+            return;
+        }
+        // The declared image must fit in the DMA range that produced it.
+        // A one-sector staging copy in front of a multi-sector module would
+        // otherwise be registered as a complete module and emit a false
+        // module-entry event for an entry that belongs to the final copy.
+        if image_end > limit_end {
             return;
         }
         // The declared image size does not always cover the entry point
@@ -2786,6 +2794,22 @@ mod tests {
     fn scan(debugger: &mut Debugger, bus: &mut DeviceBus, address: u32, length: u32) {
         let cpu = cpu();
         debugger.scan_aif(bus, address, length, &cpu, 0, 0, &None);
+    }
+
+    #[test]
+    fn scan_aif_rejects_a_partial_staging_copy() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        write_aif(&mut bus, 0x1000, 0x400, 0x1040);
+        // The DMA delivered the header and only part of the declared image.
+        scan(&mut debugger, &mut bus, 0x1000, 0x200);
+        assert!(
+            debugger.modules.is_empty(),
+            "a partial staging copy is not a loaded module"
+        );
+        // The same header with the full image range is accepted.
+        scan(&mut debugger, &mut bus, 0x1000, 0x400);
+        assert_eq!(debugger.modules.len(), 1);
     }
 
     #[test]
