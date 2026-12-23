@@ -221,6 +221,41 @@ impl Clio {
         }
     }
 
+    /// Check the invariants a decoded save state must satisfy.
+    ///
+    /// `tick` normalises `hcnt` by subtracting `cycles_per_line` in a loop:
+    /// a crafted `hcnt` far above a small period would spin billions of
+    /// times before returning. After a normal tick both counters are always
+    /// inside their period, so out-of-range values are rejected.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.regs.len() != CLIO_REG_COUNT {
+            return Err(format!(
+                "regs has {} entries, expected {CLIO_REG_COUNT}",
+                self.regs.len()
+            ));
+        }
+        if self.cycles_per_line == 0 {
+            return Err("cycles_per_line is zero".into());
+        }
+        if self.lines_per_field == 0 {
+            return Err("lines_per_field is zero".into());
+        }
+        if self.hcnt >= self.cycles_per_line {
+            return Err(format!(
+                "hcnt {} is not below cycles_per_line {}",
+                self.hcnt, self.cycles_per_line
+            ));
+        }
+        if self.vcnt >= self.lines_per_field {
+            return Err(format!(
+                "vcnt {} is not below lines_per_field {}",
+                self.vcnt, self.lines_per_field
+            ));
+        }
+        self.dsp.validate_state().map_err(|e| format!("dsp: {e}"))?;
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.regs.fill(0);
         self.regs[(REG_CSTAT / 4) as usize] = CSTAT_PON;

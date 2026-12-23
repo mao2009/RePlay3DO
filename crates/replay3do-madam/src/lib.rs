@@ -501,6 +501,72 @@ impl Madam {
         self.regs[(REG_MSYSBITS / 4) as usize] = sysbits_for(dram_mb, vram_mb);
     }
 
+    /// Check the invariants a decoded save state must satisfy.
+    ///
+    /// The vector lengths must match the fixed hardware layout, and the
+    /// scalar fields feed index arithmetic in the VDL walker and renderer:
+    /// a zero or oversized width, a bitmap address that would overflow when
+    /// a scanline offset is added, or an out-of-range VDL pointer must not be
+    /// accepted from a crafted state.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.regs.len() != MADAM_REGISTER_COUNT {
+            return Err(format!(
+                "regs has {} entries, expected {MADAM_REGISTER_COUNT}",
+                self.regs.len()
+            ));
+        }
+        if self.plut.len() != PLUT_ENTRIES {
+            return Err(format!(
+                "plut has {} entries, expected {PLUT_ENTRIES}",
+                self.plut.len()
+            ));
+        }
+        if self.framebuffer.len() != MAX_WIDTH * MAX_HEIGHT {
+            return Err(format!(
+                "framebuffer has {} pixels, expected {}",
+                self.framebuffer.len(),
+                MAX_WIDTH * MAX_HEIGHT
+            ));
+        }
+        if self.display_width == 0 || self.display_width as usize > MAX_WIDTH {
+            return Err(format!(
+                "display_width {} is outside 1..={MAX_WIDTH}",
+                self.display_width
+            ));
+        }
+        // The VDL frame buffer is always 16 bpp (the CLUT only changes the
+        // colour interpretation).
+        if self.display_bpp != 2 {
+            return Err(format!("display_bpp {} is not 16 bpp", self.display_bpp));
+        }
+        if self.vdl.bitmap > u32::MAX - 4 * MAX_WIDTH as u32 {
+            return Err(format!(
+                "vdl.bitmap {:#010x} is out of range",
+                self.vdl.bitmap
+            ));
+        }
+        // VDL entries live in the 24-bit VRAM address space.
+        for (name, value) in [
+            ("vdl.next_entry", self.vdl.next_entry),
+            ("vdl.current_entry", self.vdl.current_entry),
+            ("display_base", self.display_base),
+        ] {
+            if value > 0x00FF_FFFF {
+                return Err(format!("{name} {value:#010x} is outside VRAM"));
+            }
+        }
+        if self.vdl.field_parity > 1 {
+            return Err(format!(
+                "vdl.field_parity {} is not a bit",
+                self.vdl.field_parity
+            ));
+        }
+        if self.frame_counter == u64::MAX {
+            return Err("frame_counter is saturated".into());
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         let id = self.regs[(REG_ID / 4) as usize];
         let msys = self.regs[(REG_MSYSBITS / 4) as usize];
@@ -730,7 +796,9 @@ impl Madam {
     /// the rest of the pair block (`width * 4 - 2`) when crossing to the next.
     fn fba_tick(bitmap: u32, width: u32) -> u32 {
         if bitmap & 2 != 0 {
-            bitmap.wrapping_add(width * 4 - 2)
+            // A VDL entry can encode a zero line width; `width * 4 - 2`
+            // would underflow and panic in a debug build.
+            bitmap.wrapping_add(width.saturating_mul(4).saturating_sub(2))
         } else {
             bitmap.wrapping_add(2)
         }
@@ -890,7 +958,7 @@ impl Madam {
         // Pairs of scanlines share 32-bit words, so consecutive pixels of one
         // line are one word (4 bytes) apart.
         for x in 0..w {
-            let p = Self::vram_read16(vram, bitmap + (x as u32) * 4);
+            let p = Self::vram_read16(vram, bitmap.wrapping_add((x as u32).wrapping_mul(4)));
             self.framebuffer[dst + x] = self.pixel_to_argb(p);
         }
     }

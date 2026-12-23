@@ -23,6 +23,17 @@ impl Default for Nvram {
 }
 
 impl Nvram {
+    /// Check the invariants a decoded save state must satisfy.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.data.len() != NVRAM_SIZE {
+            return Err(format!(
+                "data has {} bytes, expected {NVRAM_SIZE}",
+                self.data.len()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             data: vec![0; NVRAM_SIZE],

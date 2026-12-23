@@ -196,6 +196,27 @@ impl Arm60 {
         self.last_pc = 0;
     }
 
+    /// Check the invariants a decoded save state must satisfy.
+    ///
+    /// ARM60 has no Thumb state, so the program counter is always
+    /// word-aligned, and `mode` must agree with the mode bits of `cpsr`
+    /// (the banked-register selection uses `mode`, while exception entry
+    /// and CPSR reads use the register bits; a mismatch would silently
+    /// select the wrong bank).
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.r[15] & 0x3 != 0 {
+            return Err(format!("pc {:#010x} is not word-aligned", self.r[15]));
+        }
+        if self.mode.bits() != self.cpsr & 0x1F {
+            return Err(format!(
+                "mode {:?} does not match cpsr mode bits {:#04x}",
+                self.mode,
+                self.cpsr & 0x1F
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn pc(&self) -> u32 {
         self.r[15]

@@ -4,6 +4,7 @@
 //! and a format version. Media is stored as paths plus the selected index and
 //! is reopened on load; copyrighted disc data is never embedded in a state.
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use replay3do_clio::Clio;
@@ -117,6 +118,16 @@ impl SaveState {
                 rest.len()
             )));
         }
+        // R-01: the header version is not authoritative by itself. The
+        // payload carries its own version field, which a crafted or
+        // partially rewritten file can disagree with; a v3 payload would be
+        // interpreted with v4 field meanings.
+        if state.version != version {
+            return Err(StateError::Corrupt(format!(
+                "payload version {} does not match header version {version}",
+                state.version
+            )));
+        }
         state.validate()?;
         Ok(state)
     }
@@ -134,100 +145,106 @@ impl SaveState {
             }
         };
         check("ram", self.ram.len(), crate::bus::RAM_SIZE)?;
-        check("nvram", self.nvram.data.len(), crate::nvram::NVRAM_SIZE)?;
-        check(
-            "madam.regs",
-            self.madam.regs.len(),
-            replay3do_madam::MADAM_REGISTER_COUNT,
-        )?;
-        check(
-            "madam.plut",
-            self.madam.plut.len(),
-            replay3do_madam::PLUT_ENTRIES,
-        )?;
-        check(
-            "madam.framebuffer",
-            self.madam.framebuffer.len(),
-            replay3do_madam::MAX_WIDTH * replay3do_madam::MAX_HEIGHT,
-        )?;
-        check(
-            "clio.regs",
-            self.clio.regs.len(),
-            replay3do_clio::CLIO_REG_COUNT,
-        )?;
-        check(
-            "dsp.imem",
-            self.clio.dsp.imem.len(),
-            replay3do_dsp::IMEM_WORDS,
-        )?;
-        check(
-            "dsp.dmem",
-            self.clio.dsp.dmem.len(),
-            replay3do_dsp::DMEM_WORDS,
-        )?;
-        // Scalar fields feed unchecked arithmetic in the device models. A
-        // crafted state must not be able to underflow a line stride, index
-        // outside the frame buffer or overflow a counter.
-        if self.madam.display_width == 0
-            || self.madam.display_width as usize > replay3do_madam::MAX_WIDTH
-        {
-            return Err(StateError::Corrupt(format!(
-                "madam.display_width {} is outside 1..={}",
-                self.madam.display_width,
-                replay3do_madam::MAX_WIDTH
-            )));
-        }
-        if self.madam.vdl.bitmap > u32::MAX - 4 * replay3do_madam::MAX_WIDTH as u32 {
-            return Err(StateError::Corrupt(format!(
-                "madam.vdl.bitmap {:#010x} is out of range",
-                self.madam.vdl.bitmap
-            )));
-        }
-        if self.madam.frame_counter == u64::MAX {
-            return Err(StateError::Corrupt(
-                "madam.frame_counter is saturated".into(),
-            ));
-        }
+        self.nvram
+            .validate_state()
+            .map_err(|e| StateError::Corrupt(format!("nvram: {e}")))?;
+        self.cpu
+            .validate_state()
+            .map_err(|e| StateError::Corrupt(format!("cpu: {e}")))?;
+        // A saturated cycle counter would overflow on the next frame's
+        // increment (a debug-build panic).
         if self.cpu.cycles > u64::MAX - crate::machine::CYCLES_PER_FRAME {
             return Err(StateError::Corrupt(
                 "cpu.cycles is too close to u64::MAX".into(),
             ));
         }
-        // A zero scanline period would make the CLIO tick loop never
-        // terminate; a zero field length is equally meaningless.
-        if self.clio.cycles_per_line == 0 {
-            return Err(StateError::Corrupt("clio.cycles_per_line is zero".into()));
+        self.madam
+            .validate_state()
+            .map_err(|e| StateError::Corrupt(format!("madam: {e}")))?;
+        self.clio
+            .validate_state()
+            .map_err(|e| StateError::Corrupt(format!("clio: {e}")))?;
+        self.cdrom
+            .validate_state()
+            .map_err(|e| StateError::Corrupt(format!("cdrom: {e}")))?;
+        // References into the saved media list must resolve; the loader
+        // reopens these paths through the allowed root, so an out-of-range
+        // index would otherwise be reinterpreted or ignored.
+        if let Some(index) = self.media_index {
+            if index >= self.media_paths.len() {
+                return Err(StateError::Corrupt(format!(
+                    "media_index {index} is outside media_paths ({})",
+                    self.media_paths.len()
+                )));
+            }
         }
-        if self.clio.lines_per_field == 0 {
-            return Err(StateError::Corrupt("clio.lines_per_field is zero".into()));
+        if self.input_selected >= 2 {
+            return Err(StateError::Corrupt(format!(
+                "input_selected {} is outside 0..2",
+                self.input_selected
+            )));
+        }
+        // An unparsable policy is silently replaced with the default by the
+        // loader; reject it instead of changing behaviour on restore.
+        if replay3do_media::SwapPolicy::parse(&self.swap_policy).is_none() {
+            return Err(StateError::Corrupt(format!(
+                "unknown swap policy {:?}",
+                self.swap_policy
+            )));
         }
         Ok(())
     }
 }
 
-/// Write a state file atomically (temp file then rename).
+/// Write a state file atomically.
+///
+/// The temporary file is created exclusively in the destination directory
+/// with a random name (so concurrent saves cannot collide and a pre-existing
+/// symlink is never followed), fully written and synced, and only then
+/// renamed over the destination. On any error the guard removes the
+/// temporary file and the previous state is left untouched.
 pub fn write_state(path: &std::path::Path, state: &SaveState) -> Result<(), StateError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, state.encode())?;
-    std::fs::rename(tmp, path)?;
+    let dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".replay3do-state-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(&state.encode())?;
+    // Flush the payload before it becomes visible under the final name: a
+    // crash must leave either the complete old state or the complete new one.
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| StateError::Io(e.error))?;
+    // Persist the directory entry as well (no equivalent on Windows).
+    #[cfg(unix)]
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
     Ok(())
 }
 
 pub fn read_state(path: &std::path::Path) -> Result<SaveState, StateError> {
-    // Reject oversized files before loading them into memory.
-    let len = std::fs::metadata(path)?.len();
-    if len > MAX_STATE_BYTES + 9 {
+    // Read through one handle: the size check and the read then refer to the
+    // same file object, and the `take` limit keeps a file that grows after
+    // the check from being loaded without bound.
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let limit = MAX_STATE_BYTES + 9;
+    if len > limit {
         return Err(StateError::Corrupt(format!(
-            "state file is {len} bytes, limit is {}",
-            MAX_STATE_BYTES + 9
+            "state file is {len} bytes, limit is {limit}"
         )));
     }
-    let bytes = std::fs::read(path)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(StateError::Corrupt(format!(
+            "state file exceeds the {limit} byte limit while reading"
+        )));
+    }
     SaveState::decode(&bytes)
 }
 
@@ -357,5 +374,173 @@ mod tests {
 
         let err = SaveState::decode(&crafted).unwrap_err();
         assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+    }
+
+    fn rejected(state: &SaveState) -> bool {
+        matches!(
+            SaveState::decode(&state.encode()),
+            Err(StateError::Corrupt(_))
+        )
+    }
+
+    #[test]
+    fn payload_version_must_match_the_header() {
+        let mut state = sample_state();
+        assert_eq!(state.version, STATE_VERSION);
+        state.version = STATE_VERSION - 1;
+        let err = SaveState::decode(&state.encode()).unwrap_err();
+        assert!(err.to_string().contains("payload version"), "{err}");
+    }
+
+    #[test]
+    fn device_invariants_are_rejected() {
+        let base = sample_state();
+
+        let mut cpu_mode = base.clone();
+        cpu_mode.cpu.mode = replay3do_cpu::Mode::User;
+        assert!(rejected(&cpu_mode), "cpu.mode must agree with cpsr");
+
+        let mut cpu_pc = base.clone();
+        cpu_pc.cpu.r[15] = 2;
+        assert!(rejected(&cpu_pc), "pc must be word-aligned");
+
+        let mut madam_width = base.clone();
+        madam_width.madam.display_width = replay3do_madam::MAX_WIDTH as u32 + 1;
+        assert!(rejected(&madam_width));
+
+        let mut madam_vdl = base.clone();
+        madam_vdl.madam.vdl.next_entry = 0x0100_0000;
+        assert!(rejected(&madam_vdl), "VDL pointer must stay in VRAM");
+
+        let mut clio_hcnt = base.clone();
+        clio_hcnt.clio.hcnt = clio_hcnt.clio.cycles_per_line;
+        assert!(rejected(&clio_hcnt), "hcnt must be below the line period");
+
+        let mut clio_vcnt = base.clone();
+        clio_vcnt.clio.vcnt = clio_vcnt.clio.lines_per_field;
+        assert!(rejected(&clio_vcnt));
+
+        let mut dsp_phase = base.clone();
+        dsp_phase.clio.dsp.tick_accumulator = 125_000;
+        assert!(rejected(&dsp_phase), "tick phase must be reduced");
+
+        let mut dsp_pc = base.clone();
+        dsp_pc.clio.dsp.pc = u16::MAX;
+        assert!(rejected(&dsp_pc), "DSP pc must be in data memory");
+
+        let mut cd_pending = base.clone();
+        cd_pending.cdrom.pending_sectors = 256;
+        assert!(rejected(&cd_pending), "a packet carries one byte of count");
+
+        let mut cd_poll = base.clone();
+        cd_poll.cdrom.poll |= 0x40;
+        assert!(rejected(&cd_poll), "poll latch has only control bits");
+
+        let mut media_index = base.clone();
+        media_index.media_paths = vec![PathBuf::from("disc.cue")];
+        media_index.media_index = Some(1);
+        assert!(rejected(&media_index));
+
+        let mut input = base.clone();
+        input.input_selected = 2;
+        assert!(rejected(&input));
+
+        let mut policy = base;
+        policy.swap_policy = "sometimes".into();
+        assert!(rejected(&policy));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replaces_a_symlink_instead_of_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let link = dir.path().join("state.bin");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_state(&link, &sample_state()).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        read_state(&link).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writes_leave_one_complete_state_and_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.bin");
+        let base = sample_state();
+        let mut handles = Vec::new();
+        for i in 0..4u64 {
+            let path = path.clone();
+            let mut state = base.clone();
+            state.frames = i;
+            handles.push(std::thread::spawn(move || write_state(&path, &state)));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let restored = read_state(&path).unwrap();
+        assert!(restored.frames < 4);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "state.bin")
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn failed_write_keeps_the_old_state_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.bin");
+        write_state(&path, &sample_state()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Renaming over a directory fails after the temporary file exists.
+        let as_dir = dir.path().join("occupied");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(write_state(&as_dir, &sample_state()).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".replay3do-state-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn mutated_payloads_never_panic() {
+        let base = Machine::new(MachineConfig::default())
+            .unwrap()
+            .state_bytes();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..64 {
+            let mut bytes = base.clone();
+            for _ in 0..4 {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] ^= next() as u8;
+            }
+            // Must return an error or a validated state, never panic.
+            let _ = SaveState::decode(&bytes);
+        }
+        // Truncations at every prefix boundary near the header and payload.
+        for cut in [0, 1, 5, 8, 9, 10, base.len() / 2, base.len() - 1] {
+            let _ = SaveState::decode(&base[..cut]);
+        }
     }
 }

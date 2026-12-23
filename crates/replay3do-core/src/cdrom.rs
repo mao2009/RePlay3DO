@@ -155,11 +155,22 @@ pub const READ_ID_RESPONSE: [u8; 12] = [
 /// The controller is the bus itself, not a drive: Portfolio uses it to read
 /// the bus identity and poll state.
 pub const XBUS_CONTROLLER: u32 = 0x0F;
+/// Trailing status byte of the XBUS controller READ_ID response.
+///
+/// This is OBSERVED controller-persona data, not a hardware specification.
+/// Read in the drive status bit layout it is READY | SPIN_UP | DISC_IN |
+/// DOOR with DOUBLE_SPEED clear (`0xE1`), which is exactly the drive's boot
+/// status `0xE3` minus the double-speed bit. The controller is the bus
+/// interface and has no disc or tray of its own, so those bits must not be
+/// interpreted as drive state: the byte is a fixed identity value and this
+/// repository has no independent evidence for its bit meanings. Earlier
+/// documentation called it "READY only", which contradicted the value.
+pub const XBUS_CONTROLLER_STATUS: u8 = 0xE1;
+
 /// READ_ID response produced by the XBUS controller path: opcode, the same
 /// MEI manufacturer `0x0010` / CD-ROM device `0x0001` identity words as the
 /// drive, zero revision/flags/tag-table words, and the controller status
-/// `0xE1` (READY only; the drive-speed, spin-up, disc and door bits belong to
-/// the drive, not the controller).
+/// [`XBUS_CONTROLLER_STATUS`].
 pub const XBUS_CONTROLLER_READ_ID: [u8; 12] = [
     CMD_READ_ID,
     0x00,
@@ -172,7 +183,7 @@ pub const XBUS_CONTROLLER_READ_ID: [u8; 12] = [
     0x00,
     0x00,
     0x00,
-    0xE1,
+    XBUS_CONTROLLER_STATUS,
 ];
 
 pub const STATUS_DATA_AVAILABLE: u32 = 1 << 0;
@@ -310,6 +321,62 @@ impl Cdrom {
         }
     }
 
+    /// Check the invariants a decoded save state must satisfy.
+    ///
+    /// The FIFOs are bounded in normal operation: sector data is fetched one
+    /// 2048-byte sector at a time, tagged responses respect the response
+    /// capacity, and a READ packet carries at most 255 sectors. A crafted
+    /// state with a huge `pending_sectors` or FIFO would otherwise turn every
+    /// later access into unbounded work, and an out-of-range packet length
+    /// would desynchronise command assembly.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.out.len() > SECTOR_SIZE as usize {
+            return Err(format!(
+                "data FIFO has {} bytes, at most {SECTOR_SIZE} expected",
+                self.out.len()
+            ));
+        }
+        if self.response.len() > RESPONSE_FIFO_CAPACITY {
+            return Err(format!(
+                "response FIFO has {} bytes, capacity is {RESPONSE_FIFO_CAPACITY}",
+                self.response.len()
+            ));
+        }
+        if self.ctrl_status.len() > RESPONSE_FIFO_CAPACITY {
+            return Err(format!(
+                "controller FIFO has {} bytes, capacity is {RESPONSE_FIFO_CAPACITY}",
+                self.ctrl_status.len()
+            ));
+        }
+        if self.packet.len() >= PACKET_LEN {
+            return Err(format!(
+                "command packet holds {} bytes, at most {PACKET_LEN} expected",
+                self.packet.len()
+            ));
+        }
+        if self.ctrl_cmd_len > PACKET_LEN {
+            return Err(format!(
+                "controller packet length {} exceeds {PACKET_LEN}",
+                self.ctrl_cmd_len
+            ));
+        }
+        // A READ packet's sector count is one byte (and zero is normalised
+        // to one), so no legitimate transfer exceeds 255 sectors.
+        if self.pending_sectors > 255 {
+            return Err(format!(
+                "pending_sectors {} exceeds the one-byte packet field",
+                self.pending_sectors
+            ));
+        }
+        if self.poll & !(POLL_POWER_ON | 0x0F) != 0 {
+            return Err(format!("poll latch {:#04x} has undefined bits", self.poll));
+        }
+        if self.status & !0x1F != 0 {
+            return Err(format!("status {:#04x} has undefined bits", self.status));
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.status = 0;
         self.poll = 0x0F;
@@ -339,7 +406,10 @@ impl Cdrom {
     /// reset) clears the notification pair.
     pub fn notify_disc_change(&mut self, inserted: bool) {
         // A disc change invalidates any buffered response or in-flight
-        // sector transfer and any partially assembled packet.
+        // sector transfer and any partially assembled packet: those belong to
+        // the drive and describe the old disc. The XBUS controller state
+        // (`ctrl_*`) is bus-level hardware and is deliberately preserved, as
+        // is the shared poll latch (guest control bits).
         self.out.clear();
         self.response.clear();
         self.packet.clear();
@@ -387,7 +457,12 @@ impl Cdrom {
     /// assertions are re-evaluated every step and are deliberately not
     /// counted, which would otherwise inflate the counter per instruction.
     pub fn take_interrupt(&mut self) -> bool {
-        let status_ready = !self.response.is_empty() && !self.transfer_active();
+        // The controller path queues its READ_ID response in `ctrl_status`,
+        // not `response`. `poll_value` already reports it as POLL_RESPONSE;
+        // the interrupt line must see the same source or the guest would
+        // poll a condition that never becomes an FIQ.
+        let status_ready =
+            (!self.response.is_empty() || !self.ctrl_status.is_empty()) && !self.transfer_active();
         let data_ready = self.data_available();
         let media_changed = self.status & STATUS_MEDIA_CHANGED != 0;
         let level = (status_ready && self.poll & POLL_ENABLE_STATUS != 0)
@@ -546,10 +621,16 @@ impl Cdrom {
         }
         if self.ctrl_cmd_len == PACKET_LEN {
             // The controller only answers the identity query itself; every
-            // other packet is for a device and is dropped here.
+            // other packet is for a device and is dropped here. The response
+            // queue is bounded like the drive FIFO: an unbounded queue would
+            // be a guest-triggerable memory growth.
             if self.ctrl_cmd[0] == CMD_READ_ID {
-                self.ctrl_status.extend(XBUS_CONTROLLER_READ_ID);
-                self.ctrl_poldev |= POLL_RESPONSE;
+                if self.ctrl_status.len() + XBUS_CONTROLLER_READ_ID.len() > RESPONSE_FIFO_CAPACITY {
+                    self.stats.response_overflows += 1;
+                } else {
+                    self.ctrl_status.extend(XBUS_CONTROLLER_READ_ID);
+                    self.ctrl_poldev |= POLL_RESPONSE;
+                }
             }
             self.ctrl_cmd_len = 0;
         }
@@ -1448,6 +1529,88 @@ mod tests {
             assert_eq!(cd.read(0x580, &mut media), expected as u32);
         }
         assert_eq!(cd.read(0x540, &mut media), 0, "response drained");
+    }
+
+    #[test]
+    fn controller_status_is_the_observed_persona_not_ready_only() {
+        // 0xE1 is the drive boot persona 0xE3 with the double-speed bit clear.
+        // The controller has no disc or tray, so the bits are not drive state;
+        // this test pins the documented relationship instead of a bit claim.
+        let mut cd = Cdrom::new();
+        cd.disc_present = true;
+        cd.tray_open = false;
+        assert_eq!(cd.drive_status(), RESPONSE_END);
+        assert_eq!(
+            XBUS_CONTROLLER_STATUS,
+            cd.drive_status() & !DRIVE_STATUS_DOUBLE_SPEED
+        );
+    }
+
+    #[test]
+    fn controller_response_asserts_the_interrupt_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        cd.write(0x540, POLL_ENABLE_STATUS, &mut media);
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        // The poll register reports the controller response...
+        assert_eq!(cd.read(0x540, &mut media) & POLL_RESPONSE, POLL_RESPONSE);
+        // ...so the interrupt line must see it too.
+        assert!(cd.take_interrupt());
+    }
+
+    #[test]
+    fn controller_response_queue_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        for _ in 0..16 {
+            for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+                cd.write(0x580, byte as u32, &mut media);
+            }
+        }
+        let mut drained = 0;
+        while cd.read(0x540, &mut media) & POLL_RESPONSE != 0 {
+            cd.read(0x580, &mut media);
+            drained += 1;
+        }
+        // Whole responses only: two 12-byte responses fit in the 32-byte
+        // queue, the third is dropped rather than truncated.
+        assert_eq!(drained, 2 * XBUS_CONTROLLER_READ_ID.len());
+        assert!(cd.stats.response_overflows > 0);
+    }
+
+    #[test]
+    fn disc_change_preserves_controller_state_and_clears_drive_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        // Queue a drive response and a controller response.
+        cd.write(0x500, 0, &mut media);
+        send(&mut cd, &mut media, [0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cd.queued_status(), 4);
+        cd.write(0x500, XBUS_CONTROLLER, &mut media);
+        for byte in [CMD_READ_ID, 0, 0, 0, 0, 0, 0] {
+            cd.write(0x580, byte as u32, &mut media);
+        }
+        assert_eq!(cd.read(0x580, &mut media), CMD_READ_ID as u32);
+
+        cd.notify_disc_change(true);
+
+        // The controller is bus-level hardware: the disc change does not
+        // cancel its in-flight identity response.
+        assert_eq!(
+            cd.read(0x580, &mut media),
+            XBUS_CONTROLLER_READ_ID[1] as u32
+        );
+        // The drive's packet/response state belongs to the old disc.
+        cd.write(0x500, 0, &mut media);
+        assert_eq!(cd.queued_status(), 0);
+        assert!(cd.status & STATUS_MEDIA_CHANGED != 0);
     }
 
     #[test]

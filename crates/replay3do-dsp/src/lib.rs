@@ -166,6 +166,41 @@ impl Default for Dsp {
 }
 
 impl Dsp {
+    /// Check the invariants a decoded save state must satisfy.
+    ///
+    /// `tick` assumes the phase accumulator is already reduced; a crafted
+    /// value above one sample period would make the normalisation loop run
+    /// tens of thousands of times per call. The register-index fields are
+    /// masked on use, but keeping them inside the data-memory window avoids
+    /// silently aliasing a crafted value onto a different register.
+    pub fn validate_state(&self) -> Result<(), String> {
+        if self.imem.len() != IMEM_WORDS {
+            return Err(format!(
+                "imem has {} words, expected {IMEM_WORDS}",
+                self.imem.len()
+            ));
+        }
+        if self.dmem.len() != DMEM_WORDS {
+            return Err(format!(
+                "dmem has {} words, expected {DMEM_WORDS}",
+                self.dmem.len()
+            ));
+        }
+        if self.pc > DMEM_MASK {
+            return Err(format!("pc {:#06x} is outside the data memory", self.pc));
+        }
+        if self.tick_accumulator as u64 >= SAMPLE_PERIOD_TICKS_NUM {
+            return Err(format!(
+                "tick_accumulator {} is not below one sample period ({SAMPLE_PERIOD_TICKS_NUM})",
+                self.tick_accumulator
+            ));
+        }
+        // Register-index fields (`rbase`, `rmap`, `rbsr`) are masked on use
+        // and `op_mask` is a bit mask, not an address, so any u16 value is
+        // representable without breaking memory safety.
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             imem: vec![0; IMEM_WORDS],
