@@ -104,7 +104,11 @@ Local directory `/home/loach/r20-artifacts/` (not committed):
 ## Round 21 A integration evidence
 
 Regenerated at the integration head; the round 20 A artifact hashes above are
-not reused as round 21 results.
+not reused as round 21 results. The measurement commit is `640552a`. The
+reviewed HEAD `8bbd86e` and the review-fix commits after it change
+documentation and debugger bookkeeping only (SWI frame discard on session
+start and on save-state restore); guest execution and the recorded artifacts
+are unchanged by them.
 
 | Input | Identity |
 |---|---|

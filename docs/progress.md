@@ -1,6 +1,6 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 21 B)
+Updated: 2026-12-23 (round 21 A integration)
 
 ## Round 21 A results (all-lane integration, PARTIAL / CHECKPOINT)
 
@@ -18,7 +18,9 @@ not an official merge and no lane branch was modified.
 | CR20A-04 | B's bounded frame stack plus `swi_discarded` events and discard counters; no silent drop remains in the SWI path. |
 | CR20A-06/07 | A's tests are named for what they prove; the same-PC cross-task limit stays documented as `AMBIGUOUS`, not as general correctness. |
 | Operator / PrivServer | Not resolved. At the integration head the Operamath `OpenFolio` still blocks and returns `0xD13D1014`; the PrivServer item identity remains undecoded (KI-039). |
-| Tests | `cargo test --workspace`: 493 passed, 0 failed. |
+| Tests | `cargo test --workspace`: 494 passed, 0 failed. |
+| Review follow-up (R21A-01) | A save-state restore now discards open SWI frames like a reset (`discard_swi_frames`, shared by reset/restore/session start) with a regression test. |
+| Review follow-up (R21A-02) | The evidence manifest distinguishes the measurement commit from later documentation/debugger-bookkeeping commits. |
 | Game boot | Not reached; no title-screen claim. |
 
 ## Round 21 B results
@@ -97,10 +99,11 @@ Updated: 2026-12-23 (round 20 A)
 
 ## Current phase
 
-The in-disc 3DO OS boots through FileSystem startup, but the Operator cannot
-start the private folios (Operamath/graphics/audio) or the shell. The round-20
-work is on `mao2009/r20-a-privserver`, stacked on the round-19 B analysis
-platform (`2057d27`).
+The in-disc 3DO OS boots through FileSystem startup (M01-M05), but the Operator
+cannot start the private folios (Operamath/graphics/audio) or the shell. The
+current integration work is on `mao2009/r21-a-integrated-boot` (lanes A/B/C/D);
+`mao2009/r20-a-privserver` holds the round-20 A evidence. No title screen is
+reached.
 
 ## Round 20 A results (PrivServer / game boot, PARTIAL / CHECKPOINT)
 

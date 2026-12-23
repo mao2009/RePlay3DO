@@ -1011,6 +1011,13 @@ impl Machine {
         let media_label = self.bus.media.current_label();
         let bios_crc32 = self.bios.crc32;
         let frame = self.frames;
+        self.debugger.discard_swi_frames(
+            "state restore",
+            &self.cpu,
+            frame,
+            bios_crc32,
+            &media_label,
+        );
         self.debugger.clear_modules_with_reason(
             "state restore",
             &self.cpu,
