@@ -2,6 +2,14 @@
 
 Updated: 2026-12-23 (round 21 C integration)
 
+## Current phase
+
+Round 21 C integrated validation (`mao2009/r21-c-integrated-validation`, PR
+#13): the Boot ROM loads the in-disc 3DO OS and FileSystem starts, but the
+Operator cannot open the Operamath/graphics/audio folios and no shell task is
+created. The next blocker is the kernel wait behind SWI `0x10025`. No game boot
+is claimed; status is `PARTIAL / CHECKPOINT` (condition D).
+
 ## Round 21 C integrated validation (in progress)
 
 Branch `mao2009/r21-c-integrated-validation`, start `8fd6bde`. Integrated
