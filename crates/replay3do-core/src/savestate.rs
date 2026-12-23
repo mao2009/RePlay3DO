@@ -166,6 +166,9 @@ impl SaveState {
         };
         counter("cpu.cycles", self.cpu.cycles)?;
         counter("frames", self.frames)?;
+        // Also checked by Madam::validate_state; kept here so every runtime
+        // counter uses the same margin rule.
+        counter("madam.frame_counter", self.madam.frame_counter)?;
         for (name, value) in [
             ("cpu.stats.instructions", self.cpu.stats.instructions),
             ("cpu.stats.undefined", self.cpu.stats.undefined),

@@ -23,7 +23,7 @@ merge: 368 tests pass.
 | DMA evidence | A DMA target buffer was matched byte-for-byte against the disc image (LBA 306 user data at RAM `0x36500`), so the transfers move real sector data, not just a counter. |
 | 5DO reference | 5DO 1.27.0 with the same oss BIOS and disc reaches the game: single READ_ID, mode set, then continuous READs. Its command trace was used as the reference for the XBUS and framing fixes. |
 | license-analyzer-rs | v0.1.0 (`df9dc1b`) integrated as a development tool (see `docs/license-audit.md` 16.8). 7 MERGE_BLOCKER findings, all LIC024 on first-party crates without a license field (Owner decision); no third-party license finding. |
-| Tests | `cargo test --workspace`: 380 passed, 0 failed (368 baseline + 12 new). |
+| Tests | `cargo test --workspace`: 381 passed, 0 failed (368 baseline + 13 new). |
 
 Environment limits: no original 3DO BIOS is available on this host, so the
 pure-BIOS configurations (A/C) could not be run; the comparison uses

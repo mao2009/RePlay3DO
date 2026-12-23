@@ -368,14 +368,14 @@ impl Cdrom {
                 self.ctrl_cmd_len
             ));
         }
-        // A READ packet's sector count is one byte (and zero is normalised
-        // to one), so no legitimate transfer exceeds 255 sectors.
         if self.disc_changed != (self.status & STATUS_MEDIA_CHANGED != 0) {
             return Err(format!(
                 "disc_changed {} disagrees with status {:#04x}",
                 self.disc_changed, self.status
             ));
         }
+        // A READ packet's sector count is one byte (and zero is normalised
+        // to one), so no legitimate transfer exceeds 255 sectors.
         if self.pending_sectors > 255 {
             return Err(format!(
                 "pending_sectors {} exceeds the one-byte packet field",
@@ -1690,6 +1690,7 @@ mod tests {
             cd.write(0x580, byte as u32, &mut media);
         }
         assert_eq!(cd.read(0x540, &mut media), POLL_RESPONSE);
+        assert!(cd.has_status(), "controller bytes are status bytes");
         for expected in XBUS_CONTROLLER_READ_ID {
             assert_eq!(cd.read(0x580, &mut media), expected as u32);
         }
