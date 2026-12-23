@@ -7,9 +7,11 @@ use replay3do_media::{DiscToc, MediaManager, ResetAction, SwapPolicy, SwapReport
 use serde::Serialize;
 
 use crate::bios::BiosImage;
-use crate::bus::{DeviceBus, ResetKind, RAM_SIZE};
+use crate::bus::{DeviceBus, ResetKind, DRAM_SIZE, RAM_SIZE};
+use crate::debugger::{memory_map, BreakCondition, Debugger, MemoryRegion, WatchAccess};
 use crate::nvram::Nvram;
 use crate::savestate::{read_state, write_state, SaveState, StateError};
+use replay3do_trace::{AifHeader, TraceEvent, TraceFilter};
 
 /// ARM60 clock in the NTSC 3DO (25 MHz master / 2).
 pub const ARM_CLOCK_HZ: u64 = 12_500_000;
@@ -130,6 +132,8 @@ pub struct Machine {
     /// Every distinct PC executed (bounded by the address space).
     pub pc_set: std::collections::BTreeSet<u32>,
     pub pc_set_enabled: bool,
+    /// Structured tracing, breakpoints and watchpoints (observation only).
+    pub debugger: Debugger,
     last_frame_cycles: u64,
 }
 
@@ -163,8 +167,13 @@ impl Machine {
             pc_trace_limit: 0,
             pc_set: std::collections::BTreeSet::new(),
             pc_set_enabled: false,
+            debugger: Debugger::new(),
             last_frame_cycles: 0,
         };
+        // A small CPU event log lets the debugger see exceptions and mode
+        // changes even when structured tracing is off (it is drained every
+        // step). Standalone CPU users keep it disabled by default.
+        machine.cpu.enable_event_log(64);
         machine.log(format!("RePlay3DO {}", env!("CARGO_PKG_VERSION")));
         machine.log(machine.bios.describe());
         if machine.bus.media.has_disc() {
@@ -193,6 +202,171 @@ impl Machine {
     pub fn enable_pc_set(&mut self) {
         self.pc_set.clear();
         self.pc_set_enabled = true;
+    }
+
+    // ---- debugger ------------------------------------------------------
+
+    /// Start bounded structured event tracing.
+    ///
+    /// The per-step bus log is sized for one instruction's accesses; the
+    /// event ring itself is bounded by `limit` (see [`crate::debugger`]).
+    pub fn start_event_trace(&mut self, limit: usize, filter: TraceFilter) {
+        self.debugger.start_event_trace(limit, filter);
+        self.debugger.set_auto_module_detect(true);
+        self.bus.enable_step_events(4096);
+    }
+
+    /// Start structured tracing with the default filter.
+    pub fn enable_event_trace(&mut self, limit: usize) {
+        self.start_event_trace(limit, TraceFilter::default());
+    }
+
+    pub fn stop_event_trace(&mut self) {
+        self.debugger.stop_event_trace();
+        self.bus.enable_step_events(0);
+    }
+
+    pub fn start_instruction_trace(&mut self, limit: usize) {
+        self.debugger.start_instruction_trace(limit);
+    }
+
+    pub fn stop_instruction_trace(&mut self) {
+        self.debugger.stop_instruction_trace();
+    }
+
+    /// Canonical text of the retained instruction trace (one line each).
+    pub fn instruction_trace_text(&self) -> String {
+        let mut text = String::new();
+        for record in &self.debugger.instruction_trace {
+            text.push_str(&record.to_canonical());
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Rich JSONL for every retained structured event.
+    pub fn trace_jsonl(&self) -> String {
+        let mut text = String::new();
+        for event in self.debugger.trace.iter() {
+            text.push_str(&event.to_json());
+            text.push('\n');
+        }
+        text
+    }
+
+    pub fn trace_counts(&self) -> std::collections::BTreeMap<String, u64> {
+        self.debugger.trace.counts()
+    }
+
+    pub fn query_events(
+        &self,
+        filter: &TraceFilter,
+        limit: usize,
+        after_sequence: Option<u64>,
+    ) -> Vec<&TraceEvent> {
+        self.debugger.query_events(filter, limit, after_sequence)
+    }
+
+    pub fn set_breakpoint(&mut self, address: u32, condition: Option<BreakCondition>) -> usize {
+        self.debugger.add_breakpoint(address, condition)
+    }
+
+    pub fn clear_breakpoints(&mut self) {
+        self.debugger.clear_breakpoints();
+    }
+
+    pub fn set_watchpoint(
+        &mut self,
+        address: u32,
+        end_address: u32,
+        access: WatchAccess,
+        value: Option<u32>,
+    ) -> usize {
+        self.debugger
+            .add_watchpoint(address, end_address, access, value)
+    }
+
+    pub fn clear_watchpoints(&mut self) {
+        self.debugger.clear_watchpoints();
+    }
+
+    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> usize {
+        self.debugger.add_value_watch(value, registers, memory)
+    }
+
+    /// Run exactly `count` instructions, stopping on the last one even if a
+    /// breakpoint is at the current PC.
+    pub fn debugger_step(&mut self, count: u64) {
+        self.debugger.set_steps(count);
+        self.resume();
+    }
+
+    pub fn stop_reason(&self) -> Option<&crate::debugger::StopReason> {
+        self.debugger.stop_reason.as_ref()
+    }
+
+    pub fn clear_stop(&mut self) {
+        self.debugger.clear_stop();
+    }
+
+    /// Register a module region for entry detection.
+    pub fn add_module(&mut self, base: u32, size: u32, entry: u32, name: Option<String>) {
+        self.debugger
+            .add_module(base, size, entry, name, "registered");
+    }
+
+    /// Scan DRAM for AIF headers and register the modules found.
+    ///
+    /// This reads RAM directly (no device access) and is meant to be called at
+    /// a stop point, not every frame.
+    pub fn scan_modules(&mut self) -> usize {
+        let ram = &self.bus.ram[..DRAM_SIZE];
+        let mut found = Vec::new();
+        let mut base = 0usize;
+        while base + 0x100 <= ram.len() {
+            let magic = u32::from_be_bytes(ram[base + 0x10..base + 0x14].try_into().unwrap());
+            if magic == replay3do_trace::AIF_MAGIC {
+                if let Some(header) = AifHeader::parse(base as u32, &ram[base..base + 0x100]) {
+                    if header.image_size > 0
+                        && (base as u32).saturating_add(header.image_size) <= RAM_SIZE as u32
+                    {
+                        found.push(header);
+                    }
+                }
+            }
+            base += 4;
+        }
+        let count = found.len();
+        for header in found {
+            self.debugger.add_module(
+                header.base,
+                header.image_size,
+                header.entry,
+                header.name,
+                "aif_scan",
+            );
+        }
+        count
+    }
+
+    /// Disassemble guest memory without changing device state.
+    pub fn disassemble(&mut self, address: u32, count: usize) -> Vec<String> {
+        self.debugger.disassemble(&mut self.bus, address, count)
+    }
+
+    /// Banked r13/r14/SPSR per mode plus the FIQ r8-r12 bank.
+    pub fn banked_registers(&self) -> Vec<(String, u32)> {
+        self.cpu.banked_registers()
+    }
+
+    pub fn memory_map(&self) -> Vec<MemoryRegion> {
+        memory_map()
+    }
+
+    /// Update an instruction trace PC filter while running, without
+    /// reallocating the ring.
+    pub fn set_trace_filter(&mut self, filter: TraceFilter) {
+        self.debugger.trace.set_filter(filter);
     }
 
     pub fn log(&mut self, message: String) {
@@ -264,6 +438,60 @@ impl Machine {
         self.bus.media.toc()
     }
 
+    /// Execute one instruction with the debugger hooks.
+    ///
+    /// Returns `None` when a breakpoint/watchpoint stopped the machine before
+    /// the instruction ran. The caller decides whether to end the frame.
+    fn step_hooked(&mut self, media: &Option<String>) -> Option<StepResult> {
+        let pc_before = self.cpu.pc();
+        // Trace addresses use the physical ROM address while the boot overlay
+        // maps the BIOS at 0, so traces line up with reference emulators that
+        // report the ROM view. Breakpoints and memory access still use the
+        // logical address the CPU sees.
+        let trace_pc = if self.bus.rom_overlay && pc_before < crate::bus::ROM_BASE {
+            pc_before + crate::bus::ROM_BASE
+        } else {
+            pc_before
+        };
+        let cpsr_before = self.cpu.cpsr;
+        let registers_before = if self.debugger.instruction_trace_enabled {
+            self.cpu.r
+        } else {
+            [0u32; 16]
+        };
+        if self.debugger.event_trace_enabled() {
+            self.bus.clear_step_events();
+        }
+        self.debugger.before_step(
+            &self.cpu,
+            &mut self.bus,
+            self.frames,
+            self.bios.crc32,
+            media,
+        );
+        if self.debugger.stop_requested() {
+            self.paused = true;
+            return None;
+        }
+        let result = self.cpu.step(&mut self.bus);
+        let insn = self.cpu.last_insn;
+        self.debugger.after_step(
+            &mut self.cpu,
+            &mut self.bus,
+            self.frames,
+            self.bios.crc32,
+            media,
+            trace_pc,
+            cpsr_before,
+            registers_before,
+            insn,
+        );
+        if self.debugger.stop_requested() {
+            self.paused = true;
+        }
+        Some(result)
+    }
+
     pub fn run_frame(&mut self) -> Result<FrameResult, MachineError> {
         if self.paused || !self.running {
             return Ok(FrameResult {
@@ -275,6 +503,12 @@ impl Machine {
         let start = self.cpu.cycles;
         let mut target = start + CYCLES_PER_FRAME;
         let mut executed = 0u64;
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
+        let mut stopped = false;
         while self.cpu.cycles < target {
             if let Some(kind) = self.bus.reset_request.take() {
                 self.log(format!("reset requested by CLIO ({kind:?})"));
@@ -293,14 +527,32 @@ impl Machine {
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
-            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+            match self.step_hooked(&media) {
+                None => {
+                    stopped = true;
+                    break;
+                }
+                Some(StepResult::Halted) => break,
+                Some(StepResult::Executed) => executed += 1,
+            }
+            if self.debugger.stop_requested() {
+                stopped = true;
                 break;
             }
-            executed += 1;
             if executed >= MAX_INSTRUCTIONS_PER_FRAME {
                 self.log("frame instruction limit reached".to_string());
                 break;
             }
+        }
+        if stopped {
+            let cycles = self.cpu.cycles.saturating_sub(start);
+            self.last_frame_cycles = cycles;
+            return Ok(FrameResult {
+                frame: self.frames,
+                cycles,
+                instructions: executed,
+                paused: true,
+            });
         }
         self.end_frame();
         let cycles = self.cpu.cycles.saturating_sub(start);
@@ -354,6 +606,11 @@ impl Machine {
     pub fn run_cycles(&mut self, cycles: u64) -> u64 {
         let target = self.cpu.cycles + cycles;
         let mut executed = 0;
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
         while self.cpu.cycles < target {
             if let Some(_kind) = self.bus.reset_request.take() {
                 self.reset();
@@ -371,10 +628,13 @@ impl Machine {
             }
             self.bus.current_pc = self.cpu.pc();
             self.update_interrupt_lines();
-            if self.cpu.step(&mut self.bus) == StepResult::Halted {
+            match self.step_hooked(&media) {
+                None | Some(StepResult::Halted) => break,
+                Some(StepResult::Executed) => executed += 1,
+            }
+            if self.debugger.stop_requested() {
                 break;
             }
-            executed += 1;
         }
         executed
     }
@@ -382,8 +642,15 @@ impl Machine {
     pub fn step_instruction(&mut self) -> u64 {
         self.bus.current_pc = self.cpu.pc();
         self.update_interrupt_lines();
-        self.cpu.step(&mut self.bus);
-        1
+        let media = if self.debugger.event_trace_enabled() {
+            self.current_disc()
+        } else {
+            None
+        };
+        match self.step_hooked(&media) {
+            Some(StepResult::Executed) => 1,
+            _ => 0,
+        }
     }
 
     pub fn pause(&mut self) {
@@ -655,6 +922,67 @@ mod tests {
             m.load_state_bytes(&state.encode()),
             Err(MachineError::Media(_))
         ));
+    }
+
+    #[test]
+    fn breakpoint_pauses_before_executing() {
+        let mut m = machine();
+        m.set_breakpoint(0, None);
+        let result = m.run_frame().unwrap();
+        assert!(result.paused);
+        assert_eq!(m.cpu.stats.instructions, 0);
+    }
+
+    #[test]
+    fn step_executes_exactly_the_requested_instructions() {
+        let mut m = machine();
+        m.debugger_step(3);
+        m.run_cycles(10_000);
+        assert_eq!(m.cpu.stats.instructions, 3);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::StepLimit)
+        );
+    }
+
+    #[test]
+    fn instruction_trace_is_bounded() {
+        let mut m = machine();
+        m.start_instruction_trace(5);
+        m.run_cycles(1000);
+        assert_eq!(m.debugger.instruction_trace.len(), 5);
+        assert!(m.instruction_trace_text().lines().count() == 5);
+    }
+
+    #[test]
+    fn tracing_and_watchpoints_do_not_change_guest_state() {
+        let mut traced = machine();
+        let mut plain = machine();
+        traced.enable_event_trace(1000);
+        traced.start_instruction_trace(1000);
+        traced.set_watchpoint(0x100, 0x200, crate::debugger::WatchAccess::ReadWrite, None);
+        for _ in 0..2 {
+            traced.run_frame().unwrap();
+            plain.run_frame().unwrap();
+        }
+        assert_eq!(traced.cpu.r, plain.cpu.r);
+        assert_eq!(traced.cpu.cycles, plain.cpu.cycles);
+        assert_eq!(traced.cpu.stats.instructions, plain.cpu.stats.instructions);
+        assert_eq!(traced.bus.ram, plain.bus.ram);
+    }
+
+    #[test]
+    fn mmio_accesses_become_structured_events() {
+        let mut m = machine();
+        m.enable_event_trace(100);
+        // One MMIO word read through the bus interface.
+        use replay3do_cpu::Bus;
+        m.bus.current_pc = 0x1234;
+        m.bus.clear_step_events();
+        let _ = m.bus.read32(crate::bus::CLIO_BASE);
+        let events = m.bus.take_step_events();
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

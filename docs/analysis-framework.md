@@ -103,3 +103,17 @@ need the trait.
 No shared crate was extracted, no new repository was created and no MCP tool
 was added this round. The ad-hoc comparison scripts are kept in the development
 record only; extracting them is a candidate for a later round.
+
+
+## Round 19 B implementation
+
+The ad-hoc pieces listed above are now a crate: `replay3do-trace` provides the
+machine-neutral event model, bounded buffers, instruction normalization
+(including the 5DO dialect), ARMv3 disassembly, AIF parsing, streaming
+first-divergence comparison, and a BiosDevKit Trace Event v1 projection.
+`replay3do-core::debugger` binds it to the machine (CPU event log, bus access
+log, breakpoints, watchpoints, value watches, module entry detection).
+
+See `docs/debugging.md` for the CLI workflow and `docs/trace-api.md` for the
+schema and MCP tools. The machine-specific parts stay in core; every other
+piece can be lifted into another OSS emulator unchanged.

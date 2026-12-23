@@ -2,6 +2,32 @@
 
 All notable changes to RePlay3DO are documented here.
 
+## [Unreleased] - Round 19 B
+
+### Added
+
+* `replay3do-trace`, a reusable analysis crate: rich trace event model,
+  bounded ring buffers and filters, instruction-trace normalization for 5DO
+  and RePlay3DO, ARMv3 disassembler, AIF header parser, streaming differential
+  comparison and the BiosDevKit Trace Event v1 projection.
+* CPU event log for exception entry/return, SWI numbers and mode changes
+  (bounded, off by default for standalone CPU users).
+* Machine debugger: structured event tracing (SWI call/return pairing,
+  IRQ/FIQ with CLIO cause, MMIO, DMA, CD commands, module load/entry), PC
+  breakpoints with conditions, memory watchpoints, value watches, bounded
+  stepping, banked register view, memory map and exception stops.
+* CLI: `trace`, `trace-diff`, `disasm`, `aif` commands and extended `debug`
+  options.
+* MCP: `debugger_*` tools for pause/resume/step, breakpoints, watchpoints,
+  registers, memory map, disassembly, trace start/stop/query and event
+  retrieval.
+* `docs/debugging.md` and `docs/trace-api.md`.
+
+### Fixed
+
+* `run_frames` over MCP stops when the debugger pauses the machine instead of
+  counting frames that never executed.
+
 ## [Unreleased] - Round 17
 
 ### Fixed

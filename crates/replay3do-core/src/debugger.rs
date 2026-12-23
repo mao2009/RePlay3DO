@@ -1,0 +1,1161 @@
+//! Debugger: structured event tracing, breakpoints, watchpoints and stepping.
+//!
+//! The debugger is an observation layer. It never writes guest memory or CPU
+//! state: breakpoints and watchpoints only read, and tracing only records what
+//! the machine already did. Memory writes require `MachineConfig::debug` and go
+//! through [`crate::Machine::write_memory`], not through this module.
+//!
+//! Every buffer is bounded (event ring, instruction ring, per-step bus log) and
+//! every option is off by default, so normal emulation pays no allocation cost.
+
+use std::collections::VecDeque;
+
+use replay3do_cpu::{Arm60, CpuEventKind, ExceptionKind, Mode};
+use replay3do_trace::{
+    AifHeader, EventKind, InstructionRecord, TraceBuffer, TraceEvent, TraceFilter,
+};
+use serde::Serialize;
+
+use crate::bus::{BusEvent, DeviceBus};
+
+/// Default number of retained structured events.
+pub const DEFAULT_EVENT_LIMIT: usize = 65_536;
+/// Hard cap on retained structured events.
+pub const MAX_EVENT_LIMIT: usize = 1_000_000;
+/// Default number of retained instruction records.
+pub const DEFAULT_INSTRUCTION_LIMIT: usize = 262_144;
+/// Hard cap on retained instruction records.
+pub const MAX_INSTRUCTION_LIMIT: usize = 4_000_000;
+/// Hard cap on a single step budget.
+pub const MAX_STEP_BUDGET: u64 = 1_000_000;
+/// Maximum instructions returned by one disassembly call.
+pub const MAX_DISASSEMBLY: usize = 256;
+/// Maximum bytes read for one AIF header.
+const AIF_HEADER_WINDOW: u32 = 0x100;
+
+/// Optional condition attached to a breakpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BreakCondition {
+    RegisterEquals { register: u8, value: u32 },
+    MemoryEquals { address: u32, value: u32 },
+    ModeIs { mode: String },
+}
+
+/// A PC breakpoint.
+#[derive(Debug, Clone, Serialize)]
+pub struct Breakpoint {
+    pub address: u32,
+    pub condition: Option<BreakCondition>,
+    pub enabled: bool,
+    pub hits: u64,
+}
+
+/// Direction of a memory watchpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl WatchAccess {
+    pub fn matches(self, op: u8) -> bool {
+        match self {
+            Self::Read => op == 0,
+            Self::Write => op == 1,
+            Self::ReadWrite => true,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
+/// A memory range watchpoint, optionally filtered by value.
+#[derive(Debug, Clone, Serialize)]
+pub struct Watchpoint {
+    pub address: u32,
+    pub end_address: u32,
+    pub access: WatchAccess,
+    pub value: Option<u32>,
+    pub enabled: bool,
+    pub hits: u64,
+}
+
+/// Watch for one value in registers or in memory writes.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValueWatch {
+    pub value: u32,
+    pub registers: bool,
+    pub memory: bool,
+    pub hits: u64,
+}
+
+/// A known executable module region (typically an AIF image).
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleRegion {
+    pub base: u32,
+    pub size: u32,
+    pub entry: u32,
+    pub name: Option<String>,
+    pub source: String,
+}
+
+/// Why the machine stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StopReason {
+    Breakpoint {
+        address: u32,
+    },
+    Watchpoint {
+        address: u32,
+        value: u32,
+        access: String,
+    },
+    Exception {
+        exception: String,
+    },
+    StepLimit,
+    ValueWatch {
+        value: u32,
+        location: String,
+    },
+}
+
+/// One memory-mapped region of the 3DO address space.
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryRegion {
+    pub name: &'static str,
+    pub start: u32,
+    pub end: u32,
+    pub description: &'static str,
+}
+
+/// The static 3DO memory map as modelled by RePlay3DO.
+pub fn memory_map() -> Vec<MemoryRegion> {
+    vec![
+        MemoryRegion {
+            name: "dram",
+            start: 0x0000_0000,
+            end: 0x001F_FFFF,
+            description: "2 MiB DRAM (also the BIOS overlay window until the first DRAM write)",
+        },
+        MemoryRegion {
+            name: "vram",
+            start: 0x0020_0000,
+            end: 0x002F_FFFF,
+            description: "1 MiB VRAM",
+        },
+        MemoryRegion {
+            name: "bios",
+            start: 0x0300_0000,
+            end: 0x030F_FFFF,
+            description: "1 MiB BIOS ROM",
+        },
+        MemoryRegion {
+            name: "nvram",
+            start: 0x0314_0000,
+            end: 0x0317_FFFF,
+            description: "32 KiB NVRAM window",
+        },
+        MemoryRegion {
+            name: "diag",
+            start: 0x0318_0000,
+            end: 0x0318_0003,
+            description: "Kernel diagnostic port",
+        },
+        MemoryRegion {
+            name: "sport",
+            start: 0x0320_0000,
+            end: 0x032F_FFFF,
+            description: "Controller ports",
+        },
+        MemoryRegion {
+            name: "madam",
+            start: 0x0330_0000,
+            end: 0x0330_07FF,
+            description: "MADAM registers",
+        },
+        MemoryRegion {
+            name: "clio",
+            start: 0x0340_0000,
+            end: 0x0340_FFFF,
+            description: "CLIO registers, timers and DSP window",
+        },
+        MemoryRegion {
+            name: "xbus",
+            start: 0x0340_0500,
+            end: 0x0340_05FF,
+            description: "XBUS CD-ROM and controller window",
+        },
+        MemoryRegion {
+            name: "anvil",
+            start: 0x0600_0000,
+            end: 0x060F_FFFF,
+            description: "ANVIL ROM alias",
+        },
+    ]
+}
+
+struct SwiFrame {
+    number: u32,
+}
+
+/// Debugger state owned by [`crate::Machine`].
+pub struct Debugger {
+    pub trace: TraceBuffer,
+    pub instruction_trace: VecDeque<InstructionRecord>,
+    pub instruction_limit: usize,
+    pub instruction_trace_enabled: bool,
+    pub breakpoints: Vec<Breakpoint>,
+    pub watchpoints: Vec<Watchpoint>,
+    pub value_watches: Vec<ValueWatch>,
+    pub modules: Vec<ModuleRegion>,
+    /// Stop when an exception is delivered.
+    pub stop_on_exception: bool,
+    /// Detect AIF headers in DMA targets and register them as modules.
+    pub auto_module_detect: bool,
+    pub stop_reason: Option<StopReason>,
+    /// Remaining instructions for a step request. `Some(0)` means "stop now".
+    pub steps_remaining: Option<u64>,
+    sequence: u64,
+    pub events_emitted: u64,
+    pub events_dropped: u64,
+    /// Optional cap on emitted events; tracing then stops silently recording
+    /// but keeps counting drops.
+    pub event_budget: Option<u64>,
+    swi_stack: Vec<SwiFrame>,
+    current_module: Option<usize>,
+}
+
+impl Default for Debugger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Debugger {
+    pub fn new() -> Self {
+        Self {
+            trace: TraceBuffer::disabled(),
+            instruction_trace: VecDeque::new(),
+            instruction_limit: DEFAULT_INSTRUCTION_LIMIT,
+            instruction_trace_enabled: false,
+            breakpoints: Vec::new(),
+            watchpoints: Vec::new(),
+            value_watches: Vec::new(),
+            modules: Vec::new(),
+            stop_on_exception: false,
+            auto_module_detect: true,
+            stop_reason: None,
+            steps_remaining: None,
+            sequence: 0,
+            events_emitted: 0,
+            events_dropped: 0,
+            event_budget: None,
+            swi_stack: Vec::new(),
+            current_module: None,
+        }
+    }
+
+    // ---- tracing -------------------------------------------------------
+
+    /// Start structured event tracing with a bounded ring.
+    pub fn start_event_trace(&mut self, limit: usize, filter: TraceFilter) {
+        let limit = limit.min(MAX_EVENT_LIMIT);
+        self.trace = TraceBuffer::new(limit);
+        self.trace.set_filter(filter);
+        self.sequence = 0;
+        self.events_emitted = 0;
+        self.events_dropped = 0;
+    }
+
+    pub fn stop_event_trace(&mut self) {
+        self.trace.set_enabled(false);
+    }
+
+    pub fn event_trace_enabled(&self) -> bool {
+        self.trace.is_enabled() && self.trace.limit() > 0
+    }
+
+    /// Start instruction-level tracing with a bounded ring.
+    pub fn start_instruction_trace(&mut self, limit: usize) {
+        self.instruction_limit = limit.min(MAX_INSTRUCTION_LIMIT);
+        self.instruction_trace.clear();
+        self.instruction_trace_enabled = self.instruction_limit > 0;
+    }
+
+    pub fn stop_instruction_trace(&mut self) {
+        self.instruction_trace_enabled = false;
+    }
+
+    pub fn set_event_budget(&mut self, budget: Option<u64>) {
+        self.event_budget = budget;
+    }
+
+    pub fn set_stop_on_exception(&mut self, stop: bool) {
+        self.stop_on_exception = stop;
+    }
+
+    pub fn set_auto_module_detect(&mut self, detect: bool) {
+        self.auto_module_detect = detect;
+    }
+
+    fn emit(
+        &mut self,
+        kind: EventKind,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+        pc: u32,
+    ) {
+        if self
+            .event_budget
+            .is_some_and(|budget| self.events_emitted >= budget)
+        {
+            self.events_dropped += 1;
+            return;
+        }
+        let event = TraceEvent::new(
+            self.sequence,
+            kind,
+            pc,
+            cpu.stats.instructions,
+            cpu.cycles,
+            frame,
+            cpu.mode.name().to_string(),
+            cpu.cpsr,
+            cpu.spsr,
+            cpu.r,
+            bios_crc32,
+            media.clone(),
+        );
+        self.sequence += 1;
+        self.events_emitted += 1;
+        self.trace.push(event);
+    }
+
+    // ---- breakpoints and watchpoints -----------------------------------
+
+    pub fn add_breakpoint(&mut self, address: u32, condition: Option<BreakCondition>) -> usize {
+        self.breakpoints.push(Breakpoint {
+            address,
+            condition,
+            enabled: true,
+            hits: 0,
+        });
+        self.breakpoints.len() - 1
+    }
+
+    pub fn remove_breakpoint(&mut self, index: usize) -> bool {
+        if index < self.breakpoints.len() {
+            self.breakpoints.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_breakpoints(&mut self) {
+        self.breakpoints.clear();
+    }
+
+    pub fn add_watchpoint(
+        &mut self,
+        address: u32,
+        end_address: u32,
+        access: WatchAccess,
+        value: Option<u32>,
+    ) -> usize {
+        self.watchpoints.push(Watchpoint {
+            address,
+            end_address: end_address.max(address),
+            access,
+            value,
+            enabled: true,
+            hits: 0,
+        });
+        self.watchpoints.len() - 1
+    }
+
+    pub fn remove_watchpoint(&mut self, index: usize) -> bool {
+        if index < self.watchpoints.len() {
+            self.watchpoints.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_watchpoints(&mut self) {
+        self.watchpoints.clear();
+    }
+
+    pub fn add_value_watch(&mut self, value: u32, registers: bool, memory: bool) -> usize {
+        self.value_watches.push(ValueWatch {
+            value,
+            registers,
+            memory,
+            hits: 0,
+        });
+        self.value_watches.len() - 1
+    }
+
+    pub fn clear_value_watches(&mut self) {
+        self.value_watches.clear();
+    }
+
+    pub fn add_module(
+        &mut self,
+        base: u32,
+        size: u32,
+        entry: u32,
+        name: Option<String>,
+        source: &str,
+    ) {
+        if self.modules.iter().any(|m| m.base == base) {
+            return;
+        }
+        self.modules.push(ModuleRegion {
+            base,
+            size,
+            entry,
+            name,
+            source: source.to_string(),
+        });
+    }
+
+    pub fn clear_stop(&mut self) {
+        self.stop_reason = None;
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        self.stop_reason.is_some()
+    }
+
+    fn stop(&mut self, reason: StopReason) {
+        if self.stop_reason.is_none() {
+            self.stop_reason = Some(reason);
+        }
+    }
+
+    /// Request exactly `count` more instructions (0 stops immediately).
+    pub fn set_steps(&mut self, count: u64) {
+        self.steps_remaining = Some(count.min(MAX_STEP_BUDGET));
+        self.clear_stop();
+    }
+
+    pub fn steps_remaining(&self) -> Option<u64> {
+        self.steps_remaining
+    }
+
+    fn condition_matches(
+        &self,
+        condition: &BreakCondition,
+        cpu: &Arm60,
+        bus: &mut DeviceBus,
+    ) -> bool {
+        match condition {
+            BreakCondition::RegisterEquals { register, value } => {
+                cpu.r.get(*register as usize).copied() == Some(*value)
+            }
+            BreakCondition::MemoryEquals { address, value } => {
+                let read = (0..4).fold(0u32, |acc, i| {
+                    (acc << 8) | bus.peek8(address.wrapping_add(i)) as u32
+                });
+                read == *value
+            }
+            BreakCondition::ModeIs { mode } => cpu.mode.name() == mode,
+        }
+    }
+
+    // ---- per-step hooks ------------------------------------------------
+
+    /// Called before the CPU executes an instruction.
+    pub fn before_step(
+        &mut self,
+        cpu: &Arm60,
+        bus: &mut DeviceBus,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        if let Some(remaining) = self.steps_remaining {
+            if remaining == 0 {
+                self.stop(StopReason::StepLimit);
+                return;
+            }
+            self.steps_remaining = Some(remaining - 1);
+            // A step must be able to leave a breakpoint at the current PC.
+            return;
+        }
+        let pc = cpu.pc();
+        let mut hit = None;
+        for index in 0..self.breakpoints.len() {
+            let breakpoint = &self.breakpoints[index];
+            if !breakpoint.enabled || breakpoint.address != pc {
+                continue;
+            }
+            let matches = match &breakpoint.condition {
+                Some(condition) => self.condition_matches(condition, cpu, bus),
+                None => true,
+            };
+            if matches {
+                hit = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = hit {
+            self.breakpoints[index].hits += 1;
+            self.emit(
+                EventKind::Breakpoint {
+                    address: pc,
+                    reason: "pc".to_string(),
+                },
+                cpu,
+                frame,
+                bios_crc32,
+                media,
+                pc,
+            );
+            self.stop(StopReason::Breakpoint { address: pc });
+            return;
+        }
+        for watch in &self.value_watches {
+            if !watch.registers {
+                continue;
+            }
+            if let Some(index) = cpu.r.iter().position(|value| *value == watch.value) {
+                let location = format!("r{index}");
+                self.stop(StopReason::ValueWatch {
+                    value: watch.value,
+                    location,
+                });
+                return;
+            }
+        }
+        self.check_module_entry(pc, cpu, frame, bios_crc32, media);
+    }
+
+    fn check_module_entry(
+        &mut self,
+        pc: u32,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        let current = self
+            .modules
+            .iter()
+            .position(|m| pc >= m.base && pc.wrapping_sub(m.base) < m.size.max(4));
+        if current == self.current_module {
+            return;
+        }
+        self.current_module = current;
+        if let Some(index) = current {
+            let base = self.modules[index].base;
+            let kind = EventKind::ModuleEntry { base, entry: pc };
+            self.emit(kind, cpu, frame, bios_crc32, media, pc);
+        }
+    }
+
+    /// Called immediately after the CPU executed one instruction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn after_step(
+        &mut self,
+        cpu: &mut Arm60,
+        bus: &mut DeviceBus,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+        pc_before: u32,
+        cpsr_before: u32,
+        registers_before: [u32; 16],
+        insn: u32,
+    ) {
+        if self.instruction_trace_enabled {
+            if self.instruction_trace.len() == self.instruction_limit {
+                self.instruction_trace.pop_front();
+            }
+            self.instruction_trace.push_back(InstructionRecord::new(
+                pc_before,
+                cpsr_before,
+                insn,
+                registers_before,
+            ));
+        }
+
+        let events: Vec<CpuEventKind> = cpu.drain_events().into_iter().map(|e| e.kind).collect();
+        self.handle_cpu_events(&events, bus, cpu, frame, bios_crc32, media, pc_before);
+
+        for event in bus.take_step_events() {
+            match event {
+                BusEvent::Access {
+                    op,
+                    address,
+                    value,
+                    width,
+                } => {
+                    if address >= 0x0300_0000 {
+                        self.emit(
+                            EventKind::Mmio { op, address, value },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            pc_before,
+                        );
+                        if op == 1 && (0x0340_0580..=0x0340_05BF).contains(&address) {
+                            self.emit(
+                                EventKind::CdCommand {
+                                    command: value & 0xFF,
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
+                    }
+                    let mut watched = Vec::new();
+                    for watch in &mut self.watchpoints {
+                        if !watch.enabled
+                            || address < watch.address
+                            || address > watch.end_address
+                            || !watch.access.matches(op)
+                        {
+                            continue;
+                        }
+                        if let Some(value_filter) = watch.value {
+                            if op == 1 && value_filter != value {
+                                continue;
+                            }
+                        }
+                        watch.hits += 1;
+                        watched.push(watch.access.as_str().to_string());
+                    }
+                    for access in watched {
+                        self.stop(StopReason::Watchpoint {
+                            address,
+                            value,
+                            access: access.clone(),
+                        });
+                        self.emit(
+                            EventKind::Watchpoint {
+                                address,
+                                value,
+                                access,
+                            },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            pc_before,
+                        );
+                    }
+                    if op == 1 {
+                        let mut hits = 0u32;
+                        for watch in &mut self.value_watches {
+                            if watch.memory && watch.value == value {
+                                watch.hits += 1;
+                                hits += 1;
+                            }
+                        }
+                        for _ in 0..hits {
+                            let location = format!("memory@0x{address:08x}");
+                            self.stop(StopReason::ValueWatch {
+                                value,
+                                location: location.clone(),
+                            });
+                            self.emit(
+                                EventKind::ValueSeen { value, location },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc_before,
+                            );
+                        }
+                        if width == 0 {
+                            // Width is always recorded; keep the field used.
+                        }
+                    }
+                }
+                BusEvent::Dma { address, length } => {
+                    self.emit(
+                        EventKind::Dma { address, length },
+                        cpu,
+                        frame,
+                        bios_crc32,
+                        media,
+                        pc_before,
+                    );
+                    if self.auto_module_detect {
+                        self.scan_aif(bus, address, length, cpu, frame, bios_crc32, media);
+                    }
+                }
+            }
+        }
+
+        if self.steps_remaining == Some(0) {
+            self.stop(StopReason::StepLimit);
+        }
+    }
+
+    /// Apply CPU events (exception entry/return, mode changes) to the trace.
+    ///
+    /// Public so tooling and tests can feed a reconstructed event stream; the
+    /// machine calls it from [`Debugger::after_step`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_cpu_events(
+        &mut self,
+        events: &[CpuEventKind],
+        bus: &DeviceBus,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+        pc_before: u32,
+    ) {
+        for event in events {
+            match *event {
+                CpuEventKind::Exception {
+                    exception,
+                    vector,
+                    from_mode,
+                    to_mode,
+                    swi_number,
+                    ..
+                } => {
+                    let kind = match exception {
+                        ExceptionKind::Swi => {
+                            let number = swi_number.unwrap_or(0);
+                            let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
+                            self.swi_stack.push(SwiFrame { number });
+                            EventKind::SwiCall { number, args }
+                        }
+                        ExceptionKind::Irq => EventKind::Irq {
+                            cause: interrupt_cause(bus),
+                        },
+                        ExceptionKind::Fiq => EventKind::Fiq {
+                            cause: interrupt_cause(bus),
+                        },
+                        other => EventKind::Exception {
+                            exception: other.name().to_string(),
+                            vector,
+                            from_mode: from_mode.name().to_string(),
+                            to_mode: to_mode.name().to_string(),
+                        },
+                    };
+                    self.emit(kind, cpu, frame, bios_crc32, media, pc_before);
+                    if self.stop_on_exception {
+                        self.stop(StopReason::Exception {
+                            exception: exception.name().to_string(),
+                        });
+                    }
+                }
+                CpuEventKind::Return {
+                    from_mode,
+                    to_mode,
+                    pc,
+                    ..
+                } => {
+                    self.emit(
+                        EventKind::ExceptionReturn {
+                            from_mode: from_mode.name().to_string(),
+                            to_mode: to_mode.name().to_string(),
+                        },
+                        cpu,
+                        frame,
+                        bios_crc32,
+                        media,
+                        pc_before,
+                    );
+                    if from_mode == Mode::Supervisor {
+                        if let Some(swi) = self.swi_stack.pop() {
+                            self.emit(
+                                EventKind::SwiReturn {
+                                    number: swi.number,
+                                    value: cpu.r[0],
+                                },
+                                cpu,
+                                frame,
+                                bios_crc32,
+                                media,
+                                pc,
+                            );
+                        }
+                    }
+                }
+                CpuEventKind::ModeChange { from, to } => {
+                    self.emit(
+                        EventKind::ModeChange {
+                            from: from.name().to_string(),
+                            to: to.name().to_string(),
+                        },
+                        cpu,
+                        frame,
+                        bios_crc32,
+                        media,
+                        pc_before,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Look for an AIF header inside a DMA target range and register it.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_aif(
+        &mut self,
+        bus: &mut DeviceBus,
+        address: u32,
+        length: u32,
+        cpu: &Arm60,
+        frame: u64,
+        bios_crc32: u32,
+        media: &Option<String>,
+    ) {
+        if !(4..=0x10_0000).contains(&length) {
+            return;
+        }
+        let end = address.saturating_add(length);
+        let mut candidate = address.saturating_add(0x10);
+        while candidate.saturating_add(4) <= end {
+            let word = (0..4).fold(0u32, |acc, i| (acc << 8) | bus.peek8(candidate + i) as u32);
+            if word == replay3do_trace::AIF_MAGIC {
+                let base = candidate - 0x10;
+                let mut header = Vec::with_capacity(AIF_HEADER_WINDOW as usize);
+                for i in 0..AIF_HEADER_WINDOW {
+                    header.push(bus.peek8(base + i));
+                }
+                if let Some(parsed) = AifHeader::parse(base, &header) {
+                    if !self.modules.iter().any(|m| m.base == base) {
+                        let size = parsed.image_size.max(4);
+                        self.modules.push(ModuleRegion {
+                            base,
+                            size,
+                            entry: parsed.entry,
+                            name: parsed.name.clone(),
+                            source: "aif_dma".to_string(),
+                        });
+                        self.emit(
+                            EventKind::ModuleLoad {
+                                base,
+                                entry: parsed.entry,
+                                name: parsed.name,
+                            },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            base,
+                        );
+                    }
+                }
+            }
+            candidate = candidate.saturating_add(4);
+        }
+    }
+
+    // ---- queries -------------------------------------------------------
+
+    /// Retained structured events matching an optional filter.
+    pub fn query_events(
+        &self,
+        filter: &TraceFilter,
+        limit: usize,
+        after_sequence: Option<u64>,
+    ) -> Vec<&TraceEvent> {
+        self.trace
+            .iter()
+            .filter(|event| after_sequence.is_none_or(|seq| event.sequence > seq))
+            .filter(|event| filter.allows(event))
+            .take(limit)
+            .collect()
+    }
+
+    /// Read and disassemble guest memory without changing device state.
+    pub fn disassemble(&mut self, bus: &mut DeviceBus, address: u32, count: usize) -> Vec<String> {
+        let count = count.min(MAX_DISASSEMBLY);
+        let mut bytes = Vec::with_capacity(count * 4);
+        for i in 0..(count as u32 * 4) {
+            bytes.push(bus.peek8(address.wrapping_add(i)));
+        }
+        replay3do_trace::disasm::disassemble_block(&bytes, address)
+    }
+}
+
+fn interrupt_cause(bus: &DeviceBus) -> u32 {
+    use replay3do_clio::{REG_INT0_PENDING, REG_INT1_PENDING};
+    bus.clio.peek_raw(REG_INT0_PENDING) | (bus.clio.peek_raw(REG_INT1_PENDING) << 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bios::BiosImage;
+    use crate::nvram::Nvram;
+    use replay3do_clio::Clio;
+    use replay3do_media::MediaManager;
+
+    fn bus() -> DeviceBus {
+        DeviceBus::new(
+            BiosImage::absent(),
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        )
+    }
+
+    fn cpu() -> Arm60 {
+        let mut cpu = Arm60::new();
+        cpu.r[0] = 0x1234;
+        cpu.r[15] = 0x100;
+        cpu
+    }
+
+    #[test]
+    fn memory_map_is_ordered_and_non_overlapping_in_the_main_regions() {
+        let map = memory_map();
+        for region in &map {
+            assert!(region.start <= region.end, "{region:?}");
+        }
+        let dram = map.iter().find(|r| r.name == "dram").unwrap();
+        let vram = map.iter().find(|r| r.name == "vram").unwrap();
+        assert_eq!(dram.end + 1, vram.start);
+    }
+
+    #[test]
+    fn breakpoint_stops_on_pc() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let cpu = cpu();
+        debugger.add_breakpoint(0x100, None);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert_eq!(
+            debugger.stop_reason,
+            Some(StopReason::Breakpoint { address: 0x100 })
+        );
+    }
+
+    #[test]
+    fn conditional_breakpoint_checks_a_register() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let cpu = cpu();
+        debugger.add_breakpoint(
+            0x100,
+            Some(BreakCondition::RegisterEquals {
+                register: 0,
+                value: 0x1234,
+            }),
+        );
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(debugger.stop_requested());
+        debugger.clear_stop();
+        debugger.breakpoints[0].condition = Some(BreakCondition::RegisterEquals {
+            register: 0,
+            value: 0x9999,
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(!debugger.stop_requested());
+    }
+
+    #[test]
+    fn step_budget_suppresses_breakpoints_then_stops() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.add_breakpoint(0x100, None);
+        debugger.set_steps(2);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert!(!debugger.stop_requested(), "stepping off a breakpoint");
+        assert_eq!(debugger.steps_remaining(), Some(1));
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        assert!(!debugger.stop_requested());
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x104, 0x13, [0; 16], 0);
+        assert_eq!(debugger.stop_reason, Some(StopReason::StepLimit));
+    }
+
+    #[test]
+    fn watchpoint_matches_range_access_and_value() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        bus.enable_step_events(16);
+        debugger.add_watchpoint(0x200, 0x2FF, WatchAccess::Write, Some(0xAB));
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x210,
+            value: 0xAB,
+            width: 4,
+        });
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        assert_eq!(
+            debugger.stop_reason,
+            Some(StopReason::Watchpoint {
+                address: 0x210,
+                value: 0xAB,
+                access: "write".into()
+            })
+        );
+    }
+
+    #[test]
+    fn value_watch_matches_register_and_memory() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.add_value_watch(0x1234, true, true);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        assert_eq!(
+            debugger.stop_reason,
+            Some(StopReason::ValueWatch {
+                value: 0x1234,
+                location: "r0".into()
+            })
+        );
+
+        debugger.clear_stop();
+        debugger.clear_value_watches();
+        debugger.add_value_watch(0xD13D_1014, false, true);
+        bus.enable_step_events(16);
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x400,
+            value: 0xD13D_1014,
+            width: 4,
+        });
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0);
+        assert!(matches!(
+            debugger.stop_reason,
+            Some(StopReason::ValueWatch { .. })
+        ));
+    }
+
+    #[test]
+    fn module_entry_is_emitted_once_per_entry() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.add_module(0x1000, 0x100, 0x1040, Some("kernel".into()), "test");
+        cpu.r[15] = 0x1040;
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        let entries = debugger
+            .trace
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::ModuleEntry { .. }))
+            .count();
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn disabled_tracing_allocates_nothing_and_records_nothing() {
+        let mut debugger = Debugger::new();
+        assert!(!debugger.trace.is_enabled());
+        assert_eq!(debugger.trace.len(), 0);
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, 0, 0, [0; 16], 0);
+        assert_eq!(debugger.trace.len(), 0);
+    }
+
+    #[test]
+    fn event_budget_drops_instead_of_growing() {
+        let mut debugger = Debugger::new();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        debugger.set_event_budget(Some(1));
+        debugger.emit(
+            EventKind::Marker { label: "a".into() },
+            &cpu,
+            0,
+            0,
+            &None,
+            0,
+        );
+        debugger.emit(
+            EventKind::Marker { label: "b".into() },
+            &cpu,
+            0,
+            0,
+            &None,
+            0,
+        );
+        assert_eq!(debugger.trace.len(), 1);
+        assert_eq!(debugger.events_dropped, 1);
+    }
+
+    #[test]
+    fn swi_call_and_return_are_paired() {
+        let mut debugger = Debugger::new();
+        let bus = bus();
+        let cpu = cpu();
+        debugger.start_event_trace(16, TraceFilter::default());
+        // Simulate the CPU event log entries the machine drains.
+        let events = vec![
+            CpuEventKind::Exception {
+                exception: ExceptionKind::Swi,
+                vector: 0x08,
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::Supervisor,
+                lr: 0x104,
+                spsr: 0x13,
+                swi_number: Some(0x42),
+            },
+            CpuEventKind::Return {
+                from_mode: Mode::Supervisor,
+                to_mode: Mode::Supervisor,
+                pc: 0x104,
+                spsr: 0x13,
+            },
+        ];
+        debugger.handle_cpu_events(&events, &bus, &cpu, 0, 0, &None, 0x100);
+        let names: Vec<&str> = debugger.trace.iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, vec!["swi_call", "exception_return", "swi_return"]);
+        let third = debugger.trace.iter().nth(2).unwrap();
+        match &third.kind {
+            EventKind::SwiReturn { number, value } => {
+                assert_eq!(*number, 0x42);
+                assert_eq!(*value, 0x1234);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disassembly_reads_memory_without_changing_state() {
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        bus.rom_overlay = false;
+        bus.ram[0..4].copy_from_slice(&0xE1A0_0080u32.to_be_bytes());
+        let clio_regs = bus.clio.peek_raw(0);
+        let lines = debugger.disassemble(&mut bus, 0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("mov r0, r0, lsl #1"));
+        assert_eq!(bus.clio.peek_raw(0), clio_regs);
+    }
+
+    #[test]
+    fn clio_is_constructible_for_tests() {
+        // Keeps the import used and documents that the cause helper reads raw
+        // pending registers without side effects.
+        let mut clio = Clio::new();
+        clio.raise_interrupt(replay3do_clio::INT_CDROM);
+        assert_ne!(clio.peek_raw(replay3do_clio::REG_INT0_PENDING), 0);
+    }
+}

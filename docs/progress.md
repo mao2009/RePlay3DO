@@ -1,6 +1,27 @@
 # Development Progress
 
-Updated: 2026-12-23 (round 16)
+Updated: 2026-12-23 (round 19 B)
+
+## Round 19 B results
+
+Branch `mao2009/r19-b-debugger`, base `5ad981a`. The round builds an analysis
+platform for AI and human use; its first application is the Operator folio
+startup failure.
+
+| Item | Result |
+|---|---|
+| Structured event tracer | `replay3do-trace` plus `core::debugger`. Events carry kind, PC, instruction count, cycle, register snapshot, related address, BIOS CRC32 and media label. SWI call/return are paired; IRQ/FIQ carry the CLIO pending cause; MMIO, DMA, CD commands and module load/entry are recorded. |
+| Differential trace | Streaming alignment by PC/event key with a bounded look-ahead window, address/PC range filters, event filters, register comparison, changed/uncomparable field lists, first-divergence context and JSON report. No whole-file buffering. |
+| Operator support | Breakpoints (register/memory/mode conditions), memory watchpoints with optional value, exact value watches in registers and memory writes, AIF header parsing and module entry detection, PC reach, and SWI return-value capture. OS-specific interpretation stays in the workflow, not the emulator. |
+| CPU debugger | pause/resume, bounded step, conditional breakpoints, watchpoints, registers, banked registers, memory map, disassembly, exception stop. |
+| MCP | `debugger_*` tools; controls are debug-mode only, observation is always available; queries are bounded to 1000 events and 256 instructions. |
+| Safety | Tracing is off by default; every buffer is bounded; a traced and watchpointed machine is bit-identical to an untraced one after the same run (tested). |
+| Tests | `cargo test --workspace`: 437 passed, 0 failed (384 baseline + 53 new). |
+| Real ROM use | oss-3do-bios (`72caebf`, sha256 `22a16ce7...`) with Psychic Detective Disc 1, compared against 5DO 1.27.0. See `docs/debugging.md` for the aggregate results: 61,274 instructions matched by PC over ten frames, first control-flow divergence in the CD wait path (`cmp r3,#0x108`), operamath loaded at `0x36500` but never entered, and one SWI return of `0xD13D1019` from PC `0x2c588` at frame 330. |
+| Session A handoff | P0 committed and pushed on `mao2009/r19-b-debugger`; see the final report for the fixed SHA. |
+| Unfinished | Timing differences make frame boundaries differ from 5DO; 5DO instruction traces carry no per-instruction registers, so register comparison is limited to RePlay3DO-to-RePlay3DO traces. The root cause of the Operator failure is not claimed. |
+
+Updated: 2026-12-23 (round 19 B)
 
 ## Current phase
 

@@ -8,11 +8,13 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use replay3do_core::debugger::WatchAccess;
 use replay3do_core::SwapPolicy;
 use replay3do_core::{
     Machine, MachineConfig, MachineError, PAD_A, PAD_B, PAD_C, PAD_DOWN, PAD_LEFT, PAD_RIGHT,
     PAD_START, PAD_UP,
 };
+use replay3do_trace::{diff_readers, DiffOptions, TraceFilter, TraceFormat};
 use serde_json::json;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -60,6 +62,15 @@ enum Command {
     Verify(VerifyArgs),
     /// Serve the MCP stdio interface.
     Mcp(McpArgs),
+    /// Run with structured event and instruction tracing.
+    Trace(TraceArgs),
+    /// Compare two traces and report the first meaningful divergence.
+    #[command(name = "trace-diff")]
+    TraceDiff(TraceDiffArgs),
+    /// Disassemble a file or guest memory.
+    Disasm(DisasmArgs),
+    /// Parse an ARM Image Format (AIF) header from a file or guest memory.
+    Aif(AifArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -201,6 +212,30 @@ struct DebugArgs {
     /// Number of bytes to dump.
     #[arg(long, default_value_t = 256)]
     dump_len: usize,
+    /// Stop at this PC (repeatable, hex or decimal).
+    #[arg(long = "break-pc", value_parser = parse_number)]
+    break_pc: Vec<u32>,
+    /// Memory watchpoint ADDR[-END][:r|w|rw][=VALUE] (repeatable).
+    #[arg(long = "watch")]
+    watch: Vec<String>,
+    /// Watch for a value in registers and memory writes (repeatable).
+    #[arg(long = "value", value_parser = parse_number)]
+    value: Vec<u32>,
+    /// Stop on the next exception.
+    #[arg(long)]
+    stop_on_exception: bool,
+    /// Run exactly this many instructions instead of whole frames.
+    #[arg(long)]
+    step: Option<u64>,
+    /// Disassemble ADDR[:COUNT] at the end.
+    #[arg(long)]
+    disasm: Option<String>,
+    /// Print banked registers.
+    #[arg(long)]
+    banked: bool,
+    /// Print the memory map.
+    #[arg(long)]
+    memory_map: bool,
 }
 
 #[derive(Args, Debug)]
@@ -224,6 +259,170 @@ struct McpArgs {
     allowed_root: Option<PathBuf>,
 }
 
+#[derive(Args, Debug)]
+struct TraceArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// Frames to run.
+    #[arg(long, default_value_t = 600)]
+    frames: u64,
+    /// Write structured events (JSONL) here ('-' = stdout).
+    #[arg(long)]
+    events: Option<PathBuf>,
+    /// Write the normalized instruction trace here ('-' = stdout).
+    #[arg(long)]
+    instructions: Option<PathBuf>,
+    /// Structured event ring size.
+    #[arg(long, default_value_t = 65536)]
+    event_limit: usize,
+    /// Instruction ring size.
+    #[arg(long, default_value_t = 262144)]
+    instruction_limit: usize,
+    /// Only keep these event kinds (comma separated, repeatable).
+    #[arg(long = "filter", value_delimiter = ',')]
+    filter: Vec<String>,
+    /// Drop these event kinds.
+    #[arg(long = "exclude", value_delimiter = ',')]
+    exclude: Vec<String>,
+    /// Only events with a related address at or above this value.
+    #[arg(long, value_parser = parse_number)]
+    address_min: Option<u32>,
+    /// Only events with a related address at or below this value.
+    #[arg(long, value_parser = parse_number)]
+    address_max: Option<u32>,
+    /// Only events at or above this PC.
+    #[arg(long, value_parser = parse_number)]
+    pc_min: Option<u32>,
+    /// Only events at or below this PC.
+    #[arg(long, value_parser = parse_number)]
+    pc_max: Option<u32>,
+    /// Stop at this PC (repeatable).
+    #[arg(long = "break-pc", value_parser = parse_number)]
+    break_pc: Vec<u32>,
+    /// Memory watchpoint ADDR[-END][:r|w|rw][=VALUE] (repeatable).
+    #[arg(long = "watch")]
+    watch: Vec<String>,
+    /// Watch for a value in registers and memory writes (repeatable).
+    #[arg(long = "value", value_parser = parse_number)]
+    value: Vec<u32>,
+    /// Stop on the next exception.
+    #[arg(long)]
+    stop_on_exception: bool,
+    /// Register a module region BASE:SIZE:ENTRY[:NAME] (repeatable).
+    #[arg(long = "module")]
+    module: Vec<String>,
+    /// Scan DRAM for AIF modules after the run.
+    #[arg(long)]
+    scan_modules: bool,
+    /// Stop after this many instructions.
+    #[arg(long)]
+    step: Option<u64>,
+    /// Maximum number of events to emit.
+    #[arg(long)]
+    event_budget: Option<u64>,
+    /// Also write BiosDevKit-portable Trace Event v1 JSONL here.
+    #[arg(long)]
+    portable: Option<PathBuf>,
+    /// Public run identifier for the portable trace.
+    #[arg(long, default_value = "replay3do")]
+    run_id: String,
+    /// Public stream identifier for the portable trace.
+    #[arg(long, default_value = "cpu0")]
+    stream_id: String,
+    /// Wall-clock timeout in seconds.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Emit a JSON summary.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TraceFormatArg {
+    Auto,
+    Instruction,
+    Event,
+}
+
+impl From<TraceFormatArg> for TraceFormat {
+    fn from(value: TraceFormatArg) -> Self {
+        match value {
+            TraceFormatArg::Auto => TraceFormat::Auto,
+            TraceFormatArg::Instruction => TraceFormat::Instruction,
+            TraceFormatArg::Event => TraceFormat::EventJson,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct TraceDiffArgs {
+    /// Expected/reference trace.
+    left: PathBuf,
+    /// Actual trace.
+    right: PathBuf,
+    /// Input dialect.
+    #[arg(long, value_enum, default_value_t = TraceFormatArg::Auto)]
+    format: TraceFormatArg,
+    /// Records of context kept before the divergence.
+    #[arg(long, default_value_t = 3)]
+    context: usize,
+    /// Resynchronization look-ahead window.
+    #[arg(long, default_value_t = 64)]
+    window: usize,
+    /// Maximum divergences to report.
+    #[arg(long, default_value_t = 1)]
+    max_divergences: usize,
+    /// Restrict to records whose address/PC is at or above this value.
+    #[arg(long, value_parser = parse_number)]
+    address_min: Option<u32>,
+    /// Restrict to records whose address/PC is at or below this value.
+    #[arg(long, value_parser = parse_number)]
+    address_max: Option<u32>,
+    /// Restrict JSON events to these event names (comma separated).
+    #[arg(long = "event", value_delimiter = ',')]
+    event: Vec<String>,
+    /// Do not compare register fields.
+    #[arg(long)]
+    no_registers: bool,
+    /// Ignore a field when comparing (repeatable, e.g. cpsr).
+    #[arg(long = "ignore-field")]
+    ignore_field: Vec<String>,
+    /// Emit the report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct DisasmArgs {
+    /// Raw file to disassemble (otherwise guest memory after --frames).
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+    /// Address the first byte corresponds to.
+    #[arg(long, value_parser = parse_number, default_value_t = 0)]
+    address: u32,
+    /// Instructions to decode.
+    #[arg(long, default_value_t = 16)]
+    count: usize,
+    /// Frames to run before disassembling guest memory.
+    #[arg(long, default_value_t = 0)]
+    frames: u64,
+}
+
+#[derive(Args, Debug)]
+struct AifArgs {
+    /// Raw AIF image to parse (otherwise guest memory after --frames).
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    common: CommonArgs,
+    /// Address of the AIF header.
+    #[arg(long, value_parser = parse_number, default_value_t = 0)]
+    address: u32,
+    /// Frames to run before reading guest memory.
+    #[arg(long, default_value_t = 0)]
+    frames: u64,
+}
+
 fn parse_number(s: &str) -> Result<u32, std::num::ParseIntError> {
     match s.strip_prefix("0x") {
         Some(hex) => u32::from_str_radix(hex, 16),
@@ -241,6 +440,10 @@ fn main() -> ExitCode {
         Command::Debug(args) => cmd_debug(args),
         Command::Verify(args) => cmd_verify(args),
         Command::Mcp(args) => cmd_mcp(args),
+        Command::Trace(args) => cmd_trace(args),
+        Command::TraceDiff(args) => cmd_trace_diff(args),
+        Command::Disasm(args) => cmd_disasm(args),
+        Command::Aif(args) => cmd_aif(args),
     };
     match result {
         Ok(code) => code,
@@ -609,15 +812,67 @@ fn cmd_debug(args: DebugArgs) -> Result<ExitCode, Failure> {
     let mut common = args.common.clone();
     common.debug = true;
     let mut machine = build_machine(&common)?;
-    machine.run_frames(args.frames)?;
+    for pc in &args.break_pc {
+        machine.set_breakpoint(*pc, None);
+    }
+    for spec in &args.watch {
+        let (start, end, access, value) = parse_watch_spec(spec)?;
+        machine.set_watchpoint(start, end, access, value);
+    }
+    for value in &args.value {
+        machine.add_value_watch(*value, true, true);
+    }
+    if args.stop_on_exception {
+        machine.debugger.set_stop_on_exception(true);
+    }
+    if let Some(step) = args.step {
+        machine.debugger_step(step);
+        while !machine.is_paused() {
+            machine.step_instruction();
+        }
+    } else {
+        machine.run_frames(args.frames)?;
+    }
     let regs = machine.registers();
     println!("{}", serde_json::to_string_pretty(&regs).unwrap());
+    if args.banked {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&machine.banked_registers()).unwrap()
+        );
+    }
+    if args.memory_map {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&machine.memory_map()).unwrap()
+        );
+    }
     if let Some(addr) = args.dump_addr {
         let bytes = machine.read_memory(addr, args.dump_len);
         for (i, chunk) in bytes.chunks(16).enumerate() {
             let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
             println!("{:08x}: {}", addr + (i * 16) as u32, hex.join(" "));
         }
+    }
+    if let Some(spec) = &args.disasm {
+        let (address, count) = match spec.split_once(':') {
+            Some((address, count)) => (
+                parse_number(address)
+                    .map_err(|_| Failure::Error(format!("invalid address in '{spec}'")))?,
+                count.parse::<usize>().unwrap_or(16),
+            ),
+            None => (
+                parse_number(spec)
+                    .map_err(|_| Failure::Error(format!("invalid address in '{spec}'")))?,
+                16,
+            ),
+        };
+        for line in machine.disassemble(address, count) {
+            println!("{line}");
+        }
+    }
+    if let Some(reason) = machine.stop_reason() {
+        println!("stop reason: {}", serde_json::to_string(reason).unwrap());
     }
     println!(
         "{}",
@@ -741,6 +996,335 @@ fn cmd_verify(args: VerifyArgs) -> Result<ExitCode, Failure> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn parse_watch_spec(spec: &str) -> Result<(u32, u32, WatchAccess, Option<u32>), Failure> {
+    let (range, value) = match spec.split_once('=') {
+        Some((range, value)) => (
+            range,
+            Some(
+                parse_number(value)
+                    .map_err(|_| Failure::Error(format!("invalid watch value in '{spec}'")))?,
+            ),
+        ),
+        None => (spec, None),
+    };
+    let (range, access) = match range.split_once(':') {
+        Some((range, access)) => (
+            range,
+            match access {
+                "r" => WatchAccess::Read,
+                "w" => WatchAccess::Write,
+                "rw" | "wr" => WatchAccess::ReadWrite,
+                other => {
+                    return Err(Failure::Error(format!(
+                        "invalid watch access '{other}' (expected r, w or rw)"
+                    )))
+                }
+            },
+        ),
+        None => (range, WatchAccess::ReadWrite),
+    };
+    let (start, end) = match range.split_once('-') {
+        Some((start, end)) => (
+            parse_number(start)
+                .map_err(|_| Failure::Error(format!("invalid watch address in '{spec}'")))?,
+            parse_number(end)
+                .map_err(|_| Failure::Error(format!("invalid watch address in '{spec}'")))?,
+        ),
+        None => {
+            let address = parse_number(range)
+                .map_err(|_| Failure::Error(format!("invalid watch address in '{spec}'")))?;
+            (address, address)
+        }
+    };
+    if end < start {
+        return Err(Failure::Error(format!(
+            "watch range end is below its start in '{spec}'"
+        )));
+    }
+    Ok((start, end, access, value))
+}
+
+fn parse_module_spec(spec: &str) -> Result<(u32, u32, u32, Option<String>), Failure> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() < 3 {
+        return Err(Failure::Error(format!(
+            "invalid module '{spec}' (expected BASE:SIZE:ENTRY[:NAME])"
+        )));
+    }
+    let number = |text: &str| {
+        parse_number(text)
+            .map_err(|_| Failure::Error(format!("invalid number '{text}' in '{spec}'")))
+    };
+    Ok((
+        number(parts[0])?,
+        number(parts[1])?,
+        number(parts[2])?,
+        parts.get(3).map(|name| name.to_string()),
+    ))
+}
+
+fn write_output(path: &Path, text: &str) -> Result<(), Failure> {
+    if path == Path::new("-") {
+        print!("{text}");
+        Ok(())
+    } else {
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
+    let mut machine = build_machine(&args.common)?;
+    let filter = TraceFilter {
+        include: args.filter.clone(),
+        exclude: args.exclude.clone(),
+        address_min: args.address_min,
+        address_max: args.address_max,
+        pc_min: args.pc_min,
+        pc_max: args.pc_max,
+    };
+    machine.start_event_trace(args.event_limit, filter);
+    machine.start_instruction_trace(args.instruction_limit);
+    for pc in &args.break_pc {
+        machine.set_breakpoint(*pc, None);
+    }
+    for spec in &args.watch {
+        let (start, end, access, value) = parse_watch_spec(spec)?;
+        machine.set_watchpoint(start, end, access, value);
+    }
+    for value in &args.value {
+        machine.add_value_watch(*value, true, true);
+    }
+    for spec in &args.module {
+        let (base, size, entry, name) = parse_module_spec(spec)?;
+        machine.add_module(base, size, entry, name);
+    }
+    if args.stop_on_exception {
+        machine.debugger.set_stop_on_exception(true);
+    }
+    if let Some(budget) = args.event_budget {
+        machine.debugger.set_event_budget(Some(budget));
+    }
+
+    let start = Instant::now();
+    if let Some(step) = args.step {
+        machine.debugger_step(step);
+        let limit = args.timeout.map(Duration::from_secs);
+        while !machine.is_paused() {
+            if limit.is_some_and(|limit| start.elapsed() > limit) {
+                return Err(Failure::Timeout);
+            }
+            machine.step_instruction();
+        }
+    } else {
+        run_loop(&mut machine, args.frames, args.timeout, |_, _| Ok(()))?;
+    }
+    let elapsed = start.elapsed();
+
+    if args.scan_modules {
+        machine.scan_modules();
+    }
+    machine.save_nvram_if_dirty()?;
+
+    if let Some(path) = &args.events {
+        write_output(path, &machine.trace_jsonl())?;
+    }
+    if let Some(path) = &args.instructions {
+        write_output(path, &machine.instruction_trace_text())?;
+    }
+    if let Some(path) = &args.portable {
+        let mut text = String::new();
+        for event in machine.debugger.trace.iter() {
+            if let Some(line) = replay3do_trace::portable::to_portable(
+                event,
+                &args.run_id,
+                &args.stream_id,
+                "arm60",
+            ) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        std::fs::write(path, text)?;
+    }
+
+    let counts = machine.trace_counts();
+    let summary = json!({
+        "frames": machine.frames,
+        "elapsed_ms": elapsed.as_millis(),
+        "paused": machine.is_paused(),
+        "stop_reason": machine.stop_reason(),
+        "events": counts,
+        "events_emitted": machine.debugger.events_emitted,
+        "events_dropped": machine.debugger.events_dropped,
+        "events_retained": machine.debugger.trace.len(),
+        "instructions_retained": machine.debugger.instruction_trace.len(),
+        "modules": machine.debugger.modules,
+        "performance": machine.performance(),
+        "registers": machine.registers(),
+    });
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    } else {
+        println!(
+            "ran {} frames in {:.2}s, {} events retained ({} dropped), {} instructions retained",
+            machine.frames,
+            elapsed.as_secs_f64(),
+            machine.debugger.trace.len(),
+            machine.debugger.events_dropped,
+            machine.debugger.instruction_trace.len()
+        );
+        if let Some(reason) = machine.stop_reason() {
+            println!(
+                "stopped: {}",
+                serde_json::to_string(reason).unwrap_or_default()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_trace_diff(args: TraceDiffArgs) -> Result<ExitCode, Failure> {
+    let left = std::fs::File::open(&args.left)?;
+    let right = std::fs::File::open(&args.right)?;
+    let options = DiffOptions {
+        format: args.format.into(),
+        context: args.context,
+        window: args.window,
+        max_divergences: args.max_divergences,
+        address_min: args.address_min,
+        address_max: args.address_max,
+        event_filter: args.event.clone(),
+        compare_registers: !args.no_registers,
+        ignore_fields: args.ignore_field.clone(),
+    };
+    let report = diff_readers(
+        std::io::BufReader::new(left),
+        std::io::BufReader::new(right),
+        options,
+    );
+    if args.json {
+        println!("{}", report.to_json());
+    } else {
+        println!(
+            "left {} records, right {} records, {} matched{}",
+            report.left_records,
+            report.right_records,
+            report.matched,
+            if report.identical { " (identical)" } else { "" }
+        );
+        if report.left_skipped > 0 || report.right_skipped > 0 {
+            println!(
+                "skipped unparsable lines: left {}, right {}",
+                report.left_skipped, report.right_skipped
+            );
+        }
+        for line in &report.context_before {
+            println!("  | {line}");
+        }
+        for divergence in &report.divergences {
+            println!(
+                "first divergence at aligned index {}: {:?}",
+                divergence.index, divergence.kind
+            );
+            if let Some(line) = &divergence.left {
+                println!("  left  : {line}");
+            }
+            if let Some(line) = &divergence.right {
+                println!("  right : {line}");
+            }
+            if !divergence.changed_fields.is_empty() {
+                println!("  changed fields: {}", divergence.changed_fields.join(", "));
+            }
+            if !divergence.uncomparable_fields.is_empty() {
+                println!(
+                    "  only one side has: {}",
+                    divergence.uncomparable_fields.join(", ")
+                );
+            }
+        }
+        for line in &report.context_after_left {
+            println!("  > {line}");
+        }
+        if !report.context_after_right.is_empty() {
+            println!("  (right context)");
+            for line in &report.context_after_right {
+                println!("  > {line}");
+            }
+        }
+        if report.divergences.is_empty() && report.truncated {
+            println!("comparison truncated by the record limit");
+        }
+    }
+    Ok(if report.identical {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn cmd_disasm(args: DisasmArgs) -> Result<ExitCode, Failure> {
+    if let Some(file) = &args.file {
+        let bytes = std::fs::read(file)?;
+        for line in replay3do_trace::disasm::disassemble_block(&bytes, args.address)
+            .into_iter()
+            .take(args.count)
+        {
+            println!("{line}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut machine = build_machine(&args.common)?;
+    if args.frames > 0 {
+        machine.run_frames(args.frames)?;
+    }
+    for line in machine.disassemble(args.address, args.count) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_aif(args: AifArgs) -> Result<ExitCode, Failure> {
+    const HEADER: usize = 0x100;
+    let bytes = if let Some(file) = &args.file {
+        // For a file, --address is the base address the image will be loaded
+        // at, not a file offset; the header is read from the start.
+        let data = std::fs::read(file)?;
+        data[..HEADER.min(data.len())].to_vec()
+    } else {
+        let mut machine = build_machine(&args.common)?;
+        if args.frames > 0 {
+            machine.run_frames(args.frames)?;
+        }
+        machine.read_memory(args.address, HEADER)
+    };
+    match replay3do_trace::AifHeader::parse(args.address, &bytes) {
+        Some(header) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "base": header.base,
+                    "entry": header.entry,
+                    "image_size": header.image_size,
+                    "zero_init_size": header.zero_init_size,
+                    "debug_size": header.debug_size,
+                    "image_base": header.image_base,
+                    "zero_init_base": header.zero_init_base,
+                    "debug_base": header.debug_base,
+                    "three_do_major": header.three_do_major,
+                    "name": header.name,
+                }))
+                .unwrap()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        None => Err(Failure::Error(format!(
+            "no AIF header at 0x{:08x}",
+            args.address
+        ))),
+    }
 }
 
 fn cmd_mcp(args: McpArgs) -> Result<ExitCode, Failure> {
