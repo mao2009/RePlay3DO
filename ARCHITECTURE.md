@@ -18,7 +18,9 @@ crates/
   replay3do-dsp/      DSP memories, DAC, sample timing
   replay3do-madam/    MADAM registers, VDL display, CEL blitter
   replay3do-clio/     CLIO registers, interrupts, timers, DSP window
-  replay3do-core/     machine, system bus, CD-ROM, input, NVRAM, save states
+  replay3do-trace/    trace events, normalization, disassembly, AIF, diffing
+  replay3do-core/     machine, system bus, CD-ROM, input, NVRAM, save states,
+                      debugger (breakpoints, watchpoints, structured trace)
   replay3do-cli/      `replay3do` command line interface
   replay3do-mcp/      MCP stdio server
   replay3do-libretro/ libretro C ABI core
@@ -37,8 +39,9 @@ media
 dsp
 madam
 clio -> dsp
-core -> cpu, media, dsp, madam, clio
-cli, mcp, libretro, gui -> core
+trace (independent)
+core -> cpu, media, dsp, madam, clio, trace
+cli, mcp, libretro, gui -> core, trace
 test -> core, media
 ```
 
@@ -101,6 +104,24 @@ track undefined and coprocessor encodings.
   flags. Rotated/sheared/surface-mapped cels are counted as unsupported.
 * All addresses are offsets into the full 3 MiB RAM window, so CCoB and cel
   data may live in DRAM or VRAM.
+
+### Tracing and debugging (`replay3do-trace`, `replay3do-core::debugger`)
+
+* `replay3do-trace` is machine independent: rich event model, bounded
+  buffers and filters, instruction-record normalization (5DO and RePlay3DO),
+  ARMv3 disassembler, AIF header parser, streaming differential comparison,
+  and the BiosDevKit Trace Event v1 projection.
+* The CPU keeps an optional bounded event log (exception entry/return, SWI
+  number, mode changes). The machine drains it after every instruction and
+  enriches it with the register snapshot, cycle/instruction counters,
+  BIOS/media identity and the CLIO interrupt cause.
+* The bus keeps an optional per-step access log (reads, writes, XBUS DMA) that
+  feeds MMIO events, memory watchpoints, value watches and CD command events.
+* The debugger owns PC breakpoints (optional register/memory/mode condition),
+  memory watchpoints, value watches, module regions with entry detection,
+  step budgets and stop reasons. It only reads; it never writes guest state.
+* All buffers are bounded and disabled by default. See `docs/debugging.md` and
+  `docs/trace-api.md`.
 
 ### CLIO (`replay3do-clio`)
 

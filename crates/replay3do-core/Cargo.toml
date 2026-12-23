@@ -13,6 +13,7 @@ replay3do-dsp.workspace = true
 replay3do-madam.workspace = true
 replay3do-clio.workspace = true
 replay3do-media.workspace = true
+replay3do-trace.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 postcard.workspace = true
