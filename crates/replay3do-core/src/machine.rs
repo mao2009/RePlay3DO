@@ -224,6 +224,9 @@ impl Machine {
         self.debugger.start_event_trace(limit, filter);
         self.debugger.set_auto_module_detect(true);
         self.bus.enable_step_events(4096);
+        // Device-level CD events are the semantic source; the raw MMIO
+        // events remain available separately.
+        self.bus.cdrom.enable_events(4096);
     }
 
     /// Start structured tracing with the default filter.
@@ -234,6 +237,7 @@ impl Machine {
     pub fn stop_event_trace(&mut self) {
         self.debugger.stop_event_trace();
         self.bus.enable_step_events(0);
+        self.bus.cdrom.enable_events(0);
     }
 
     pub fn start_instruction_trace(&mut self, limit: usize) {
@@ -1385,6 +1389,17 @@ mod tests {
         assert_eq!(result.instructions, 0);
         assert!(result.halted);
         assert_eq!(m.frames, 0, "a halted CPU cannot complete guest time");
+    }
+
+    #[test]
+    fn event_trace_enables_and_disables_cd_device_events() {
+        let mut m = machine();
+        assert_eq!(m.bus.cdrom.event_limit, 0);
+        m.enable_event_trace(100);
+        assert_eq!(m.bus.cdrom.event_limit, 4096);
+        m.stop_event_trace();
+        assert_eq!(m.bus.cdrom.event_limit, 0);
+        assert!(m.bus.cdrom.events.is_empty());
     }
 
     #[test]
