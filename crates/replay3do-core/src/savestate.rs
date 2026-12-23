@@ -54,8 +54,16 @@ pub struct SaveState {
     pub reset_request: Option<ResetKind>,
     pub rom_overlay: bool,
     pub media_paths: Vec<PathBuf>,
+    /// Index into `media_paths` of the inserted/selected disc image.
     pub media_index: Option<usize>,
     pub media_ejected: bool,
+    /// Index of the selected media object *inside the selected disc image*
+    /// (a ZMD archive can contain several discs). It is NOT an index into
+    /// `media_paths`: the same disc can expose many media objects, and a
+    /// multi-disc playlist can have one media object per disc. 0 is the
+    /// default and is also valid after an eject (the tray keeps the selection
+    /// so it can be reopened). The range can only be checked against the disc
+    /// backend at restore time, never against `media_paths.len()`.
     pub media_selection: usize,
     pub swap_policy: String,
     pub frames: u64,
@@ -263,6 +271,17 @@ impl SaveState {
                     self.media_paths.len()
                 )));
             }
+        }
+        // A media selection is a choice inside a disc image, so it requires a
+        // selected image. Its upper bound is the disc's media count, which is
+        // only known after the backend is reopened; comparing it with
+        // media_paths.len() would reject legitimate states (an ejected tray,
+        // or a ZMD with more media objects than playlist entries).
+        if self.media_selection > 0 && self.media_index.is_none() {
+            return Err(StateError::Corrupt(format!(
+                "media_selection {} has no media_index to select inside",
+                self.media_selection
+            )));
         }
         if self.input_selected >= 2 {
             return Err(StateError::Corrupt(format!(
@@ -551,6 +570,32 @@ mod tests {
         ejected.media_ejected = true;
         ejected.media_selection = 1;
         assert!(SaveState::decode(&ejected.encode()).is_ok());
+
+        // The selection is an index inside the disc, not into media_paths:
+        // one playlist entry may expose many media objects.
+        let mut one_path_many_media = base.clone();
+        one_path_many_media.media_paths = vec![PathBuf::from("multi.zmd")];
+        one_path_many_media.media_index = Some(0);
+        one_path_many_media.media_selection = 7;
+        assert!(SaveState::decode(&one_path_many_media.encode()).is_ok());
+
+        // Multi-disc playlist: the selection belongs to the selected disc.
+        let mut multi_disc = base.clone();
+        multi_disc.media_paths = vec![
+            PathBuf::from("disc1.cue"),
+            PathBuf::from("disc2.cue"),
+            PathBuf::from("disc3.cue"),
+        ];
+        multi_disc.media_index = Some(2);
+        multi_disc.media_selection = 3;
+        assert!(SaveState::decode(&multi_disc.encode()).is_ok());
+
+        // A selection without a selected image cannot be restored.
+        let mut selection_without_index = base.clone();
+        selection_without_index.media_paths = vec![PathBuf::from("disc.cue")];
+        selection_without_index.media_index = None;
+        selection_without_index.media_selection = 1;
+        assert!(rejected(&selection_without_index));
 
         let mut input = base.clone();
         input.input_selected = 2;
