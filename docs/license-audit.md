@@ -563,7 +563,9 @@ derived timing constant.
 **CD fixed responses.** The response bytes for `0x82`, `0x8B`, `0x8C` and
 `0x8D` are not present in the available reference source, and this repository
 holds no independent evidence for them. They are reference-observed
-behavioural data.
+behavioural data. **Partially superseded at `2fc6711` (§16.10):** `0x8B` and
+`0x8C` are now derived from the inserted disc's TOC; `0x82`, `0x83` and
+`0x8D` remain observed data.
 
 **READ_ID.** ~~The reference implements `0x83` from an explicit persona
 (manufacturer `0x0010`, device `0x0001`, ...). RePlay3DO deliberately does not
@@ -811,3 +813,85 @@ Round-17 result at `mao2009/bullhead-r17` with the development build:
 **Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** Recording a
 finding in the baseline is not an exemption; only an Owner approval clears a
 blocker in `gate` mode.
+
+## 16.10 Round 19: independent re-derivation of the CD disc-info and TOC responses
+
+Round 19 starts from `5ad981a` on `mao2009/r19-c-provenance`. Unlike rounds
+16-18, this round replaces product code. It is a technical provenance result,
+not a legal decision.
+
+### 16.10.1 Provenance ledger entries
+
+| Field | `0x8B` READ_DISC_INFO | `0x8C` READ_TOC |
+|---|---|---|
+| Target file / function | `crates/replay3do-core/src/cdrom.rs`, `Cdrom::execute_packet`, arm `0x8B` | same, arm `0x8C` |
+| Old implementation origin | Fixed byte array captured from observed drive behaviour in round 6; no specification in this repository | same |
+| Suspicion | The payload was a constant `[0,1,1,0x47,0x0C,0x34]`; `0x47:0x0C:0x34` is exactly the absolute MSF of Psychic Detective Disc 1's physical lead-out, so it was disc-specific data, not a drive property | The payload was the constant track-1 TOC entry; it described one disc's geometry |
+| New specification basis | CD absolute addressing: a CD address is the LBA plus the 150-frame (two-second) lead-in. The drive's `disc_data` holds `msf_total` = lead-out in absolute MSF, `msf_current` = current sector in absolute MSF, and the first/last track numbers | The same `disc_data` holds the TOC entry array; entry 1 is `res0, CDCTL, track, res1, MSF, res2`, with `CDCTL = 0x14` for a data track (ADR 1 | data bit) and the track start in absolute MSF |
+| Evidence | Runtime save states written by the reference core (`~/opera-verify/**/*.state`, measured in this round): Psychic Detective Disc 1 `msf_total = 71:12:52` -> lead-out LBA 320302; Disc 2 `68:22:02` -> 307502; Disc 3 `70:38:42` -> 317742; another disc `59:15:65` -> 266540. In every state `msf_current = current_sector + 150`, which fixes the absolute-MSF convention. Disc 1's `0x8B` value is exactly the old constant, which confirms the old constant's meaning | The track-1 entry in the same states is `[0,0x14,1,0,0,2,0,0]`, i.e. start MSF 00:02:00 = LBA 0 + 150, exactly the old `0x8C` payload |
+| New implementation | `lba_to_msf` (inverse of `msf_to_lba`, saturating at 99:59:74) and the `0x8B` arm built from `MediaManager`'s TOC: `[0x8B, disc_id, first_track, last_track, total MSF, status]` | The `0x8C` arm built from the first TOC entry: `[0x8C, 0, CDCTL, track, 0, start MSF, 0, status]` |
+| Reference material | No external document was needed. CD MSF/LBA addressing and the Q-subchannel control/ADR byte are standard CD conventions (ECMA-130 / MMC); the media TOC is the repository's own `replay3do_media::DiscToc` | same |
+| Specification investigation | This session's agent, from the reference save states (SubQ Savant 1.4 Free, `opencode-go/subq-savant-1.4-free`) | same |
+| Implementation | Same agent and session | same |
+| Independence limit | The specification evidence comes from the reference core's saved runtime data, not from hardware documentation, and the same agent did both the investigation and the implementation. This is not a certified clean-room implementation. The measurements are reproducible by parsing the state files (chunk `XBUS`, CD-ROM payload `CDRM` v2) | same |
+| Tests | `disc_info_follows_the_inserted_media_geometry` (two image sizes give different MSF), `toc_response_is_the_first_track_entry`, `absolute_msf_matches_the_confirmed_disc_geometry` (the three confirmed lead-outs, round trip with `msf_to_lba`, saturation); the existing identification test now expects the derived 20-sector value. `cargo test --workspace`: 388 passed, 0 failed | same run |
+| Remaining legal / technical issues | The disc-id byte is still 0 (no source in the TOC); `0x8D`, `0x83` and `0x82` payloads remain observed data; no real disc image is present on this host in this session, so a boot-level regression could not be measured. The 5DO difference of about 300 sectors is still unexplained: the physical TOC lead-out for Disc 1 is confirmed as 320302, but 5DO's value could not be reproduced here | same |
+
+### 16.10.2 Result
+
+* Newly resolved provenance items: **2** (`0x8B`, `0x8C` fixed payloads
+  replaced by TOC-derived values).
+* The `0x8B` constant was not copied logic in the usual sense, but it was
+  disc-specific observed data embedded in the drive model; it now follows the
+  inserted media.
+* No license verdict changes. `0x8D`, `0x83`, `0x82`, the READ_ID persona, the
+  DSP encodings, the ROM wait figure and the MADAM width table remain
+  `PROVENANCE_REVIEW_REQUIRED` or interoperability data.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.**
+## 16.11 Round 19 D: hardened gate, pinned analyzer, resolved review findings
+
+Round 19 processes the nine license-related review findings that stayed open
+after round 18 (R17-CR01..07, LA17-CR01..02) and re-verifies Issue #4.
+
+| Item | Value |
+|---|---|
+| Analyzer | `license-analyzer` 0.1.0, commit `3435b43b0dd6d741c324718df71df096166ae9b8` (Draft PR `mao2009/license-analyzer-rs#6`) |
+| Binary SHA-256 | `97d9942c3d8b4d786b6bb798b6efb2b6de2a0f1b81d56ad5c80b5b544baa827e` (release profile, clean tree) |
+| Report schema | 1; reports now carry an `analysis` identity and every diagnostic a content `fingerprint` |
+| Baseline | `docs/license-analysis/baseline.json`, schema v2 with pinned run metadata; all approvals `pending` |
+| Gate self-tests | `scripts/test_license_gate.py` (11 tests: strict JSON, duplicate keys, approval invalidation, stale metadata, legacy migration, missing contract) |
+
+Measured with the pinned binary at `mao2009/r19-d-quality`:
+
+| Metric | Value |
+|---|---|
+| Findings | 22 (LIC012 x1, LIC016 x1, LIC023 x9, LIC024 x11) |
+| Blocking | 7, all LIC024 MAJOR on first-party crates without a license field |
+| Third-party license violations | 0 |
+| `gate` | FAILED: 7 unapproved LIC024 blockers + no contract check (8 failures) |
+| `diff` vs baseline | 0 added, 0 resolved, 0 changed |
+| `cargo deny check licenses` | FAILED on the same unlicensed first-party crates (not exempted) |
+
+What changed in the evidence chain:
+
+* The gate validates the report JSON strictly and rejects unknown
+  severity/disposition as a format error.
+* Reports are bound to their command kind, repository, source HEAD/prefix,
+  configuration digest, tool build and session; mixing reports is rejected.
+* The tool is pinned by full commit, binary SHA-256 and profile; a dirty build
+  is rejected in gate mode.
+* Approvals are bound to the finding fingerprint and all recorded content;
+  changed findings lose the approval.
+* The contract check runs when a contract exists, and its absence is a gate
+  failure, not a pass.
+* Upstream, build provenance is rebuilt on HEAD changes, license carriers are
+  classified as documents (structured license documents included, explicit
+  `license-file` honored), and ledger error classes are preserved.
+
+Fuzzing: `savestate_decode` ran 220,549,487 executions in 901 s without a
+crash (peak RSS 587 MB, 29 edges covered). Coverage is limited by the
+magic/version header; corpus seeding is follow-up work.
+
+**Verdict: unchanged - `MIT_ADOPTION_PENDING_LEGAL_REVIEW`.** No blocker was
+exempted, no license was changed, and no approval was granted.

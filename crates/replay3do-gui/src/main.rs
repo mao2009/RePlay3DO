@@ -288,8 +288,13 @@ impl App {
             self.handle_input();
             if self.machine.bus.media.has_disc() {
                 if !self.paused {
-                    let _ = self.machine.run_frame();
-                    self.frame += 1;
+                    // Count only completed frames: a debugger stop returns a
+                    // paused frame that will be resumed, not a new one.
+                    if let Ok(result) = self.machine.run_frame() {
+                        if !result.paused {
+                            self.frame += 1;
+                        }
+                    }
                 }
                 self.draw_game();
             } else {

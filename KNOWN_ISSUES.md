@@ -83,3 +83,12 @@ summary (`--json`) and log lines.
 |---|---|
 | KI-035 | Investigated further: the error `0xD13D1014` is an OS-defined constant of the `0xD13D10xx` family (present in the loaded Operator/FileSystem code), not garbage. The operamath module is byte-correct at `0x040F00` (disc LBA 306-308), its private folio node matches 5DO's, and a shell task object exists; the module entry is never started. Still open. |
 | KI-037 | A `cargo-fuzz` target for save-state decoding exists, but only that target has been run; the other targets listed in the round-17 plan (CD packets, XBUS, CUE/BIN, ZMD, MCP, ARM, DSP) are not covered yet. |
+
+## Round 20 A update (2026-12-23)
+
+| ID | New state |
+|---|---|
+| KI-035 | Still open. `OpenFolio("Operamath")` (SWI `0x10024`) is called at frame 332 and returns `0xD13D1014` at frame 929 after blocking for 597 frames. The kernel message send (`0x25990`/`0x25818`) returns `0xD556F101` for the PrivServer attempt and `0xD13D1014` for the NonPrivServer retry. The error value is stored at `0x1F2A5C` by PC `0x32440` from the literal at `0x32250`. The official meaning of the error is unconfirmed. |
+| KI-035 supersession | Round 17/19 statements that the module is "at `0x040F00`", that "no module entry or relocation code ever executes" and that 5DO's folio node is a reference are **superseded**. The `0x40000+` region is reused (branch table at frame 600, audio AIF at frame 3000), module code does execute in the `0x3xxxx` staging area, and 5DO's private-folio startup is HLE-like. Round 19's own PR #7 records the earlier wording; this section is the current state. |
+| KI-038 | Medium | Analysis | The round 19 B `swi_return` event was paired by order and reported the wrong SWI across task switches. Fixed in round 20 A by carrying the SWI return address and matching it on the supervisor exception return (`swi_return_is_not_paired_across_a_task_switch`). |
+| KI-039 | Medium | Boot | The PrivServer request path fails, but the PrivServer port (`0x26bb4` = `0x1b`) has not been decoded to an item/object/owner. It is treated as unverified, not as a valid port. |

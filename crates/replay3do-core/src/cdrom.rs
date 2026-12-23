@@ -57,12 +57,13 @@
 //!   media change or a reset. It does not overwrite the stored status.
 //! * `0x00` is the legacy two-byte form of that query (`0x82`, status).
 //!
-//! Fixed identity payloads (READ_ID and the disc/TOC/session responses) keep
-//! their observed payload bytes; only their trailing status byte is live.
+//! The disc-info (`0x8B`) and TOC (`0x8C`) payloads are computed from the
+//! inserted disc's TOC (see [`lba_to_msf`] and the handlers); their trailing
+//! status byte is live as well.
 //!
-//! # Provenance of the fixed responses
+//! # Provenance of the remaining fixed responses
 //!
-//! The response payloads for `0x82`, `0x83`, `0x8B`, `0x8C` and `0x8D` are
+//! The response payloads for `0x82`, `0x83` and `0x8D` are
 //! observed-reference-derived: they were captured from the reference drive
 //! implementation, not from hardware documentation, and this repository holds
 //! no independent evidence for the individual bytes. They are therefore
@@ -78,7 +79,7 @@
 
 use std::collections::VecDeque;
 
-use replay3do_media::MediaManager;
+use replay3do_media::{MediaManager, TrackKind};
 use serde::{Deserialize, Serialize};
 
 pub const SECTOR_SIZE: u32 = 2048;
@@ -243,6 +244,67 @@ pub struct CdromStats {
     pub response_overflows: u64,
 }
 
+/// Semantic CD/XBUS event recorded at the device processing point.
+///
+/// Events carry the request id of the command packet they belong to, so a
+/// command can be followed from its first byte to its sectors, error or
+/// interrupt. Raw MMIO accesses are a separate (bus-level) trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdEvent {
+    CommandByte {
+        request: u64,
+        value: u8,
+    },
+    PacketComplete {
+        request: u64,
+        command: u8,
+    },
+    CommandAccepted {
+        request: u64,
+        command: u8,
+        read: bool,
+    },
+    ReadBegin {
+        request: u64,
+        lba: u32,
+        sectors: u32,
+    },
+    SectorReady {
+        request: u64,
+        lba: u32,
+        queued: u32,
+    },
+    ReadError {
+        request: u64,
+        status: u32,
+    },
+    Interrupt {
+        request: u64,
+        delivered: bool,
+    },
+    Reset,
+    DiscChange {
+        inserted: bool,
+    },
+}
+
+impl CdEvent {
+    /// Stable short name for trace output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CommandByte { .. } => "command_byte",
+            Self::PacketComplete { .. } => "packet_complete",
+            Self::CommandAccepted { .. } => "command_accepted",
+            Self::ReadBegin { .. } => "read_begin",
+            Self::SectorReady { .. } => "sector_ready",
+            Self::ReadError { .. } => "read_error",
+            Self::Interrupt { .. } => "interrupt",
+            Self::Reset => "reset",
+            Self::DiscChange { .. } => "disc_change",
+        }
+    }
+}
+
 /// CD-ROM device state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cdrom {
@@ -287,6 +349,14 @@ pub struct Cdrom {
     out: VecDeque<u8>,
     response: VecDeque<u8>,
     pub stats: CdromStats,
+    /// Bounded semantic event log for the debugger (not saved).
+    #[serde(skip)]
+    pub events: std::collections::VecDeque<CdEvent>,
+    #[serde(skip)]
+    pub event_limit: usize,
+    /// Id of the current command packet; increments at its first byte.
+    #[serde(skip)]
+    pub request_id: u64,
 }
 
 impl Default for Cdrom {
@@ -326,6 +396,9 @@ impl Cdrom {
             out: VecDeque::new(),
             response: VecDeque::new(),
             stats: CdromStats::default(),
+            events: std::collections::VecDeque::new(),
+            event_limit: 0,
+            request_id: 0,
         }
     }
 
@@ -391,6 +464,30 @@ impl Cdrom {
         Ok(())
     }
 
+    /// Enable the bounded semantic event log (`0` disables and frees it).
+    pub fn enable_events(&mut self, limit: usize) {
+        self.event_limit = limit;
+        self.events.clear();
+        if limit == 0 {
+            self.events.shrink_to_fit();
+        }
+    }
+
+    /// Take the events recorded since the last drain.
+    pub fn take_events(&mut self) -> Vec<CdEvent> {
+        self.events.drain(..).collect()
+    }
+
+    fn push_event(&mut self, event: CdEvent) {
+        if self.event_limit == 0 {
+            return;
+        }
+        if self.events.len() == self.event_limit {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
     pub fn reset(&mut self) {
         self.status = 0;
         self.poll = 0x0F;
@@ -410,6 +507,7 @@ impl Cdrom {
         self.ctrl_poldev = 0;
         self.ctrl_cmd_len = 0;
         self.ctrl_status.clear();
+        self.push_event(CdEvent::Reset);
     }
 
     /// Called by the machine when a disc is inserted or ejected.
@@ -442,6 +540,7 @@ impl Cdrom {
         self.last_read_error = false;
         self.last_status = None;
         self.stats.disc_changes += 1;
+        self.push_event(CdEvent::DiscChange { inserted });
     }
 
     /// Raise the media-change notification on both representations at once.
@@ -471,6 +570,15 @@ impl Cdrom {
     /// assertions are re-evaluated every step and are deliberately not
     /// counted, which would otherwise inflate the counter per instruction.
     pub fn take_interrupt(&mut self) -> bool {
+        let delivered = self.take_interrupt_inner();
+        self.push_event(CdEvent::Interrupt {
+            request: self.request_id,
+            delivered,
+        });
+        delivered
+    }
+
+    fn take_interrupt_inner(&mut self) -> bool {
         // The interrupt request is a device-level line, not an MMIO window
         // view: the XBUS selection only chooses which register bank a load
         // or store addresses. A pending drive or controller condition keeps
@@ -758,15 +866,25 @@ impl Cdrom {
                 self.status &= !STATUS_ERROR;
                 self.last_read_error = false;
                 self.out.extend(buf.iter().copied());
+                let lba = self.current_lba;
                 self.current_lba = self.current_lba.wrapping_add(1);
                 self.pending_sectors -= 1;
                 self.stats.sectors_read += 1;
+                self.push_event(CdEvent::SectorReady {
+                    request: self.request_id,
+                    lba,
+                    queued: self.out.len() as u32,
+                });
                 true
             }
             Ok(false) | Err(_) => {
                 // A failed sector must not leave the normal READ completion
                 // as the final status; replace it with the error status.
                 self.fail_read();
+                self.push_event(CdEvent::ReadError {
+                    request: self.request_id,
+                    status: self.status,
+                });
                 false
             }
         }
@@ -843,6 +961,11 @@ impl Cdrom {
             return;
         }
         for &b in bytes {
+            if self.packet.is_empty() {
+                self.request_id = self.request_id.wrapping_add(1);
+            }
+            let request = self.request_id;
+            self.push_event(CdEvent::CommandByte { request, value: b });
             // ABORT is executed on its opcode byte alone (the reference
             // parser checks `cmd[0] == 0x08` before the seven-byte count).
             // Without this a one-byte ABORT would consume the next six bytes
@@ -856,6 +979,10 @@ impl Cdrom {
                 let packet: [u8; PACKET_LEN] =
                     self.packet.as_slice().try_into().expect("length checked");
                 self.packet.clear();
+                self.push_event(CdEvent::PacketComplete {
+                    request,
+                    command: packet[0],
+                });
                 self.execute_packet(packet, media);
             }
         }
@@ -890,6 +1017,12 @@ impl Cdrom {
         self.stats.last_command = packet[0];
         self.last_command = packet[0];
         self.refresh_disc_info(media);
+        let request = self.request_id;
+        self.push_event(CdEvent::CommandAccepted {
+            request,
+            command: packet[0],
+            read: packet[0] == 0x10,
+        });
         match packet[0] {
             0x00 => {
                 // Legacy form of the 0x82 query. The observed first byte is
@@ -912,10 +1045,19 @@ impl Cdrom {
                 if !self.read_range_valid(lba, count) {
                     self.command_name = "READ (error)".into();
                     self.fail_read();
+                    self.push_event(CdEvent::ReadError {
+                        request,
+                        status: self.status,
+                    });
                     return;
                 }
                 self.current_lba = lba;
                 self.pending_sectors = count;
+                self.push_event(CdEvent::ReadBegin {
+                    request,
+                    lba,
+                    sectors: count,
+                });
                 self.push_response(&[CMD_READ, self.drive_status()]);
             }
             0x80 => {
@@ -969,40 +1111,72 @@ impl Cdrom {
                 self.push_response(&response);
             }
             0x8B => {
-                // READ_DISC_INFO.
-                // Provenance: observed reference response, no independent
-                // evidence for the individual bytes.
+                // READ_DISC_INFO: `[opcode, disc_id, first_track,
+                // last_track, total MSF, status]`.
+                //
+                // Derived from the inserted disc's TOC rather than from a
+                // captured response: the total MSF is the TOC lead-out in
+                // absolute MSF (the lead-out LBA plus the 150-frame
+                // two-second lead-in), and the track bytes are the TOC's
+                // first and last track numbers. The disc-id byte has no
+                // source in the TOC and stays 0 (the value measured on every
+                // reference disc). With no disc there is no geometry to
+                // report, so those fields are 0.
                 self.command_name = "READ_DISC_INFO".into();
-                // Observed persona payload (disc id, tracks, total MSF); the
-                // trailing status is live.
+                let (disc_id, first, last, total) = match media.toc() {
+                    Some(toc) if !toc.tracks.is_empty() => {
+                        let first = toc.tracks.first().map(|t| t.number).unwrap_or(1);
+                        let last = toc.tracks.last().map(|t| t.number).unwrap_or(first);
+                        (0, first, last, lba_to_msf(toc.leadout_lba))
+                    }
+                    _ => (0, 0, 0, [0, 0, 0]),
+                };
                 self.push_response(&[
                     0x8B,
-                    0x00,
-                    0x01,
-                    0x01,
-                    0x47,
-                    0x0C,
-                    0x34,
+                    disc_id,
+                    first,
+                    last,
+                    total[0],
+                    total[1],
+                    total[2],
                     self.drive_status(),
                 ]);
             }
             0x8C => {
-                // READ_TOC.
-                // Provenance: observed reference response, no independent
-                // evidence for the individual bytes.
+                // READ_TOC: the eight-byte TOC entry of the first track
+                // (`res0, CDCTL, track, res1, MSF, res2`) followed by the
+                // live status byte.
+                //
+                // Derived from the inserted disc's TOC. CDCTL is the Q
+                // sub-channel control/ADR byte: ADR 1 in the high nibble,
+                // plus the data-track bit for data tracks. Start MSF is the
+                // track's start LBA in absolute MSF. Pre-emphasis and copy
+                // control bits are not modelled (no source in the TOC), so
+                // an audio track reports the plain audio control byte.
                 self.command_name = "READ_TOC".into();
-                self.push_response(&[
-                    0x8C,
-                    0x00,
-                    0x14,
-                    0x01,
-                    0x00,
-                    0x00,
-                    0x02,
-                    0x00,
-                    0x00,
-                    self.drive_status(),
-                ]);
+                let entry = media.toc().and_then(|toc| toc.tracks.first().cloned());
+                let mut response = [0x8C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                if let Some(track) = entry {
+                    let control = match track.kind {
+                        TrackKind::Data => 0x14,
+                        TrackKind::Audio => 0x10,
+                    };
+                    let start = lba_to_msf(track.start_lba);
+                    response = [
+                        0x8C,
+                        0,
+                        control,
+                        track.number,
+                        0,
+                        start[0],
+                        start[1],
+                        start[2],
+                        0,
+                        0,
+                    ];
+                }
+                response[response.len() - 1] = self.drive_status();
+                self.push_response(&response);
             }
             0x8D => {
                 // READ_SESSION_INFO.
@@ -1168,6 +1342,27 @@ pub fn msf_to_lba(minutes: u8, seconds: u8, frames: u8) -> u32 {
     absolute.saturating_sub(150)
 }
 
+/// Absolute MSF address of an LBA: `[minutes, seconds, frames]`.
+///
+/// This is the inverse of [`msf_to_lba`]: CD addresses count from the start of
+/// the two-second (150-frame) lead-in, so the absolute frame count is
+/// `lba + 150`. The drive reports disc and track addresses in this space (the
+/// reference's `disc_data` stores `msf_total = leadout + 150` and
+/// `msf_current = current_sector + 150`, verified against its runtime save
+/// states).
+///
+/// A CD address is at most 99:59:74; larger inputs (a corrupt or oversized
+/// image) saturate there instead of wrapping the one-byte fields.
+pub fn lba_to_msf(lba: u32) -> [u8; 3] {
+    let absolute = lba.saturating_add(150);
+    let minutes = absolute / (60 * 75);
+    let rest = absolute % (60 * 75);
+    if minutes > 99 {
+        return [99, 59, 74];
+    }
+    [minutes as u8, (rest / 75) as u8, (rest % 75) as u8]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,13 +1373,19 @@ mod tests {
     use std::io::Write;
 
     fn iso(dir: &std::path::Path) -> std::path::PathBuf {
-        let path = dir.join("disc.iso");
-        let mut data = vec![0u8; 2048 * 20];
+        iso_sized(dir, 20)
+    }
+
+    /// ISO image with `sectors` 2048-byte sectors, used to exercise responses
+    /// that depend on the disc geometry.
+    fn iso_sized(dir: &std::path::Path, sectors: u32) -> std::path::PathBuf {
+        let path = dir.join(format!("disc-{sectors}.iso"));
+        let mut data = vec![0u8; 2048 * sectors as usize];
         let pvd = &mut data[16 * 2048..17 * 2048];
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[40..44].copy_from_slice(b"TEST");
-        pvd[80..84].copy_from_slice(&20u32.to_le_bytes());
+        pvd[80..84].copy_from_slice(&sectors.to_le_bytes());
         for (i, b) in data[18 * 2048..19 * 2048].iter_mut().enumerate() {
             *b = (i & 0xFF) as u8;
         }
@@ -1250,11 +1451,92 @@ mod tests {
         let response: Vec<u8> = (0..cd.queued_status())
             .map(|_| cd.read_status_byte() as u8)
             .collect();
+        // A 20-sector image: absolute MSF of the lead-out is LBA 20 + 150 =
+        // 00:02:20.
+        assert_eq!(response, vec![0x8B, 0, 1, 1, 0, 2, 0x14, RESPONSE_END]);
+        assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn disc_info_follows_the_inserted_media_geometry() {
+        // The payload is the disc's own TOC geometry, so two different image
+        // sizes must produce two different responses (the old fixed value
+        // could not). LBA 100 + 150 = 250 frames = 00:03:25.
+        for (sectors, expected) in [
+            (20u32, [0x8B, 0, 1, 1, 0, 2, 0x14]),
+            (100, [0x8B, 0, 1, 1, 0, 3, 25]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut media = media(&iso_sized(dir.path(), sectors));
+            let mut cd = Cdrom::new();
+            send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+            let response: Vec<u8> = (0..cd.queued_status())
+                .map(|_| cd.read_status_byte() as u8)
+                .collect();
+            let mut expected = expected.to_vec();
+            expected.push(RESPONSE_END);
+            assert_eq!(response, expected, "{sectors}-sector image");
+        }
+    }
+
+    #[test]
+    fn toc_response_is_the_first_track_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso_sized(dir.path(), 100));
+        let mut cd = Cdrom::new();
+        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        // res0, CDCTL (ADR 1 | data track), track 1, res1, start MSF 00:02:00,
+        // res2, status. The start MSF is track 1's LBA 0 + 150 frames.
+        let response: Vec<u8> = (0..cd.queued_status())
+            .map(|_| cd.read_status_byte() as u8)
+            .collect();
         assert_eq!(
             response,
-            vec![0x8B, 0, 1, 1, 0x47, 0x0C, 0x34, RESPONSE_END]
+            vec![0x8C, 0, 0x14, 1, 0, 0, 2, 0, 0, RESPONSE_END]
         );
-        assert_eq!(cd.stats.commands, 1);
+    }
+
+    #[test]
+    fn disc_info_and_toc_without_a_disc_report_no_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut media = media(&iso(dir.path()));
+        let mut cd = Cdrom::new();
+        media.eject();
+        cd.notify_disc_change(false);
+        send(&mut cd, &mut media, [0x8B, 0, 0, 0, 0, 0, 0]);
+        let info = drain_status(&mut cd);
+        assert_eq!(&info[..7], &[0x8B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            info[7] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no disc geometry is reported"
+        );
+        send(&mut cd, &mut media, [0x8C, 0, 0, 0, 0, 0, 0]);
+        let toc = drain_status(&mut cd);
+        assert_eq!(&toc[..9], &[0x8C, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            toc[9] & (DRIVE_STATUS_DISC_IN | DRIVE_STATUS_SPIN_UP),
+            0,
+            "no TOC entry is reported"
+        );
+    }
+
+    #[test]
+    fn absolute_msf_matches_the_confirmed_disc_geometry() {
+        // TOC lead-outs measured from the reference disc_data in its runtime
+        // save states (Psychic Detective discs 1-3, leadout LBA): the disc
+        // info MSF is the absolute address, so these are the exact bytes the
+        // drive returns for those discs.
+        assert_eq!(lba_to_msf(320302), [0x47, 0x0C, 0x34]);
+        assert_eq!(lba_to_msf(307502), [68, 22, 2]);
+        assert_eq!(lba_to_msf(317742), [70, 38, 42]);
+        // Inverse of the read-command address conversion on round numbers.
+        for lba in [0u32, 1, 74, 75, 149, 150, 227, 320302] {
+            let [m, s, f] = lba_to_msf(lba);
+            assert_eq!(msf_to_lba(m, s, f), lba);
+        }
+        // A CD address saturates at 99:59:74 rather than wrapping a byte.
+        assert_eq!(lba_to_msf(u32::MAX), [99, 59, 74]);
     }
 
     #[test]
