@@ -437,6 +437,29 @@ fn undefined_from_user_saves_spsr() {
 }
 
 #[test]
+fn empty_ldm_stm_lists_take_undefined_without_transfer() {
+    // CR-P2-01: an empty register list is not a silent PC/base transfer in
+    // this interpreter; it takes the undefined exception exactly once,
+    // like every other unsupported encoding, and moves no memory.
+    for load in [true, false] {
+        let mut bus = Flat::new();
+        bus.write_word(0x800, 0xDEAD_BEEF);
+        bus.load(&[
+            0xE3A0_0B02, // mov r0,#0x800
+            block(false, true, false, true, load, 0, 0),
+        ]);
+        let mut cpu = Arm60::new();
+        cpu.run(&mut bus, 2);
+        assert_eq!(cpu.r[15], replay3do_cpu::VECTOR_UNDEFINED, "load={load}");
+        assert_eq!(cpu.mode, Mode::Undefined, "load={load}");
+        assert_eq!(cpu.stats.undefined, 1, "load={load}");
+        assert_eq!(cpu.exceptions.undefined, 1, "load={load}");
+        assert_eq!(cpu.r[0], 0x800, "no writeback transfer, load={load}");
+        assert_eq!(bus.read_word(0x800), 0xDEAD_BEEF, "memory untouched");
+    }
+}
+
+#[test]
 fn data_abort_from_user_sets_lr_and_spsr() {
     let mut cpu = Arm60::new();
     cpu.mode = Mode::User;

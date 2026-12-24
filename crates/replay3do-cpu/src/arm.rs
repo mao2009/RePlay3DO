@@ -1186,11 +1186,13 @@ impl Arm60 {
 
         if list == 0 {
             // ARMv3 documents an empty list as transferring PC and the base
-            // register. That quirk is not implemented: the encoding is
-            // recorded as undefined rather than silently moving 64 bytes.
-            self.stats.undefined += 1;
-            self.stats.last_undefined = insn;
-            self.exceptions.undefined += 1;
+            // register, but that quirk is not part of the ARM60 integer
+            // instruction set and treating it as an ordinary transfer would
+            // silently move registers and the base/PC. The consistent ARM60
+            // behaviour is to raise the undefined-instruction exception, the
+            // same as every other unsupported or unexpected encoding in this
+            // interpreter.
+            self.take_undefined(insn);
             return;
         }
 
