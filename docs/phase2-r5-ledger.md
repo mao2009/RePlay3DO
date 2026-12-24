@@ -64,7 +64,7 @@ The following worker changes were integrated into PR #19 after source inspection
 
 ### Integrated verification and real-game run
 
-At integrated source HEAD `d400fbb2c358bcee0045576cee96b3b38a9cf876`:
+At integrated source HEAD `3a618f82971858b93f5817f72a9ed44e70671fed`:
 
 - `cargo fmt --all -- --check`: PASS.
 - `cargo test --offline --workspace`: **578 passed, 0 failed** (per-crate result sum).
@@ -72,6 +72,7 @@ At integrated source HEAD `d400fbb2c358bcee0045576cee96b3b38a9cf876`:
 - `cargo build --offline --release -p replay3do-libretro`: PASS; `scripts/check-libretro-abi.sh`: 25/25 symbols.
 - `cargo deny check licenses`: FAIL on the existing 12 first-party crates without approved license metadata. No license or deny exception was added.
 - Same local BIOS and anonymized Disc 1, `replay3do run --frames 1000 --no-audio --json`: 1000 frames completed; CD commands 114, sectors 87, SWI 207, FIQ 1784, XBUS DMA 26, Undefined 0, final PC `0x284f4` in usr mode. Boot diagnostics still report `couldn't open 'Operamath' folio`; no title screen/gameplay/input playthrough was reached. This run is not a proof that the pbus change caused the higher counters; no same-condition old/new causal comparison has yet been completed.
+- A second 1000-frame trace with `--write-trace 0x360cc`, `0x26bc0-0x26bcf`, and `0x36000-0x37000` retained two `direct_ram_write:xbus_dma` markers (`0x36500+0x800`, `0x364e0+0x800`) overlapping the broad task range. No retained marker overlapped the exact `0x360cc` spin word or `0x26bc0` item-table window. This is observation evidence, not a causal fix.
 
 ## Independent review (pin `d400fbb2c358bcee0045576cee96b3b38a9cf876`, base `ea0963726644bc8b8dc2788d10f729ad8f282ab8`)
 
