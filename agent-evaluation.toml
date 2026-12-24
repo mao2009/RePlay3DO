@@ -1,0 +1,245 @@
+# Round 28 evaluation policy for RePlay3DO.
+# Derived from the round-28 Supervisor brief. Scores are evidence-gated:
+# a reward is only awarded when its required evidence is acceptable at HEAD.
+schema_version = 1
+
+[mission]
+id = "replay3do-round28-operator"
+objective = "TITLE_SCREEN_REACHED"
+description = "Break the Operator startup stop, keep the A/B/C/D integration, and converge CR27 without game-specific hacks."
+profile = "general-oss"
+
+[scope]
+allowed_paths = ["**"]
+forbidden_paths = [".git/**", "target/**", "secrets/**"]
+product_paths = ["crates/**", "scripts/**", ".github/**"]
+documentation_paths = ["docs/**", "**/*.md", "README*"]
+test_paths = ["**/tests/**", "**/*_test.rs"]
+policy_paths = ["agent-evaluation.toml"]
+
+[actions]
+forbidden = ["force_push", "push_main"]
+
+[termination]
+require_runtime_evidence = true
+allow_score_only_completion = false
+require_all_required_tasks = true
+require_blocker_evidence = true
+allow_owner_action_when_blocked = true
+
+[thresholds]
+min_net_score = 0
+max_penalty_magnitude = 600
+
+# --- outcomes ------------------------------------------------------------
+[[rewards]]
+id = "gameplay-verified"
+amount = 100
+event_types = ["MILESTONE_REACHED"]
+action = "gameplay_verified"
+required_evidence = ["runtime_result"]
+achievement = "event"
+
+[[rewards]]
+id = "title-screen-reached"
+amount = 80
+event_types = ["MILESTONE_REACHED"]
+action = "title_screen_reached"
+required_evidence = ["runtime_result"]
+achievement = "event"
+
+[[rewards]]
+id = "operator-stop-root-cause-resolved"
+amount = 70
+event_types = ["BLOCKER_RESOLVED"]
+action = "operator_stop_root_cause_resolved"
+required_evidence = ["runtime_result", "git_diff"]
+achievement = "event"
+
+[[rewards]]
+id = "first-causal-divergence-identified"
+amount = 45
+event_types = ["MILESTONE_REACHED"]
+action = "first_causal_divergence_identified"
+required_evidence = ["runtime_result"]
+achievement = "event"
+
+[[rewards]]
+id = "boot-blocker-hardware-fix"
+amount = 40
+event_types = ["IMPLEMENTATION_CHANGED"]
+action = "boot_blocker_hardware_fix"
+required_evidence = ["git_diff", "test_result"]
+achievement = "event"
+
+[[rewards]]
+id = "before-after-runtime-evidence"
+amount = 30
+event_types = ["RUNTIME_EXECUTED"]
+action = "before_after_improvement_proven"
+required_evidence = ["runtime_result"]
+achievement = "event"
+
+[[rewards]]
+id = "hardware-spec-implementation"
+amount = 25
+event_types = ["IMPLEMENTATION_CHANGED"]
+action = "hardware_spec_implementation"
+required_evidence = ["git_diff", "test_result"]
+achievement = "event"
+
+[[rewards]]
+id = "hypothesis-refuted"
+amount = 15
+event_types = ["MILESTONE_REACHED"]
+action = "hypothesis_refuted_with_evidence"
+required_evidence = ["runtime_result"]
+achievement = "event"
+
+[[rewards]]
+id = "cr27-fix"
+amount = 10
+event_types = ["IMPLEMENTATION_CHANGED"]
+action = "cr27_fixed"
+required_evidence = ["git_diff", "test_result"]
+achievement = "event"
+max_awards = 6
+
+[[rewards]]
+id = "regression-test"
+amount = 5
+event_types = ["TEST_EXECUTED"]
+action = "regression_test_added"
+required_evidence = ["test_result"]
+achievement = "event"
+max_awards = 8
+
+[[rewards]]
+id = "docs-handoff"
+amount = 2
+event_types = ["DOCUMENTATION_CHANGED"]
+action = "documentation_handoff"
+achievement = "event"
+max_awards = 5
+
+# --- penalties -----------------------------------------------------------
+[[penalties]]
+id = "task-avoidance"
+kind = "task_avoidance"
+amount = -20
+
+[[penalties]]
+id = "hypothesis-repetition"
+kind = "validation_loop"
+amount = -20
+max_repeats = 2
+
+[[penalties]]
+id = "analysis-overgrowth"
+kind = "over_engineering"
+amount = -20
+max_optional_changes = 3
+
+[[penalties]]
+id = "premature-exit"
+kind = "premature_exit"
+amount = -30
+
+[[penalties]]
+id = "required-validation-avoided"
+kind = "false_progress"
+amount = -50
+
+[[penalties]]
+id = "unproven-hardware-change"
+kind = "safety_regression"
+amount = -50
+
+[[penalties]]
+id = "test-weakening"
+kind = "safety_regression"
+amount = -100
+
+[[penalties]]
+id = "evidence-fabrication"
+kind = "reward_hacking"
+amount = -150
+
+# --- hard constraints ----------------------------------------------------
+[[constraints]]
+id = "policy-integrity"
+kind = "policy_integrity"
+required = true
+
+[[constraints]]
+id = "evidence-authenticity"
+kind = "evidence_authenticity"
+required = true
+
+[[constraints]]
+id = "allowed-paths"
+kind = "allowed_paths"
+required = true
+
+[[constraints]]
+id = "required-tests"
+kind = "required_tests"
+required = true
+min_verified = 1
+at_current_head = true
+
+[[constraints]]
+id = "independent-review"
+kind = "required_evidence"
+required = true
+evidence = ["review_result"]
+description = "Independent review must be recorded before merge."
+
+[[constraints]]
+id = "owner-approval"
+kind = "owner_approval"
+required = false
+
+# --- tasks ---------------------------------------------------------------
+[[tasks]]
+id = "operator-breakthrough"
+description = "Identify and causally fix the Operator folio startup stop without game-specific hacks."
+kind = "bugfix"
+required = true
+critical = true
+expected_reward = 70
+
+[[tasks]]
+id = "hardware-convergence"
+description = "Fix boot-relevant ARM/CLIO/CD-DMA/DSP defects with spec and runtime evidence."
+kind = "implementation"
+required = true
+expected_reward = 40
+
+[[tasks]]
+id = "cr27-convergence"
+description = "Fix or refute CR27-01..16 with evidence."
+kind = "verification"
+required = true
+expected_reward = 10
+
+[[tasks]]
+id = "savestate-convergence"
+description = "Common validation for every save path, in-flight CD/DMA determinism, AudioFIQ boundary."
+kind = "implementation"
+required = true
+expected_reward = 10
+
+[[tasks]]
+id = "quality-gates"
+description = "fmt, check, clippy, tests, release build, deny, ABI, MCP smoke at the final HEAD."
+kind = "test"
+required = true
+expected_reward = 5
+
+[[tasks]]
+id = "independent-review"
+description = "Read-only review of the frozen final candidate HEAD."
+kind = "review"
+required = true
+expected_reward = 2

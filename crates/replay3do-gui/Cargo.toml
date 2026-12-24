@@ -1,0 +1,17 @@
+[package]
+name = "replay3do-gui"
+description = "Minimal desktop GUI for RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "replay3do-gui"
+path = "src/main.rs"
+
+[dependencies]
+replay3do-core.workspace = true
+minifb.workspace = true
+font8x8 = "0.3"

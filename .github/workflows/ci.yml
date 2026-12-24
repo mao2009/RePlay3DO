@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "mao2009/**"]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build
+        run: cargo build --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Dependency licenses and sources (blocking)
+        run: cargo deny check licenses bans sources
+      # Known advisories are tracked in KNOWN_ISSUES.md (KI-027 zip via
+      # zmd-core, KI-028 bincode). The step stays visible but does not hide
+      # them behind an allow-list.
+      - name: Dependency advisories (non-blocking, see KI-027/KI-028)
+        continue-on-error: true
+        run: cargo deny check advisories
+
+  libretro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build libretro core
+        run: cargo build --release -p replay3do-libretro
+      - name: Check exported ABI
+        run: sh scripts/check-libretro-abi.sh
+
+  android-libretro:
+    runs-on: ubuntu-latest
+    # Cross-compiles the libretro core for Android arm64 when an NDK is available.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android arm64 libretro core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          if [ -z "$ANDROID_NDK_HOME" ]; then
+            # A skipped build is not a passing build. Keep the job green so
+            # unrelated PRs are not blocked, but report the state explicitly.
+            echo "::warning title=Android libretro unverified::No Android NDK is configured; the aarch64-linux-android build was NOT run."
+            echo "Android libretro cross-build: BLOCKED_ENVIRONMENT (not verified)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/bin/aarch64-linux-android21-clang
+          cargo build --release -p replay3do-libretro --target aarch64-linux-android

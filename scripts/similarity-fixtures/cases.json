@@ -1,0 +1,174 @@
+{
+  "description": "Self-authored synthetic fixtures for scripts/code-similarity.py. Every reference and candidate is written for this repository; no third-party code is copied here.",
+  "similarity": [
+    {
+      "id": "exact-copy",
+      "candidate": "candidates/exact_copy.c",
+      "expect_detected": true,
+      "expect_signals": [
+        "local"
+      ],
+      "min_longest": 20,
+      "notes": "Verbatim copy of references/ref_switch.c."
+    },
+    {
+      "id": "renamed-identifiers",
+      "candidate": "candidates/renamed.c",
+      "expect_detected": true,
+      "expect_signals": [
+        "local"
+      ],
+      "min_longest": 20,
+      "notes": "Matrix multiply with every identifier renamed."
+    },
+    {
+      "id": "c-to-rust-translation",
+      "candidate": "candidates/translated.rs",
+      "expect_detected": true,
+      "expect_signals": [
+        "local"
+      ],
+      "min_longest": 12,
+      "notes": "Switch decoder translated to a Rust match; cross-language canonicalization."
+    },
+    {
+      "id": "embedded-port",
+      "candidate": "candidates/embedded_port.rs",
+      "expect_detected": true,
+      "expect_signals": [
+        "local"
+      ],
+      "min_longest": 16,
+      "max_whole_file": 0.3,
+      "notes": "Small checksum port inside a large unrelated file: whole-file stays low, local match must survive."
+    },
+    {
+      "id": "distinctive-constant",
+      "candidate": "candidates/constant_copy.c",
+      "expect_detected": true,
+      "expect_signals": [
+        "constant"
+      ],
+      "notes": "One magic constant (0x5A17C3E9) reused in otherwise new code."
+    },
+    {
+      "id": "fixed-response-sequence",
+      "candidate": "candidates/response_copy.rs",
+      "expect_detected": true,
+      "expect_signals": [
+        "table"
+      ],
+      "notes": "The 16-byte probe response table copied into a Rust const."
+    },
+    {
+      "id": "unrelated-code",
+      "candidate": "candidates/unrelated.c",
+      "expect_detected": false,
+      "notes": "Independent ring buffer; must not be flagged."
+    },
+    {
+      "id": "common-programming-pattern",
+      "candidate": "candidates/common_pattern.c",
+      "expect_detected": false,
+      "notes": "A generic scan loop sharing shape with references/ref_common.c; a flag here is a false positive."
+    }
+  ],
+  "lexer": [
+    {
+      "id": "rust-edge-cases",
+      "file": "lexer/rust_edge_cases.rs",
+      "lang": "rust",
+      "min_kinds": {
+        "lifetime": 6,
+        "char": 3,
+        "string": 3,
+        "number": 4
+      },
+      "expect_contains": [
+        [
+          "lifetime",
+          "'a"
+        ],
+        [
+          "char",
+          "'x'"
+        ]
+      ],
+      "expect_absent_texts": [
+        "ZQLINEMARKER"
+      ],
+      "expect_numbers": [
+        [
+          "0x1F_u32",
+          "31"
+        ],
+        [
+          "1_000",
+          "1000"
+        ],
+        [
+          "0b1010",
+          "10"
+        ],
+        [
+          "1.5e-3f64",
+          "0.0015"
+        ]
+      ]
+    },
+    {
+      "id": "c-edge-cases",
+      "file": "lexer/c_edge_cases.c",
+      "lang": "c",
+      "min_kinds": {
+        "char": 3,
+        "string": 1,
+        "number": 4
+      },
+      "expect_contains": [
+        [
+          "char",
+          "'\\''"
+        ]
+      ],
+      "expect_absent_texts": [
+        "ZQBLOCKMARKER",
+        "ZQLINEMARKER"
+      ],
+      "expect_numbers": [
+        [
+          "0755",
+          "493"
+        ],
+        [
+          "0x10UL",
+          "16"
+        ],
+        [
+          "18446744073709551615ULL",
+          "18446744073709551615"
+        ]
+      ]
+    },
+    {
+      "id": "rust-ambiguous",
+      "file": "lexer/rust_ambiguous.rs",
+      "lang": "rust",
+      "min_kinds": {
+        "lifetime": 4,
+        "char": 3
+      },
+      "expect_contains": [
+        [
+          "lifetime",
+          "'_"
+        ]
+      ],
+      "expect_absent_texts": [
+        "ZQNESTEDMARKER",
+        "nested",
+        "still"
+      ]
+    }
+  ]
+}

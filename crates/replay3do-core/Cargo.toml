@@ -1,0 +1,21 @@
+[package]
+name = "replay3do-core"
+description = "3DO machine, bus, media integration and save states for RePlay3DO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+replay3do-cpu.workspace = true
+replay3do-dsp.workspace = true
+replay3do-madam.workspace = true
+replay3do-clio.workspace = true
+replay3do-media.workspace = true
+replay3do-trace.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+postcard.workspace = true
+crc32fast = "1"
+tempfile = "3"

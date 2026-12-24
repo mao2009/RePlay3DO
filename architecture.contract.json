@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "layers": [
+    {
+      "name": "devices",
+      "description": "CPU and hardware device models; must not depend on the machine or front ends.",
+      "crates": [
+        "replay3do-cpu",
+        "replay3do-dsp",
+        "replay3do-madam",
+        "replay3do-clio",
+        "replay3do-media"
+      ]
+    },
+    {
+      "name": "analysis",
+      "description": "Reusable analysis libraries (tracing, normalization, disassembly) with no dependency on the machine or front ends.",
+      "crates": [
+        "replay3do-trace"
+      ]
+    },
+    {
+      "name": "core",
+      "description": "Machine integration; may depend on device models.",
+      "crates": [
+        "replay3do-core"
+      ]
+    },
+    {
+      "name": "frontends",
+      "description": "User interfaces; depend on the core, never the other way round.",
+      "crates": [
+        "replay3do-cli",
+        "replay3do",
+        "replay3do-mcp",
+        "replay3do-libretro",
+        "replay3do-gui"
+      ]
+    },
+    {
+      "name": "tests",
+      "description": "Integration tests.",
+      "crates": [
+        "replay3do-test"
+      ]
+    }
+  ],
+  "rules": {
+    "allow": [
+      {
+        "from": "core",
+        "to": "devices"
+      },
+      {
+        "from": "core",
+        "to": "analysis"
+      },
+      {
+        "from": "frontends",
+        "to": "analysis"
+      },
+      {
+        "from": "frontends",
+        "to": "core"
+      },
+      {
+        "from": "tests",
+        "to": "core"
+      },
+      {
+        "from": "tests",
+        "to": "devices"
+      }
+    ],
+    "deny": [
+      {
+        "from": "devices",
+        "to": "core",
+        "reason": "Device models must stay independent of the machine."
+      },
+      {
+        "from": "devices",
+        "to": "frontends"
+      },
+      {
+        "from": "core",
+        "to": "frontends",
+        "reason": "The core must not depend on a front end."
+      }
+    ],
+    "banned_apis": [],
+    "denied_external_crates": [],
+    "unsafe_policy": {
+      "mode": "warn"
+    }
+  },
+  "unclassified": {
+    "mode": "deny"
+  }
+}
