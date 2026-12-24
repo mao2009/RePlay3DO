@@ -472,12 +472,19 @@ impl DeviceBus {
         let length = self.madam.peek(REG_DMA8_LEN) as i32;
         if length >= 0 {
             let mut remaining = length as u32;
+            // Track the write offset in 64 bits so a destination near the
+            // 24-bit wrap cannot wrap the register back into RAM and
+            // overwrite low memory (review F-1).
+            let base = dest as u64;
+            let mut written: u64 = 0;
             loop {
                 // Sludge word first, then one word per 4 length bytes.
-                let a = dest as usize;
-                if a + 4 <= self.ram.len() {
+                let a = base + written;
+                if a + 4 <= self.ram.len() as u64 {
+                    let a = a as usize;
                     self.ram[a..a + 4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
                 }
+                written += 4;
                 dest = dest.wrapping_add(4);
                 progress = progress.wrapping_add(4);
                 if remaining == 0 {
@@ -1221,6 +1228,28 @@ mod tests {
             replay3do_madam::MCTL_PLAYXEN,
         );
         assert_eq!(b.ram[0x1000..0x1004], [0xAA; 4], "no sludge word when idle");
+        assert_eq!(b.stats.dma8_transfers, 1);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+    }
+
+    #[test]
+    fn dma8_dest_near_wrap_cannot_overwrite_low_ram() {
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x00FF_FFFC);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 16);
+        b.ram[0..16].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            b.ram[0..16],
+            [0xAA; 16],
+            "wrapped dest must not write low RAM"
+        );
         assert_eq!(b.stats.dma8_transfers, 1);
         assert_ne!(
             b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
