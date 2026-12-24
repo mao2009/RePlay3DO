@@ -86,6 +86,17 @@ complete).
 
 Root cause NOT resolved. New proven facts and the discriminating handler-trace
 experiment are in `docs/phase2-r4-operator-analysis.md`. No forcing hacks used.
+
+**Round 5 documentation correction (CR-R4-09/10/11):** the bit31 label in
+`docs/phase2-r4-operator-analysis.md` §Proven facts #5 was erroneous —
+`0x20000089`/`0x20000009` set **bit 29** (`INT_XBUS_DMA`, 461/3,310 requests),
+not bit 31 (`INT0_SECONDARY`, 299 requests, all `reason2=0x00000001`);
+FiveDo `reason1` is the raw INT0 pending register including the derived bit31
+summary. Pre-DMA8 RePlay3DO traces had bit29 but no bit31 (INT1 unimplemented);
+post-DMA8 traces have both, with the frame-812 stop unchanged. CR-R3-09's
+conclusion (INT1/bit29/bit31 refuted as sole causes) and the UNKNOWN causal
+status stand; see `docs/phase2-r5-operator-analysis.md` and
+`docs/phase2-r5-ledger.md` for the recount, corrections, and follow-up.
 Game milestones unchanged: 1 Boot ROM ✓, 2 CD ✓, 3 Portfolio OS ✓,
 4 Operator partial (OpenFolio fails), 5–10 not reached. R4 same-condition run
 (local Disc 1 anonymised, BIOS sha256 `fe3b89f4…`): 812 frames → PC `0x284e8`
@@ -116,7 +127,9 @@ usr spin, `cpu_swi=158`, `xbus_dmas=12`, `cpu_undefined=0` — identical stop.
 
 ## Carry-forward
 
-1. Operator: run the handler-trace experiment in the analysis doc §Discriminating.
+1. Operator: run the handler-trace experiment in the analysis doc §Discriminating
+   (see also the corrected bit29/bit31 and pre-/post-DMA8 observations in
+   `docs/phase2-r5-operator-analysis.md`).
 2. CR-R3-07: pbus FIFO data path + DMA8 completion timing vs reference.
 3. CR-R3-05: obtain ARM60 empty-list evidence or keep UNCONFIRMED tracking.
 4. CR-R3-12: Owner MIT/LICENSE decision (external).
