@@ -51,12 +51,12 @@ The following worker changes were integrated into PR #19 after source inspection
 | CR | Disposition | Integrated outcome / remaining scope |
 |---|---|---|
 | CR-R4-01 | VERIFIED_NO_CHANGE_REQUIRED | Kept full requested DMA8 DEST/PROGRESS advancement, boundary-clamped RAM writes, 24-bit DEST wrap, negative-length behavior, and completion interrupt based on reference behavior and existing contract. Word-rounded non-multiple-of-four reference behavior remains unconfirmed. |
-| CR-R4-02 | PARTIALLY_RESOLVED | Added connected joypad packet -> pbus FIFO -> DMA8 bytes, 0xFF chain/idle fill, reset/frame/input refresh, and restore reconstruction. Non-joypad devices and the semantic mapping of legacy START/P/X bits remain open. |
+| CR-R4-02 | PARTIALLY_RESOLVED | Added connected joypad packet -> pbus FIFO -> DMA8 bytes, 0xFF chain/idle fill, reset/frame/input refresh, and restore reconstruction. Bus reset clears pressed state on both ports. Non-joypad devices and the semantic mapping of legacy START/P/X bits remain open; FIFO consumption for an out-of-RAM destination is modeled but not hardware-confirmed. |
 | CR-R4-03 | VERIFIED_NO_CHANGE_REQUIRED | Kept synchronous completion; MCTL clears PLAYXEN and makes INT1/summary observable before the next CPU instruction, supported by reference call sequence and tests. |
 | CR-R4-04 | PARTIALLY_RESOLVED | Explicitly kept all-zero v6 DMA8 triple -> idle sentinel for pre-DMA8 v6 compatibility. Real old-v6 contracts prove the payload cannot distinguish a later explicit 0/0/0 armed transfer; that residual ambiguity is documented. |
 | CR-R4-05 | PARTIALLY_RESOLVED | Private neutral v6 fixtures generated with code from `8eaa1c3` and `8d69b78` were decoded by current code and checked for CPU/CLIO/MADAM/RAM/DMA8 restoration plus four-instruction continuation. They are selected synthetic states, not every historical guest state. |
 | CR-R4-06 | PARTIALLY_RESOLVED | ARM60 empty LDM/STM semantics remain unconfirmed. In the 812-frame Operator trace no empty-list instruction or Undefined exception occurred, so this is not the observed boot path. |
-| CR-R4-07 | FIXED | Added range-overlap direct-write observation for XBUS DMA and DMA8, and a coarse, explicitly labelled MADAM CEL bounding range; no per-byte logging. The CEL marker is not represented as an exact changed byte. |
+| CR-R4-07 | FIXED | Added range-overlap direct-write observation for XBUS DMA and DMA8, and a coarse, explicitly labelled MADAM CEL bounding range; no per-byte logging. The CEL marker is not represented as an exact changed byte, and out-of-range CEL destinations no longer expand the bbox. |
 | CR-R4-08 | FIXED | Word-write watch matching and old-value/event address now use the effective aligned address; requested/effective distinction is retained in a marker. |
 | CR-R4-09 | PARTIALLY_RESOLVED | Corrected the bit29/bit31 error and reason definition; this is an analysis correction, not proof that either source caused the Operator stop. |
 | CR-R4-10 | PARTIALLY_RESOLVED | First observational differences are recorded, but the first causal divergence remains UNKNOWN at instruction level. |
@@ -67,7 +67,7 @@ The following worker changes were integrated into PR #19 after source inspection
 At integrated source HEAD `3a618f82971858b93f5817f72a9ed44e70671fed`:
 
 - `cargo fmt --all -- --check`: PASS.
-- `cargo test --offline --workspace`: **578 passed, 0 failed** (per-crate result sum).
+- `cargo test --offline --workspace`: **579 passed, 0 failed** (per-crate result sum after reviewer follow-up fixes).
 - `cargo clippy --offline --workspace --all-targets`: PASS; existing warnings remain, none introduced by changed code.
 - `cargo build --offline --release -p replay3do-libretro`: PASS; `scripts/check-libretro-abi.sh`: 25/25 symbols.
 - `cargo deny check licenses`: FAIL on the existing 12 first-party crates without approved license metadata. No license or deny exception was added.
@@ -76,7 +76,7 @@ At integrated source HEAD `3a618f82971858b93f5817f72a9ed44e70671fed`:
 
 ## Independent review (pin `d400fbb2c358bcee0045576cee96b3b38a9cf876`, base `ea0963726644bc8b8dc2788d10f729ad8f282ab8`)
 
-The Beam Contributor review attempt failed with provider 429. A separate read-only Pi reviewer (model `opencode-go/hy4-flash`, `edit`/`write` tools excluded) returned **APPROVE_WITH_FOLLOWUPS**, zero merge blockers and five MINOR findings. Findings cover coarse CEL-bbox trace representation, effective address in value-watch location, legacy pad-button mapping documentation, citation SHA/line accuracy, and R5 ledger scope. The supervisor applied the trace/address/citation/ledger corrections and documented the input mapping uncertainty. Because these fixes change HEAD, this review does not approve the newer HEAD; a re-review is required. Reviewer did not rerun full tests due read-only scope; supervisor ran the stated gates above.
+The Beam Contributor review attempt failed with provider 429. Separate read-only Pi review at `d400fbb` (`opencode-go/hy4-flash`, `edit`/`write` tools excluded) returned **APPROVE_WITH_FOLLOWUPS**, zero blockers and five MINOR findings; all five were corrected or explicitly documented. Re-review at `8343e5a` by `opencode-go/glm-5.4` (edit/write excluded) returned **APPROVE_WITH_FOLLOWUPS**, zero blockers and five new MINOR findings (volatile FIFO reconstruction, out-of-range CEL bbox, private old-v6 fixtures, FIFO consumption past RAM, and port-1 reset state). Supervisor fixed the out-of-range bbox, documented/tested out-of-RAM FIFO consumption, and cleared both ports' pressed state on bus reset. The review pin `8343e5a` does not approve these newer fixes; a final re-review is required. Reviewers did not rerun full tests; supervisor reran gates after changes.
 
 ## Boundaries / blockers
 

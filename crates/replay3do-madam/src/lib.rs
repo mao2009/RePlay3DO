@@ -650,10 +650,13 @@ impl Madam {
         }
     }
 
-    fn vram_write16(vram: &mut [u8], addr: u32, value: u16) {
+    fn vram_write16(vram: &mut [u8], addr: u32, value: u16) -> bool {
         let a = addr as usize;
-        if let Some(s) = vram.get_mut(a..a + 2) {
+        if let Some(s) = vram.get_mut(a..a.saturating_add(2)) {
             s.copy_from_slice(&value.to_be_bytes());
+            true
+        } else {
+            false
         }
     }
 
@@ -1445,11 +1448,12 @@ impl Madam {
             y,
             self.wmod() as i32,
         ) as u32);
-        Self::vram_write16(ram, dst, pixel);
-        self.cel_write_bbox = Some(match self.cel_write_bbox {
-            Some((start, end)) => (start.min(dst), end.max(dst.saturating_add(2))),
-            None => (dst, dst.saturating_add(2)),
-        });
+        if Self::vram_write16(ram, dst, pixel) {
+            self.cel_write_bbox = Some(match self.cel_write_bbox {
+                Some((start, end)) => (start.min(dst), end.max(dst.saturating_add(2))),
+                None => (dst, dst.saturating_add(2)),
+            });
+        }
         let row = y as usize * MAX_WIDTH + x as usize;
         self.framebuffer[row] = Self::rgb555_to_argb(pixel);
         self.stats.cel_pixels += 1;
@@ -2266,6 +2270,22 @@ mod tests {
         assert!(m.stats.cel_pixels > 0);
         assert_eq!(m.take_cel_write_bbox(), Some((0, 2)), "pixels at VRAM 0");
         assert_eq!(m.take_cel_write_bbox(), None, "consumed once");
+    }
+
+    #[test]
+    fn cel_bbox_ignores_out_of_range_vram_writes() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        m.poke(REG_REGCTL3, ram.len() as u32);
+        let cel = CelPipeline::default();
+        let dec = PixDec {
+            color: 0x1234,
+            amv: 0,
+            raw_vh: 0,
+            transparent: false,
+        };
+        m.draw_texel(&mut ram, &cel, &dec, 0, 0);
+        assert_eq!(m.take_cel_write_bbox(), None);
     }
 
     #[test]

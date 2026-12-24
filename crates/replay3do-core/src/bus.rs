@@ -211,6 +211,7 @@ impl DeviceBus {
         self.cdrom.reset();
         self.reset_request = None;
         self.input.ports[0].buttons = 0;
+        self.input.ports[1].buttons = 0;
         self.input.refresh_pbus();
     }
 
@@ -556,7 +557,10 @@ impl DeviceBus {
     /// Writes are clamped at the RAM end (a destination at or beyond the
     /// RAM end writes nothing, never wrapping back into low RAM), while
     /// `DEST` (24-bit wrap) and `PROGRESS` (u32 wrap) advance by the full
-    /// `4 + length` requested bytes. Unaligned guest behaviour is
+    /// `4 + length` requested bytes. The current model also clocks/consumes
+    /// available pbus bytes for the full requested transfer even if its RAM
+    /// destination is out of range; that exact FIFO-on-invalid-destination
+    /// hardware behavior is unconfirmed. Unaligned guest behaviour is
     /// unconfirmed; the byte-count model keeps writes inside the programmed
     /// byte range.
     fn run_dma8(&mut self) {
@@ -2027,16 +2031,18 @@ mod tests {
         use crate::input::PAD_A;
         let mut b = bus();
         b.input.set_buttons(0, PAD_A);
+        b.input.set_buttons(1, PAD_A);
         assert_eq!(
             Vec::from(b.input.pbus_fifo.clone()),
-            vec![0x81, 0x00, 0xFF, 0xFF]
+            vec![0x81, 0x00, 0x81, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]
         );
         b.reset();
         assert_eq!(b.input.ports[0].buttons, 0);
+        assert_eq!(b.input.ports[1].buttons, 0);
         assert_eq!(
             Vec::from(b.input.pbus_fifo.clone()),
-            vec![0x80, 0x00, 0xFF, 0xFF],
-            "reset clears pressed buttons and rebuilds the idle joypad packet"
+            vec![0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            "reset clears pressed buttons on both ports and rebuilds idle packets"
         );
         b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
         b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
@@ -2046,7 +2052,7 @@ mod tests {
         );
         assert_eq!(
             &b.ram[0x1000..0x100C],
-            &[0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,]
         );
         assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x100C);
         // With no connected port the FIFO is empty and the whole transfer
@@ -2124,6 +2130,22 @@ mod tests {
             0
         );
         assert_eq!(b.stats.dma8_transfers, 1);
+
+        // The current model consumes pbus bytes even when the whole RAM target
+        // is out of range; do not mistake this modeled behavior for confirmed
+        // hardware FIFO semantics.
+        let mut out = bus();
+        out.input.set_buttons(0, PAD_A);
+        out.madam
+            .poke(replay3do_madam::REG_DMA8_DEST, (RAM_SIZE + 0x100) as u32);
+        out.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        out.ram[RAM_SIZE - 4..].fill(0xAA);
+        out.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(out.input.pbus_len(), 0);
+        assert_eq!(out.ram[RAM_SIZE - 4..], [0xAA; 4]);
     }
 
     #[test]
