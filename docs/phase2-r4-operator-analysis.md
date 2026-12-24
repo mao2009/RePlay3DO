@@ -1,0 +1,114 @@
+# Phase 2 Round 4 — Operator stop causal analysis (Supervisor)
+
+Author: Supervisor (`opencode-go/muse-ember-1.1`), R4. Worker A (Particle-1:free,
+then Nemotron-3-Nano-Omni:free) and Worker A2 (Iceman-Contributor-Free) timed
+out with no output; this analysis is supervisor work and is **not** counted as
+Worker A output. Evidence: `/tmp/r3-artifacts/` traces (R3) re-examined in R4
+with bounded streaming extracts, R3 ledger (`docs/phase2-r3-ledger.md`), and
+R4 same-condition reproduction (below). No ROM/BIOS/disc bytes were read into
+any model; only numeric trace fields.
+
+## Same BIOS, same disc — comparison validity
+
+- Ours (R3/R4): `oss-3do-bios.bin` sha256 `fe3b89f4…` (R4 verified locally).
+- 5DO 930-frame log (`5do930.json`): `biosMd5 390f5e75511dd0fea9931216ea4d3a33`,
+  path `~/work/bios-artifacts/oss-3do-bios.bin` — the **same file** (R4 md5sum
+  matches). Same disc (Disc 1 identity anonymised). Address bases differ
+  (5DO PCs include the `0x0300xxxx` ROM window; ours are RAM-relative), so
+  comparison is semantic (same invocation, same cause), not PC-equal.
+- R4 reproduction at `0e31df1` (DMA8 byte-exact refactor): 812 frames end at
+  PC `0x284e8` mode `usr`, `cpu_swi=158`, `cpu_undefined=0`, `xbus_dmas=12`
+  (`/tmp/r4-artifacts/run812.json`) — matching the R3 baseline watch-stop at
+  frame 812 (`cpu_swi=158`, `xbus_dmas=12`). The DMA8 refactor preserves
+  aligned-length behaviour; the stop is unchanged.
+
+## Proven facts (trace + code)
+
+1. **Spin word has no kernel writer in ours.** Streaming count over
+   `spinflag.jsonl` (frame 850 run): writes to `0x360cc` (the spin task's
+   stack word, r13=`0x360cc`) occur **only** from PC `0x284f0` (the spin
+   loop's own `str`), 183,859 times, always value 0 after the first
+   iteration. No FIQ-handler or kernel writer to that address exists in the
+   trace. Exit therefore requires a context change (different task stack /
+   mode on FIQ return), not a data write to that word.
+2. **FIQ is delivered repeatedly and returns to the spin.** `int-850.jsonl`:
+   1,474 FIQ events, frames 209–849; causes `0x209`×685, `0xb`×641,
+   `0x109`×97, `0xd`×51. Cause bits decode (CLIO INT0 map in
+   `crates/replay3do-clio/src/lib.rs:142-158`) as combinations of VINT0(0),
+   VINT1(1), CDROM(2), timer15→bit3, timer5→bit8, timer3→bit9. Every cause
+   includes bit 3 (timer 15 expiry, `raise_interrupt(1 << (10 - (i>>1)))`
+   for odd i=15, lib.rs timer_scan).
+3. **Bit 3 pending is also normal in 5DO.** `5do-fiq400.txt` requests include
+   `0x809`, `0x889`, `0xd`, `0x8d` — all with bit 3 set. Guest INT0 mask
+   `0xe0000206` (bits 1,2,9,29,30,31) excludes bit 3 in both, so the kernel
+   FIQ handler evidently does not dispatch on bit 3 and does not clear it
+   via the masked path. **Bit3-pending alone is not the divergence**
+   (counterexample: 5DO reaches the OS shell with bit 3 routinely pending).
+4. **Timer 15 expiry is perpetual in ours.** INT0 bit 3 appears in 100% of
+   FIQ causes above. In our CLIO, timer expiry sets pending every scan
+   until the guest writes INT0_CLEAR for that bit (`poke` REG_INT0_CLEAR,
+   lib.rs:352-355); a guest that never unmasks bit 3 never clears it, so it
+   re-asserts at timer15 rate forever. This matches 5DO behaviour (3), so
+   it is a shared steady state, not a divergence — but it means FIQ-entry
+   *rate* is dominated by timer15-independent sources in both.
+5. **5DO FIQ includes INT1-summary (bit31) requests; ours (pre-DMA8 trace)
+   do not.** `5do-fiq400.txt` request reasons include `0x20000089`,
+   `0x20000009` (bit31 set, 461 of 3,310 requests). R3 implemented INT1
+   bit0 + summary (`06ed749`); after that the handler reads INT1 pending=1
+   (R3 ledger) yet returns to the spin. INT1 delivery is therefore
+   **refuted as the sole cause** (R3, re-confirmed by unchanged R4 stop).
+6. **Item-table chunks: effect, not cause (CR-R3-09).** R3 write-trace:
+   chunk table `0x26bc0..` receives one post-init store (frame 210,
+   PC `0x19d80`, chunk0=`0x1ffc00`); entries 1/2 are never written through
+   frame 1000 in ours, while 5DO shows 3 chunks. The writes that would
+   populate entries 1/2 belong to a later init stage that runs only after
+   the blocked OpenFolio/send completes. Classification: downstream
+   **effect** of blocked progress (PROVEN that the later stage never runs
+   in ours; the exact 5DO write PCs are not in the available 5DO traces —
+   UNKNOWN at PC level).
+
+## Causal chain, ours vs 5DO (status per link)
+
+| Step | Ours | 5DO | Status |
+|---|---|---|---|
+| Boot ROM → Portfolio → Operator task starts | reached (R2/R3) | reached | PROVEN both |
+| OpenFolio SWI `0x10024` issued (frame ~215 ours) | PROVEN (`swi-1000.jsonl`, R3) | — | PROVEN ours |
+| Send to PrivServer completes | never (spin `0x284e8`, no SWI 220–812) | completes (shell by f400) | PROVEN divergence point (latest possible) |
+| FIQ handler entered | 1,474× by f849, returns to spin | 2,028 entries by f400 (`5do-fiq400.txt`) | PROVEN both enter FIQ |
+| Handler switches task / wakes PrivServer | never observed (spin word never written by kernel; same task resumes) | must occur (shell reached) | divergence inside handler dispatch — exact branch UNKNOWN |
+| INT1/DMA8 delivery | delivered after R3, still spins | bit31 requests present | REFUTED as sole cause |
+| Timer15 bit3 pending | always pending, masked out | also routinely pending | REFUTED as sole cause (shared state) |
+| Item-table entries 1/2 | never written | written | EFFECT of blocked stage (above) |
+
+## First causal divergence
+
+UNKNOWN at instruction level, bounded to: **inside the kernel FIQ handler's
+dispatch on return** — the handler runs in ours (proven by FIQ entries and
+returns to `usr` mode, cf. `chunk-writes.jsonl` exception_return events
+`fiq→usr` through frame 999) but never performs the task switch / PrivServer
+wakeup that 5DO's handler performs for the same cause classes. Candidate
+inputs to that branch, in order: (a) a pending source the handler tests that
+we deliver with different mask/pending state at handler-read time (not at
+raise time); (b) timer-count/compare state read by the handler (our timer
+scan timing vs reference `opera_clio_timer_execute` — scan period derived
+from `REG_TIMER_DELAY` slack, lib.rs:525-535; a wrong slack/scan phase
+changes *when* timer bits assert relative to handler reads); (c) SPSR/banked
+register state on FIQ entry/return in our CPU (handler sees different
+saved context and decides "nothing to switch").
+
+## Discriminating next experiment (exact)
+
+In ours, trace one FIQ invocation at handler entry during the spin window
+(frames 220–812): record handler PCs, every INT0/INT1 pending+mask **read**
+value inside the handler, timer count/control reads, and CPSR/SPSR/r13_usr
+on return. Under hypothesis (a) a handler read returns a value differing
+from 5DO's same-cause request reason (`5do-fiq400.txt` gives reason1 per
+request; pair by cause bits, not frame). Under (b) timer reads differ by a
+constant phase while pending reads match. Under (c) pending/timer reads
+match but SPSR/r13_usr on return equals the spin task's instead of a
+switched context. Each outcome selects a different product fix; none
+justifies forcing interrupts, PC, error values, or wakeups.
+
+No product-code change is justified by current evidence beyond R3's DMA8/INT1
+implementation; specifically, unmasking bit 3, injecting a PrivServer wakeup,
+or writing the spin word would be uncaused hacks and are rejected.
