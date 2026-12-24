@@ -97,6 +97,30 @@ pub enum BusEvent {
     },
     /// XBUS DMA transfer into RAM.
     Dma { address: u32, length: u32 },
+    /// Non-CPU direct RAM write overlapping a monitored write range
+    /// (XBUS DMA, DMA8 or MADAM CEL blit). Emitted once per overlapping
+    /// range per transfer, never per byte; `address` is the start of the
+    /// overlap and `length` its byte count.
+    DirectWrite {
+        source: &'static str,
+        address: u32,
+        length: u32,
+    },
+}
+
+/// Effective start address of a bus access of `width` bytes.
+///
+/// ARM60 word accesses ignore address bits [1:0], so the bytes actually
+/// changed begin at `address & !3` even when the requested address is
+/// unaligned. Byte and halfword accesses use the requested address.
+/// `old_value` capture and debugger range matching must both use this
+/// effective address, not the raw requested address (CR-R4-08).
+pub fn effective_access_address(address: u32, width: u8) -> u32 {
+    if width == 4 {
+        address & !3
+    } else {
+        address
+    }
 }
 
 /// Bus diagnostics.
@@ -142,6 +166,9 @@ pub struct DeviceBus {
     /// Per-step access log used by the debugger (empty when disabled).
     pub step_events: Vec<BusEvent>,
     pub step_event_limit: usize,
+    /// Write-trace ranges mirrored from the debugger for narrow observation
+    /// of direct (non-CPU) RAM writes. Empty unless event tracing is active.
+    pub direct_write_watches: Vec<(u32, u32)>,
     pub stats: BusStats,
 }
 
@@ -172,6 +199,7 @@ impl DeviceBus {
             mmio_log_limit: 0,
             step_events: Vec::new(),
             step_event_limit: 0,
+            direct_write_watches: Vec::new(),
             stats: BusStats::default(),
         }
     }
@@ -296,6 +324,13 @@ impl DeviceBus {
                 if off == REG_SPRSTRT {
                     let Self { madam, ram, .. } = self;
                     madam.run_pending_cel(&mut ram[..RAM_SIZE]);
+                    // MADAM's CEL blit writes VRAM through the shared RAM
+                    // slice; report the bounding box of those writes once,
+                    // not per pixel. A bounding box may include addresses
+                    // the CEL did not touch, so it is labelled _bbox.
+                    if let Some((start, end)) = madam.take_cel_write_bbox() {
+                        self.record_direct_ram_write("madam_cel_bbox", start as u64, end as u64);
+                    }
                 }
                 if off == replay3do_madam::REG_MCTL && value & replay3do_madam::MCTL_PLAYXEN != 0 {
                     self.run_dma8();
@@ -325,6 +360,50 @@ impl DeviceBus {
         self.step_events.clear();
         if limit == 0 {
             self.step_events.shrink_to_fit();
+            self.direct_write_watches.clear();
+            self.direct_write_watches.shrink_to_fit();
+        }
+    }
+
+    /// Mirror the debugger's write-trace ranges for direct RAM writes.
+    ///
+    /// Only transfers overlapping one of `ranges` produce a `DirectWrite`
+    /// event; no per-byte logging and no generic tracing framework.
+    pub fn enable_direct_write_watches(&mut self, ranges: &[(u32, u32)]) {
+        self.direct_write_watches.clear();
+        for &(start, end) in ranges {
+            if self.direct_write_watches.len() >= crate::debugger::MAX_WRITE_WATCHES {
+                break;
+            }
+            self.direct_write_watches.push((start, end.max(start)));
+        }
+    }
+
+    /// Emit one `DirectWrite` event per monitored range overlapped by the
+    /// RAM byte range `[start, end)`. The transfer's own length is irrelevant
+    /// to the event count: a large fill overlapping one watch produces one
+    /// event, not one per byte.
+    fn record_direct_ram_write(&mut self, source: &'static str, start: u64, end: u64) {
+        if self.step_event_limit == 0 || self.direct_write_watches.is_empty() || start >= end {
+            return;
+        }
+        let ram_len = self.ram.len() as u64;
+        let start = start.min(ram_len);
+        let end = end.min(ram_len);
+        for &(watch_start, watch_end) in &self.direct_write_watches {
+            let overlap_start = start.max(watch_start as u64);
+            let overlap_end = end.min((watch_end as u64).saturating_add(1));
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            if self.step_events.len() >= self.step_event_limit {
+                break;
+            }
+            self.step_events.push(BusEvent::DirectWrite {
+                source,
+                address: overlap_start as u32,
+                length: (overlap_end - overlap_start) as u32,
+            });
         }
     }
 
@@ -351,8 +430,9 @@ impl DeviceBus {
             // captured.
             let old_value = if op == 1 {
                 // Word writes mask the address in write_word_inner, so the
-                // captured word must use the same aligned start.
-                let start = (if width == 4 { address & !3 } else { address }) as usize;
+                // captured word must use the same effective aligned start
+                // (CR-R4-08).
+                let start = effective_access_address(address, width) as usize;
                 let end = start.saturating_add(width as usize);
                 if end <= self.ram.len() {
                     let mut v = 0u32;
@@ -496,6 +576,7 @@ impl DeviceBus {
             let end = (start + total_bytes).min(self.ram.len() as u64);
             if start < end {
                 self.ram[start as usize..end as usize].fill(0xFF);
+                self.record_direct_ram_write("dma8", start, end);
             }
             // Consume queued pbus bytes for the requested data portion
             // (after the sludge word). Clamping the RAM writes does not
@@ -592,6 +673,13 @@ impl DeviceBus {
             if underrun {
                 break;
             }
+        }
+        if transferred_bytes > 0 {
+            self.record_direct_ram_write(
+                "xbus_dma",
+                target as u64,
+                target as u64 + transferred_bytes as u64,
+            );
         }
         if underrun {
             self.stats.xbus_dma_underruns += 1;
@@ -1581,6 +1669,80 @@ mod tests {
         b.enable_step_events(0);
         b.write32(0x1000, 0);
         assert!(b.take_step_events().is_empty());
+    }
+
+    #[test]
+    fn direct_write_watch_overlap_is_one_event_per_range_not_per_byte() {
+        // CR-R4-07: DMA8 and XBUS DMA write RAM directly. With narrow
+        // monitors (e.g. spin word 0x360cc, item table 0x26bc0), a large
+        // transfer overlapping one range produces one observation, not one
+        // event per byte, and disjoint ranges produce none.
+        let mut b = bus();
+        b.enable_step_events(16);
+        b.enable_direct_write_watches(&[(0x26bc0, 0x26bff), (0x360c0, 0x360cf)]);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x26b00);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 0xF5CC);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        let directs: Vec<(&'static str, u32, u32)> = b
+            .take_step_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                BusEvent::DirectWrite {
+                    source,
+                    address,
+                    length,
+                } => Some((source, address, length)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(directs.len(), 2, "one per overlapping watch range");
+        assert_eq!(directs[0], ("dma8", 0x26bc0, 0x40));
+        assert_eq!(directs[1], ("dma8", 0x360c0, 0x10));
+        assert_eq!(b.stats.dma8_transfers, 1);
+
+        // A disjoint monitored range emits no DirectWrite events.
+        b.enable_direct_write_watches(&[(0x1000, 0x1003)]);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x26b00);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 0x10);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert!(!b
+            .take_step_events()
+            .iter()
+            .any(|e| matches!(e, BusEvent::DirectWrite { .. })));
+    }
+
+    #[test]
+    fn xbus_dma_direct_write_reports_transferred_overlap() {
+        let (mut b, _dir, _image) = iso_bus();
+        b.enable_step_events(16);
+        b.enable_direct_write_watches(&[(0x26bc0, 0x26bc3)]);
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x26bb8);
+        b.madam.poke(MADAM_DMA_LENGTH, 8);
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE | 0x4000_0000);
+        let events = b.take_step_events();
+        let dma = events.iter().find_map(|e| match e {
+            BusEvent::DirectWrite {
+                source,
+                address,
+                length,
+            } if *source == "xbus_dma" => Some((*address, *length)),
+            _ => None,
+        });
+        assert_eq!(dma, Some((0x26bc0, 4)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, BusEvent::DirectWrite { .. }))
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -453,6 +453,12 @@ pub struct Madam {
     pub vdl: VdlState,
     pub framebuffer: Vec<u32>,
     pub stats: MadamStats,
+    /// Bounding byte range `[start, end)` of VRAM pixels written by the most
+    /// recent CEL list, for narrow direct-RAM write observation.
+    /// Transient trace state: skipped in both directions by serde so save
+    /// states keep their exact layout.
+    #[serde(skip)]
+    pub cel_write_bbox: Option<(u32, u32)>,
 }
 
 impl Default for Madam {
@@ -505,6 +511,7 @@ impl Madam {
             vdl: VdlState::default(),
             framebuffer: vec![0xFF00_0000; MAX_WIDTH * MAX_HEIGHT],
             stats: MadamStats::default(),
+            cel_write_bbox: None,
         }
     }
 
@@ -588,6 +595,7 @@ impl Madam {
         self.regs[(REG_DMA8_LEN / 4) as usize] = DMA8_IDLE_LEN;
         self.plut.fill(0);
         self.cel_pending = false;
+        self.cel_write_bbox = None;
         self.display_base = 0;
         self.display_width = 320;
         self.display_bpp = 2;
@@ -984,7 +992,16 @@ impl Madam {
             return;
         }
         self.cel_pending = false;
+        self.cel_write_bbox = None;
         self.run_cel_list(vram);
+    }
+
+    /// Take the bounding byte range of VRAM pixel writes from the last CEL
+    /// list. Returns `None` when no pixels were written. CEL writes can be
+    /// scattered across VRAM, so this is a bounding range, not a claim that
+    /// every byte in it changed.
+    pub fn take_cel_write_bbox(&mut self) -> Option<(u32, u32)> {
+        self.cel_write_bbox.take()
     }
 
     fn run_cel_list(&mut self, vram: &mut [u8]) {
@@ -1429,6 +1446,10 @@ impl Madam {
             self.wmod() as i32,
         ) as u32);
         Self::vram_write16(ram, dst, pixel);
+        self.cel_write_bbox = Some(match self.cel_write_bbox {
+            Some((start, end)) => (start.min(dst), end.max(dst.saturating_add(2))),
+            None => (dst, dst.saturating_add(2)),
+        });
         let row = y as usize * MAX_WIDTH + x as usize;
         self.framebuffer[row] = Self::rgb555_to_argb(pixel);
         self.stats.cel_pixels += 1;
@@ -2222,6 +2243,29 @@ mod tests {
         assert_eq!(m.framebuffer[2 * MAX_WIDTH], Madam::rgb555_to_argb(0x7C00));
         // Destination VRAM is written too.
         assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x001F);
+    }
+
+    #[test]
+    fn cel_list_reports_bounding_range_of_direct_vram_writes() {
+        // CR-R4-07 observation support: MADAM CEL blits mutate the shared
+        // RAM slice directly. Report their bounding range once per list.
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x001Fu16.to_be_bytes());
+        let flags = CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_PPABS;
+        for (i, w) in [flags, 0, 0x400, 0, 0, 0].iter().enumerate() {
+            let a = 0x200 + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cursor = 0x200 + 24;
+        ram[cursor..cursor + 4].copy_from_slice(&(0x46u32 | PRE0_LINEAR).to_be_bytes());
+        ram[cursor + 4..cursor + 8].copy_from_slice(&(1u32 | (1 << 12)).to_be_bytes());
+        assert_eq!(m.take_cel_write_bbox(), None);
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert!(m.stats.cel_pixels > 0);
+        assert_eq!(m.take_cel_write_bbox(), Some((0, 2)), "pixels at VRAM 0");
+        assert_eq!(m.take_cel_write_bbox(), None, "consumed once");
     }
 
     #[test]
