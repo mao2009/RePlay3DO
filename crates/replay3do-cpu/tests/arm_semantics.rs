@@ -438,9 +438,9 @@ fn undefined_from_user_saves_spsr() {
 
 #[test]
 fn empty_ldm_stm_lists_take_undefined_without_transfer() {
-    // CR-P2-01: an empty register list is not a silent PC/base transfer in
-    // this interpreter; it takes the undefined exception exactly once,
-    // like every other unsupported encoding, and moves no memory.
+    // CR-P2-01 / CR-R3-05: pins CURRENT interpreter behaviour only. The
+    // ARM60 hardware behaviour for an empty list is unconfirmed (see the
+    // comment in block_transfer); this test is not hardware proof.
     for load in [true, false] {
         let mut bus = Flat::new();
         bus.write_word(0x800, 0xDEAD_BEEF);
@@ -457,6 +457,66 @@ fn empty_ldm_stm_lists_take_undefined_without_transfer() {
         assert_eq!(cpu.r[0], 0x800, "no writeback transfer, load={load}");
         assert_eq!(bus.read_word(0x800), 0xDEAD_BEEF, "memory untouched");
     }
+}
+
+#[test]
+fn empty_ldm_stm_matrix_pins_current_behaviour() {
+    // CR-R3-05: current-behaviour matrix (not hardware proof): every
+    // P/U/W combination for LDM and STM takes undefined exactly once,
+    // base unchanged, memory untouched; a failed condition is a NOP.
+    for load in [true, false] {
+        for pre in [true, false] {
+            for up in [true, false] {
+                for wb in [true, false] {
+                    let mut bus = Flat::new();
+                    bus.write_word(0x800, 0xDEAD_BEEF);
+                    bus.load(&[0xE3A0_0B02, block(pre, up, false, wb, load, 0, 0)]);
+                    let mut cpu = Arm60::new();
+                    cpu.run(&mut bus, 2);
+                    assert_eq!(
+                        cpu.r[15],
+                        replay3do_cpu::VECTOR_UNDEFINED,
+                        "load={load} pre={pre} up={up} wb={wb}"
+                    );
+                    assert_eq!(
+                        cpu.r[0], 0x800,
+                        "base unchanged load={load} pre={pre} up={up} wb={wb}"
+                    );
+                    assert_eq!(
+                        cpu.stats.undefined, 1,
+                        "stats load={load} pre={pre} up={up} wb={wb}"
+                    );
+                    assert_eq!(
+                        cpu.exceptions.undefined, 1,
+                        "exceptions load={load} pre={pre} up={up} wb={wb}"
+                    );
+                    assert_eq!(bus.read_word(0x800), 0xDEAD_BEEF);
+                }
+            }
+        }
+    }
+    // Condition failed: NOP, no exception (EQ with Z=0).
+    let mut bus = Flat::new();
+    bus.load(&[0xE3A0_0B02, 0x08A0_0000]); // ldmeqia r0, {}
+    let mut cpu = Arm60::new();
+    cpu.cpsr &= !replay3do_cpu::arm::FLAG_Z;
+    cpu.run(&mut bus, 2);
+    assert_eq!(
+        cpu.stats.undefined, 0,
+        "cond-fail empty LDM must not take undefined"
+    );
+    assert_eq!(cpu.r[15], 8, "cond-fail falls through");
+    // User mode: SPSR/LR conventions of take_undefined.
+    let mut bus = Flat::new();
+    bus.load(&[0xE3A0_0B02, block(false, true, false, true, true, 0, 0)]);
+    let mut cpu = Arm60::new();
+    cpu.mode = replay3do_cpu::Mode::User;
+    cpu.cpsr = replay3do_cpu::arm::MODE_USER_BITS;
+    let before = cpu.cpsr;
+    cpu.run(&mut bus, 2);
+    assert_eq!(cpu.mode, replay3do_cpu::Mode::Undefined);
+    assert_eq!(cpu.spsr, before, "SPSR preserved");
+    assert_eq!(cpu.r[14], 8, "LR_und = pc(4)+4");
 }
 
 #[test]

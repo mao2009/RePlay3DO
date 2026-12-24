@@ -85,11 +85,15 @@ pub enum ResetKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusEvent {
     /// CPU memory access. `op` is 0 for read, 1 for write; `width` is 1, 2 or 4.
+    /// For writes, `old_value` is the pre-write contents captured from the
+    /// RAM slice (never via an MMIO read, which would have side effects);
+    /// `None` when the target is not fully inside RAM or for reads.
     Access {
         op: u8,
         address: u32,
         value: u32,
         width: u8,
+        old_value: Option<u32>,
     },
     /// XBUS DMA transfer into RAM.
     Dma { address: u32, length: u32 },
@@ -338,11 +342,33 @@ impl DeviceBus {
             return;
         }
         if self.step_events.len() < self.step_event_limit {
+            // All write call sites record before the inner write runs, so
+            // the pre-write RAM contents are still intact here. Capture is
+            // a plain slice read of RAM only: an MMIO read could pop a
+            // FIFO or change device state, so non-RAM targets stay `None`.
+            // DMA fills (XBUS/DMA8) do not emit Access events and are not
+            // captured.
+            let old_value = if op == 1 {
+                let start = address as usize;
+                let end = start.saturating_add(width as usize);
+                if end <= self.ram.len() {
+                    let mut v = 0u32;
+                    for &b in &self.ram[start..end] {
+                        v = (v << 8) | b as u32;
+                    }
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.step_events.push(BusEvent::Access {
                 op,
                 address,
                 value,
                 width,
+                old_value,
             });
         }
     }
@@ -1476,6 +1502,51 @@ mod tests {
         assert!(b.clio.fiq_line(), "INT0 CDROM source keeps FIQ");
         b.clio.poke(REG_INT0_CLEAR, INT_CDROM);
         assert!(!b.clio.fiq_line(), "all sources cleared");
+    }
+
+    #[test]
+    fn step_event_write_captures_pre_write_ram_old_value() {
+        // Trace old_value (R3 Worker A remainder): RAM writes capture the
+        // pre-write bytes; MMIO writes capture None without any MMIO read.
+        let mut b = bus();
+        b.enable_step_events(16);
+        b.ram[0x1000..0x1004].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        b.write32(0x1000, 0x0102_0304);
+        b.write8(0x1001, 0xFF);
+        let events = b.take_step_events();
+        let writes: Vec<(u32, u32, Option<u32>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                BusEvent::Access {
+                    op: 1,
+                    address,
+                    value,
+                    old_value,
+                    ..
+                } => Some((*address, *value, *old_value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes[0], (0x1000, 0x01020304, Some(0xDEADBEEF)));
+        assert_eq!(writes[1], (0x1001, 0xFF, Some(0x02)), "sub-word old byte");
+        // MMIO write: no capture, target register still gets the value.
+        b.clio.poke(replay3do_clio::REG_INT1_MASK, 0);
+        b.write32(MADAM_BASE + replay3do_madam::REG_MCTL, 0);
+        let events = b.take_step_events();
+        let mmio = events.iter().find_map(|e| match e {
+            BusEvent::Access {
+                op: 1,
+                address,
+                old_value,
+                ..
+            } if *address == MADAM_BASE + replay3do_madam::REG_MCTL => Some(*old_value),
+            _ => None,
+        });
+        assert_eq!(mmio, Some(None), "MMIO old_value must be None");
+        // Disabled tracing captures nothing.
+        b.enable_step_events(0);
+        b.write32(0x1000, 0);
+        assert!(b.take_step_events().is_empty());
     }
 
     #[test]

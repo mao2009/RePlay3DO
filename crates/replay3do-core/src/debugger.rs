@@ -1069,6 +1069,7 @@ impl Debugger {
                     address,
                     value,
                     width,
+                    old_value,
                 } => {
                     if address >= 0x0300_0000 {
                         self.emit(
@@ -1139,6 +1140,7 @@ impl Debugger {
                                     address,
                                     value,
                                     width,
+                                    old_value,
                                 },
                                 cpu,
                                 frame,
@@ -1950,6 +1952,7 @@ mod tests {
             address: 0x210,
             value: 0xAB,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -1976,6 +1979,7 @@ mod tests {
             address: 0x200,
             value: 0x11223344,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -1999,6 +2003,7 @@ mod tests {
             address: 0x304,
             value: 0xAB,
             width: 4,
+            old_value: Some(0x12345678),
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -2010,9 +2015,15 @@ mod tests {
             .find(|event| matches!(event.kind, EventKind::MemoryWrite { .. }))
             .unwrap();
         match event.kind {
-            EventKind::MemoryWrite { address, value, .. } => {
+            EventKind::MemoryWrite {
+                address,
+                value,
+                old_value,
+                ..
+            } => {
                 assert_eq!(address, 0x304);
                 assert_eq!(value, 0xAB);
+                assert_eq!(old_value, Some(0x12345678));
             }
             _ => unreachable!(),
         }
@@ -2326,6 +2337,7 @@ mod tests {
             address: 0x400,
             value: 0xD13D_1014,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,

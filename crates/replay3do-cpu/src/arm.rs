@@ -1185,13 +1185,16 @@ impl Arm60 {
         let count = list.count_ones();
 
         if list == 0 {
-            // ARMv3 documents an empty list as transferring PC and the base
-            // register, but that quirk is not part of the ARM60 integer
-            // instruction set and treating it as an ordinary transfer would
-            // silently move registers and the base/PC. The consistent ARM60
-            // behaviour is to raise the undefined-instruction exception, the
-            // same as every other unsupported or unexpected encoding in this
-            // interpreter.
+            // CR-R3-05: the ARM60 hardware behaviour for an empty register
+            // list is UNCONFIRMED. ARMv3-generic documentation describes a
+            // PC+base-register transfer quirk for empty lists on some
+            // ARMv3 cores, but no primary ARM60 source or hardware
+            // measurement in this repo confirms whether the ARM60 does
+            // that, takes undefined, or does something else. This
+            // interpreter currently takes the undefined exception for
+            // consistency with other unsupported encodings; that is a
+            // placeholder choice, NOT verified hardware compatibility.
+            // Do not cite the regression tests as hardware proof.
             self.take_undefined(insn);
             return;
         }
