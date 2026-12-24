@@ -349,7 +349,9 @@ impl DeviceBus {
             // DMA fills (XBUS/DMA8) do not emit Access events and are not
             // captured.
             let old_value = if op == 1 {
-                let start = address as usize;
+                // Word writes mask the address in write_word_inner, so the
+                // captured word must use the same aligned start.
+                let start = (if width == 4 { address & !3 } else { address }) as usize;
                 let end = start.saturating_add(width as usize);
                 if end <= self.ram.len() {
                     let mut v = 0u32;
@@ -1529,6 +1531,24 @@ mod tests {
             .collect();
         assert_eq!(writes[0], (0x1000, 0x01020304, Some(0xDEADBEEF)));
         assert_eq!(writes[1], (0x1001, 0xFF, Some(0x02)), "sub-word old byte");
+        // Unaligned write32: capture uses the aligned word start (review R4-01).
+        b.ram[0x2000..0x2004].copy_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        b.write32(0x2002, 0x11223344);
+        let events = b.take_step_events();
+        let w = events.iter().find_map(|e| match e {
+            BusEvent::Access {
+                op: 1,
+                address,
+                old_value,
+                ..
+            } if *address == 0x2002 => Some(*old_value),
+            _ => None,
+        });
+        assert_eq!(
+            w,
+            Some(Some(0xCAFEBABE)),
+            "aligned capture for unaligned write32"
+        );
         // MMIO write: no capture, target register still gets the value.
         b.clio.poke(replay3do_clio::REG_INT1_MASK, 0);
         b.write32(MADAM_BASE + replay3do_madam::REG_MCTL, 0);

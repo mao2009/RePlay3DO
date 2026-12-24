@@ -1,5 +1,13 @@
 # SaveState v6 contract
 
+> **Addendum (Phase 2 R4): v7 supersedes this file's version.**
+> `STATE_VERSION` is now 7. The only payload-semantic change is the MADAM
+> DMA8 idle sentinel (`DMA8_LEN = 0xFFFFFFFC`): v6 states whose DMA8
+> destination, length and progress registers are all zero (the pre-sentinel
+> power-on pattern) are migrated to the idle sentinel on decode; a v6
+> state with `DMA8_LEN == 0` but a nonzero destination/progress keeps its
+> legitimate zero length. Everything else in this contract is unchanged.
+
 Status: implemented in round 26 (`STATE_VERSION = 6`). v6 adds the CD pacing
 phase to the v5 payload; the rest of the contract is the v5 behaviour,
 restated here so the next round does not have to re-derive it.
