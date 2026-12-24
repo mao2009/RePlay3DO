@@ -1190,6 +1190,7 @@ impl Arm60 {
             // recorded as undefined rather than silently moving 64 bytes.
             self.stats.undefined += 1;
             self.stats.last_undefined = insn;
+            self.exceptions.undefined += 1;
             return;
         }
 
