@@ -222,19 +222,18 @@ impl SaveState {
         // payload carries its own version field, which a crafted or
         // partially rewritten file can disagree with; a v3 payload would be
         // interpreted with v4 field meanings.
-        if version == 7 {
-            // v7 did not persist port connection state. Port 0 is connected
-            // after machine initialization; for port 1, nonzero buttons are
-            // evidence of a connection. A zero-button connected port cannot
-            // be distinguished in v7 and is migrated as disconnected.
-            state.input_connected = [true, state.input_buttons[1] != 0];
-            state.version = STATE_VERSION;
-        }
-        if state.version != version && version != 7 {
+        if state.version != version {
             return Err(StateError::Corrupt(format!(
                 "payload version {} does not match header version {version}",
                 state.version
             )));
+        }
+        if version == 7 {
+            // v7 did not persist port connection state. The legacy-layout
+            // conversion above keeps port 0 connected and infers port 1 from
+            // whether its saved button mask is nonzero. A zero-button
+            // connected port cannot be distinguished and migrates disconnected.
+            state.version = STATE_VERSION;
         }
         if version == 6 {
             // CR-R4-04 compatibility decision for the all-zero DMA8 pattern.
@@ -606,6 +605,7 @@ mod tests {
         });
         let state = SaveState::decode(&bytes).unwrap();
         assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(state.input_connected, [true, false]);
         assert_eq!(
             state.madam.peek(replay3do_madam::REG_DMA8_LEN),
             replay3do_madam::DMA8_IDLE_LEN
@@ -703,6 +703,19 @@ mod tests {
         state.input_buttons = [0, 0];
         let decoded = SaveState::decode(&v7_bytes(&state)).unwrap();
         assert_eq!(decoded.input_connected, [true, false]);
+    }
+
+    #[test]
+    fn v7_header_must_match_legacy_payload_version() {
+        let state = sample_state();
+        let mut bytes = v7_bytes(&state);
+        // The first payload field is its own postcard u32 version.
+        bytes[9] = 6;
+        assert!(matches!(
+            SaveState::decode(&bytes),
+            Err(StateError::Corrupt(message))
+                if message.contains("payload version 6 does not match header version 7")
+        ));
     }
 
     #[test]
@@ -1176,5 +1189,23 @@ mod tests {
             &restored.bus.ram[0x1000..0x100C],
             &[0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]
         );
+    }
+
+    #[test]
+    fn restore_keeps_disconnected_ports_disconnected() {
+        let mut source = Machine::new(MachineConfig::default()).unwrap();
+        source.bus.input.ports[0].connected = false;
+        source.bus.input.ports[0].buttons = crate::input::PAD_A;
+        source.bus.input.ports[1].connected = false;
+        source.bus.input.ports[1].buttons = crate::input::PAD_B;
+        source.bus.input.refresh_pbus();
+        let saved = source.state_bytes();
+
+        let mut restored = Machine::new(MachineConfig::default()).unwrap();
+        restored.load_state_bytes(&saved).unwrap();
+        assert_eq!(restored.bus.input.pbus_len(), 0);
+        assert_eq!(restored.bus.input.read(0), 0);
+        restored.bus.input.write(0, 1 << 16);
+        assert_eq!(restored.bus.input.read(0), 0);
     }
 }

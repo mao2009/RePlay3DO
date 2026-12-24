@@ -2,11 +2,11 @@
 
 > **Addenda:** v7 added DMA8 idle-sentinel migration; v8 adds explicit
 > controller connection state. `STATE_VERSION` is now 8. v7 save states did
-> not persist whether a port was connected: migration keeps port 0 connected
-> and infers port 1 connected only when its saved button mask is nonzero. A
-> v7 connected port 1 with all buttons released is ambiguous and migrates as
-> disconnected. v6 states receive the existing all-zero DMA8 triple migration
-> as well.
+> v6/v7 payloads did not persist whether a port was connected: migration keeps
+> port 0 connected and infers port 1 connected only when its saved button mask
+> is nonzero. A legacy connected port 1 with all buttons released is ambiguous
+> and migrates as disconnected. v6 states also receive the existing all-zero
+> DMA8 triple migration.
 
 Status: implemented in round 26 (`STATE_VERSION = 6`). v6 adds the CD pacing
 phase to the v5 payload; the rest of the contract is the v5 behaviour,
