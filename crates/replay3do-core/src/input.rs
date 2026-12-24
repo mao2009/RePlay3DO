@@ -63,8 +63,12 @@ pub struct InputState {
 /// * byte 1: B, C, P, X, right trigger, left trigger (bits 7..2), two unused
 ///   zero bits.
 ///
-/// `PAD_X`, `PAD_Y` and `PAD_Z` have no assigned bit in the standard two-byte
-/// joypad packet and are ignored here.
+/// Current legacy-mask translation places `PAD_START` in the P wire position
+/// (bit 5) and `PAD_P` in the X wire position (bit 4); the naming/semantic
+/// correspondence of these legacy flags is not independently confirmed.
+/// `PAD_X`, `PAD_Y` and `PAD_Z` are currently ignored by this translation,
+/// even though the packet has an X wire bit; that frontend mapping remains an
+/// explicit follow-up rather than a hardware claim.
 fn joypad_packet(buttons: u16) -> [u8; 2] {
     let b0 = 0x80
         | (((buttons & PAD_DOWN) != 0) as u8) << 4

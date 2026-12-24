@@ -1211,7 +1211,7 @@ impl Debugger {
                             }
                         }
                         for _ in 0..hits {
-                            let location = format!("memory@0x{address:08x}");
+                            let location = format!("memory@0x{effective:08x}");
                             self.stop(StopReason::ValueWatch {
                                 value,
                                 location: location.clone(),
@@ -1250,25 +1250,29 @@ impl Debugger {
                 } => {
                     // CR-R4-07: one narrow observation per overlapping
                     // monitored range, never one event per DMA byte.
-                    // `MemoryWrite` keeps address-filtered tracing working;
-                    // the marker carries the source path and full overlap
-                    // length without changing the trace schema.
-                    // Direct writes always target RAM, so read the RAM byte
-                    // directly (peek8 would consult the boot ROM overlay).
-                    let byte = bus.ram.get(address as usize).copied().unwrap_or(0) as u32;
-                    self.emit(
-                        EventKind::MemoryWrite {
-                            address,
-                            value: byte,
-                            width: 1,
-                            old_value: None,
-                        },
-                        cpu,
-                        frame,
-                        bios_crc32,
-                        media,
-                        pc_before,
-                    );
+                    // For precise DMA8/XBUS ranges, `MemoryWrite` keeps
+                    // address-filtered tracing working. A MADAM CEL range is
+                    // only a bounding box of scattered pixels, so emitting a
+                    // concrete MemoryWrite there would claim a possibly
+                    // untouched byte changed; its marker is the honest signal.
+                    if source != "madam_cel_bbox" {
+                        // Direct writes always target RAM; peek8 could read
+                        // the boot ROM overlay instead.
+                        let byte = bus.ram.get(address as usize).copied().unwrap_or(0) as u32;
+                        self.emit(
+                            EventKind::MemoryWrite {
+                                address,
+                                value: byte,
+                                width: 1,
+                                old_value: None,
+                            },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            pc_before,
+                        );
+                    }
                     self.emit(
                         EventKind::Marker {
                             label: format!(
@@ -2113,6 +2117,7 @@ mod tests {
         debugger.add_write_watch(0x2000, 0x2003);
         debugger.add_write_watch(0x360c0, 0x360cf);
         debugger.add_watchpoint(0x2000, 0x2003, WatchAccess::Write, None);
+        debugger.add_value_watch(0x1122_3344, false, true);
         bus.enable_step_events(16);
         bus.step_events.push(BusEvent::Access {
             op: 1,
@@ -2158,6 +2163,11 @@ mod tests {
                 access: "write".into(),
             })
         );
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::ValueSeen { location, .. }
+                if location == "memory@0x00002000"
+        )));
 
         // A watch on bytes beyond the effective range (but inside the
         // requested unaligned word range) must not be notified.
@@ -2230,6 +2240,27 @@ mod tests {
             &e.kind,
             EventKind::Marker { label }
                 if label == "direct_ram_write:dma8@0x00026bc0+0x10"
+        )));
+
+        debugger.clear_stop();
+        debugger.trace.clear();
+        bus.step_events.push(BusEvent::DirectWrite {
+            source: "madam_cel_bbox",
+            address: 0x26bc0,
+            length: 0x10,
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        assert!(!debugger
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MemoryWrite { .. })));
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Marker { label }
+                if label == "direct_ram_write:madam_cel_bbox@0x00026bc0+0x10"
         )));
     }
 

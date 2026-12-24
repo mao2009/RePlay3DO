@@ -42,7 +42,7 @@ sampled by `EvaluateFiqRequest()` on the false→true transition of `NeedFiq`
 INT0 pending register value at that observation point**, not a raise-time delta
 and not mask-gated; because FiveDo maintains bit31 in `_registers[0x40]` from
 INT1 pending, bit31 *is* present in `reason1` as a derived summary. RePlay3DO's
-debugger `cause` (`crates/replay3do-core/src/debugger.rs:1836-1839`) is
+debugger `cause` (`ea09637:crates/replay3do-core/src/debugger.rs:1836-1839`) is
 `peek_raw(REG_INT0_PENDING) | (peek_raw(REG_INT1_PENDING) << 8)` — a synthetic
 composite that intentionally omits bit31; the equivalent RePlay3DO observation
 to FiveDo's `reason1` is `peek(REG_INT0_PENDING)` at the guest handler's INT0
@@ -150,9 +150,9 @@ claiming it as the root cause would be speculation.
 * Rejected as uncaused: forcing interrupts, unmasking bit3/bit11, injecting a
   PrivServer wakeup, writing the spin word, changing INT0 bit29/bit31 routing, or
   forcing PC/error values. Bit29 and bit31 already follow the reference
-  definitions (`crates/replay3do-clio/src/lib.rs:156-158,298-303,626-643`;
-  `crates/replay3do-core/src/bus.rs:47,511,601` in our HEAD `8eaa1c3`, and the
-  corresponding lines in `ea09637`).
+  definitions (`ea09637:crates/replay3do-clio/src/lib.rs:156-158,298-303,626-643`;
+  `8eaa1c3:crates/replay3do-core/src/bus.rs:47,511`; the corresponding XBUS
+  raise at `ea09637:crates/replay3do-core/src/bus.rs:47,601`).
 * Follow-up (requires new evidence, not a code change here): (a) run the
   handler-trace experiment in R4 §Discriminating with INT1/timer/CPSR context
   paired by cause bits at identical handler PCs (`0x21ea8` vs `0x21eb0`);

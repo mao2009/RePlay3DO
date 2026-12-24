@@ -16,7 +16,7 @@ no subagents/helpers used.
 | ID | Disposition | Summary |
 |---|---|---|
 | CR-R4-09 | **RESOLVED (analysis correction)** | `0x20000089` / `0x20000009` have **bit 29** (`INT_XBUS_DMA`, 461 requests, PC `0x2a730`), not bit 31. Bit 31 (`INT0_SECONDARY`, `0x80000000`) is a derived INT1 summary, not a raw source; true bit31 count in `5do-fiq400.txt` is 299 requests (301 lines), all `reason2=0x1`. FiveDo `reason1` = raw `_registers[0x40]` at FIQ request/entry (which includes the maintained bit31 summary), not a raise delta and not mask-gated; RePlay3DO's equivalent observation is `peek(REG_INT0_PENDING)` at `0x21ea8`, whereas the debugger `cause` is `peek_raw(0x40) | (peek_raw(0x60) << 8)`. |
-| CR-R4-10 | **RESOLVED (recount + divergence bounds)** | Recounted all local 5DO and RePlay3DO traces; kernel PCs compare at a constant +8 offset (DMA raise +4), so same-PC/same-frame comparison is valid. First observational divergence: FIQ onset f=59/61 (5DO) vs f=209 (ours); at the same handler INT0 read in f=210..219, 5DO's mask enables bit11 AudioFIQ from f=109 and 0x40 reads show bit11 15%, bit31 52%, bit29 32%, while ours never enables bit11 and shows bit11 0%, bit31 3.6%, bit29 1.8%, bit8 31.7%. INT1 dispatch path matches PC-for-PC (+8). First *causal* divergence at the frame-812 OpenFolio/PrivServer wakeup remains unproven at instruction level; AudioFIQ/DSP inactivity is the strongest concrete upstream divergence but is not causally linked to the stop. |
+| CR-R4-10 | **PARTIALLY_RESOLVED** | Recounted local traces and established a semantic kernel-PC mapping (mostly +8; DMA raise +4). FIQ onset differs (f=59/61 in 5DO vs f=209 here). At the corresponding handler INT0 read in f=210..219, 5DO enables bit11 AudioFIQ while ours does not. The instruction-level first causal divergence at the OpenFolio/PrivServer wakeup remains unproven; equal frame/cause values are not treated as invocation proof. |
 | CR-R4-11 | **NO CODE FIX (evidence insufficient)** | No product-code change implemented. bit29/bit31 handling follows the reference; INT1/DMA8 and XBUS DMA are refuted as sole causes. Speculative fixes (forcing interrupts, unmasking bit3/bit11, injecting wakeup/spin-word writes, PC/error forcing) rejected. Follow-up: handler-trace experiment with paired cause bits at identical handler PCs; DSP clock/AudioFIQ hypothesis testing; timer-phase and FIQ-onset investigation. |
 
 ## Evidence / repro
@@ -43,6 +43,39 @@ All evidence is local numeric trace data (no BIOS/disc bytes transmitted):
   `xbus_dma_completion_uses_int0_bit_29`, `dsp_audio_request_raises_int0_bit_11_once`,
   `raising_the_int0_secondary_summary_bit_is_ignored`, `int1_sources_feed_the_fiq_line`.
 * `cargo test -p replay3do-core --lib xbus_dma` → **10 passed, 0 failed**.
+
+## R5 code integration (Supervisor-integrated worker changes)
+
+The following worker changes were integrated into PR #19 after source inspection:
+
+| CR | Disposition | Integrated outcome / remaining scope |
+|---|---|---|
+| CR-R4-01 | VERIFIED_NO_CHANGE_REQUIRED | Kept full requested DMA8 DEST/PROGRESS advancement, boundary-clamped RAM writes, 24-bit DEST wrap, negative-length behavior, and completion interrupt based on reference behavior and existing contract. Word-rounded non-multiple-of-four reference behavior remains unconfirmed. |
+| CR-R4-02 | PARTIALLY_RESOLVED | Added connected joypad packet -> pbus FIFO -> DMA8 bytes, 0xFF chain/idle fill, reset/frame/input refresh, and restore reconstruction. Non-joypad devices and the semantic mapping of legacy START/P/X bits remain open. |
+| CR-R4-03 | VERIFIED_NO_CHANGE_REQUIRED | Kept synchronous completion; MCTL clears PLAYXEN and makes INT1/summary observable before the next CPU instruction, supported by reference call sequence and tests. |
+| CR-R4-04 | PARTIALLY_RESOLVED | Explicitly kept all-zero v6 DMA8 triple -> idle sentinel for pre-DMA8 v6 compatibility. Real old-v6 contracts prove the payload cannot distinguish a later explicit 0/0/0 armed transfer; that residual ambiguity is documented. |
+| CR-R4-05 | PARTIALLY_RESOLVED | Private neutral v6 fixtures generated with code from `8eaa1c3` and `8d69b78` were decoded by current code and checked for CPU/CLIO/MADAM/RAM/DMA8 restoration plus four-instruction continuation. They are selected synthetic states, not every historical guest state. |
+| CR-R4-06 | PARTIALLY_RESOLVED | ARM60 empty LDM/STM semantics remain unconfirmed. In the 812-frame Operator trace no empty-list instruction or Undefined exception occurred, so this is not the observed boot path. |
+| CR-R4-07 | FIXED | Added range-overlap direct-write observation for XBUS DMA and DMA8, and a coarse, explicitly labelled MADAM CEL bounding range; no per-byte logging. The CEL marker is not represented as an exact changed byte. |
+| CR-R4-08 | FIXED | Word-write watch matching and old-value/event address now use the effective aligned address; requested/effective distinction is retained in a marker. |
+| CR-R4-09 | PARTIALLY_RESOLVED | Corrected the bit29/bit31 error and reason definition; this is an analysis correction, not proof that either source caused the Operator stop. |
+| CR-R4-10 | PARTIALLY_RESOLVED | First observational differences are recorded, but the first causal divergence remains UNKNOWN at instruction level. |
+| CR-R4-11 | OPEN | No synchronized same-invocation FIQ comparison establishes the Operator root cause; a paired handler/timer/task/DSP trace remains follow-up. |
+
+### Integrated verification and real-game run
+
+At integrated source HEAD `d400fbb2c358bcee0045576cee96b3b38a9cf876`:
+
+- `cargo fmt --all -- --check`: PASS.
+- `cargo test --offline --workspace`: **578 passed, 0 failed** (per-crate result sum).
+- `cargo clippy --offline --workspace --all-targets`: PASS; existing warnings remain, none introduced by changed code.
+- `cargo build --offline --release -p replay3do-libretro`: PASS; `scripts/check-libretro-abi.sh`: 25/25 symbols.
+- `cargo deny check licenses`: FAIL on the existing 12 first-party crates without approved license metadata. No license or deny exception was added.
+- Same local BIOS and anonymized Disc 1, `replay3do run --frames 1000 --no-audio --json`: 1000 frames completed; CD commands 114, sectors 87, SWI 207, FIQ 1784, XBUS DMA 26, Undefined 0, final PC `0x284f4` in usr mode. Boot diagnostics still report `couldn't open 'Operamath' folio`; no title screen/gameplay/input playthrough was reached. This run is not a proof that the pbus change caused the higher counters; no same-condition old/new causal comparison has yet been completed.
+
+## Independent review (pin `d400fbb2c358bcee0045576cee96b3b38a9cf876`, base `ea0963726644bc8b8dc2788d10f729ad8f282ab8`)
+
+The Beam Contributor review attempt failed with provider 429. A separate read-only Pi reviewer (model `opencode-go/hy4-flash`, `edit`/`write` tools excluded) returned **APPROVE_WITH_FOLLOWUPS**, zero merge blockers and five MINOR findings. Findings cover coarse CEL-bbox trace representation, effective address in value-watch location, legacy pad-button mapping documentation, citation SHA/line accuracy, and R5 ledger scope. The supervisor applied the trace/address/citation/ledger corrections and documented the input mapping uncertainty. Because these fixes change HEAD, this review does not approve the newer HEAD; a re-review is required. Reviewer did not rerun full tests due read-only scope; supervisor ran the stated gates above.
 
 ## Boundaries / blockers
 
