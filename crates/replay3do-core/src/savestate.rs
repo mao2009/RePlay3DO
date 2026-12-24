@@ -977,4 +977,41 @@ mod tests {
             let _ = SaveState::decode(&base[..cut]);
         }
     }
+
+    #[test]
+    fn restore_rebuilds_pbus_fifo_from_saved_pad_state() {
+        // CR-R4-02: the pbus FIFO is volatile input state derived from the
+        // saved button mask; restoring must reproduce the same DMA8 bytes.
+        use crate::input::{PAD_A, PAD_DOWN};
+        use replay3do_cpu::Bus;
+        use replay3do_madam::{MCTL_PLAYXEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
+        let mut machine = Machine::new(MachineConfig::default()).unwrap();
+        machine.bus.input.set_buttons(0, PAD_DOWN | PAD_A);
+        let saved = machine.state_bytes();
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            vec![0x91, 0x00, 0xFF, 0xFF]
+        );
+        // Diverge from the saved state, including draining the FIFO.
+        machine.bus.input.set_buttons(0, 0);
+        machine.bus.input.reset_pbus();
+        machine.load_state_bytes(&saved).unwrap();
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            vec![0x91, 0x00, 0xFF, 0xFF],
+            "FIFO matches the restored pad state"
+        );
+        machine.bus.madam.poke(REG_DMA8_DEST, 0x1000);
+        machine.bus.madam.poke(REG_DMA8_LEN, 4);
+        machine.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        machine.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &machine.bus.ram[0x1000..0x1008],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x91, 0x00, 0xFF, 0xFF]
+        );
+        assert_eq!(machine.bus.input.pbus_len(), 0);
+    }
 }
