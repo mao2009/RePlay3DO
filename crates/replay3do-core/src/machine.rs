@@ -1049,6 +1049,8 @@ impl Machine {
         self.frames = state.frames;
         self.bus.input.ports[0].buttons = state.input_buttons[0];
         self.bus.input.ports[1].buttons = state.input_buttons[1];
+        self.bus.input.ports[0].connected = state.input_connected[0];
+        self.bus.input.ports[1].connected = state.input_connected[1];
         self.bus.input.selected = state.input_selected;
         self.bus.input.refresh_pbus();
         self.frame_progress = state.frame_progress;

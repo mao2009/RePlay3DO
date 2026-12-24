@@ -1,12 +1,12 @@
 # SaveState v6 contract
 
-> **Addendum (Phase 2 R4): v7 supersedes this file's version.**
-> `STATE_VERSION` is now 7. The only payload-semantic change is the MADAM
-> DMA8 idle sentinel (`DMA8_LEN = 0xFFFFFFFC`): v6 states whose DMA8
-> destination, length and progress registers are all zero (the pre-sentinel
-> power-on pattern) are migrated to the idle sentinel on decode; a v6
-> state with `DMA8_LEN == 0` but a nonzero destination/progress keeps its
-> legitimate zero length. Everything else in this contract is unchanged.
+> **Addenda:** v7 added DMA8 idle-sentinel migration; v8 adds explicit
+> controller connection state. `STATE_VERSION` is now 8. v7 save states did
+> not persist whether a port was connected: migration keeps port 0 connected
+> and infers port 1 connected only when its saved button mask is nonzero. A
+> v7 connected port 1 with all buttons released is ambiguous and migrates as
+> disconnected. v6 states receive the existing all-zero DMA8 triple migration
+> as well.
 
 Status: implemented in round 26 (`STATE_VERSION = 6`). v6 adds the CD pacing
 phase to the v5 payload; the rest of the contract is the v5 behaviour,
@@ -28,7 +28,7 @@ immediate.
 | MADAM | registers and DMA state (source, destination, remaining length), framebuffer state |
 | CLIO | INT0/INT1 pending and mask, timer registers, DSP registers |
 | CD device | command/FIFO state, request/accepted/read/completion IDs, media and reset generations, status/poll, pacing `clock` and `next_sector_cycle` |
-| Platform | reset request, media paths, media index/selection, eject flag, swap policy, frame count, input buttons/selection |
+| Platform | reset request, media paths, media index/selection, eject flag, swap policy, frame count, input buttons/selection/connection state |
 | Frame | `frame_progress = (start cycle, target cycle, instructions)` for a mid-frame save |
 
 ## Not saved

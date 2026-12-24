@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 7;
+pub const STATE_VERSION: u32 = 8;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -68,10 +68,62 @@ pub struct SaveState {
     pub swap_policy: String,
     pub frames: u64,
     pub input_buttons: [u16; 2],
+    pub input_connected: [bool; 2],
     pub input_selected: usize,
     /// Partial frame in progress `(start cycle, target cycle, instructions)`.
     /// `None` means the state was taken at a frame boundary.
     pub frame_progress: Option<(u64, u64, u64)>,
+}
+
+/// Exact v7 payload layout used only for compatibility decoding.
+#[derive(Serialize, Deserialize)]
+struct SaveStateV7 {
+    version: u32,
+    cpu: Arm60,
+    ram: Vec<u8>,
+    rom_crc32: u32,
+    nvram: Nvram,
+    madam: Madam,
+    clio: Clio,
+    cdrom: Cdrom,
+    reset_request: Option<ResetKind>,
+    rom_overlay: bool,
+    media_paths: Vec<PathBuf>,
+    media_index: Option<usize>,
+    media_ejected: bool,
+    media_selection: usize,
+    swap_policy: String,
+    frames: u64,
+    input_buttons: [u16; 2],
+    input_selected: usize,
+    frame_progress: Option<(u64, u64, u64)>,
+}
+
+impl SaveStateV7 {
+    fn into_current(self) -> SaveState {
+        SaveState {
+            version: self.version,
+            cpu: self.cpu,
+            ram: self.ram,
+            rom_crc32: self.rom_crc32,
+            nvram: self.nvram,
+            madam: self.madam,
+            clio: self.clio,
+            cdrom: self.cdrom,
+            reset_request: self.reset_request,
+            rom_overlay: self.rom_overlay,
+            media_paths: self.media_paths,
+            media_index: self.media_index,
+            media_ejected: self.media_ejected,
+            media_selection: self.media_selection,
+            swap_policy: self.swap_policy,
+            frames: self.frames,
+            input_buttons: self.input_buttons,
+            input_connected: [true, self.input_buttons[1] != 0],
+            input_selected: self.input_selected,
+            frame_progress: self.frame_progress,
+        }
+    }
 }
 
 impl SaveState {
@@ -100,6 +152,7 @@ impl SaveState {
             swap_policy: bus.media.policy().as_str().to_string(),
             frames,
             input_buttons: [bus.input.ports[0].buttons, bus.input.ports[1].buttons],
+            input_connected: [bus.input.ports[0].connected, bus.input.ports[1].connected],
             input_selected: bus.input.selected,
             frame_progress,
         }
@@ -129,9 +182,9 @@ impl SaveState {
                     .to_string(),
             ));
         }
-        // v6 states are still accepted (migrated below); only the current
-        // version is written back by `encode`.
-        if version != 6 && version != STATE_VERSION {
+        // v6 and v7 states are accepted through explicit compatibility paths;
+        // only the current version is written back by `encode`.
+        if version != 6 && version != 7 && version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
         // postcard only reads from the slice it is given, so bounding the
@@ -144,19 +197,40 @@ impl SaveState {
                 payload.len()
             )));
         }
-        let (mut state, rest): (SaveState, &[u8]) =
-            postcard::take_from_bytes(payload).map_err(|e| StateError::Corrupt(e.to_string()))?;
-        if !rest.is_empty() {
-            return Err(StateError::Corrupt(format!(
-                "{} trailing bytes after save state payload",
-                rest.len()
-            )));
-        }
+        let mut state = if version <= 7 {
+            let (legacy, rest): (SaveStateV7, &[u8]) = postcard::take_from_bytes(payload)
+                .map_err(|e| StateError::Corrupt(e.to_string()))?;
+            if !rest.is_empty() {
+                return Err(StateError::Corrupt(format!(
+                    "{} trailing bytes after save state payload",
+                    rest.len()
+                )));
+            }
+            legacy.into_current()
+        } else {
+            let (state, rest): (SaveState, &[u8]) = postcard::take_from_bytes(payload)
+                .map_err(|e| StateError::Corrupt(e.to_string()))?;
+            if !rest.is_empty() {
+                return Err(StateError::Corrupt(format!(
+                    "{} trailing bytes after save state payload",
+                    rest.len()
+                )));
+            }
+            state
+        };
         // R-01: the header version is not authoritative by itself. The
         // payload carries its own version field, which a crafted or
         // partially rewritten file can disagree with; a v3 payload would be
         // interpreted with v4 field meanings.
-        if state.version != version {
+        if version == 7 {
+            // v7 did not persist port connection state. Port 0 is connected
+            // after machine initialization; for port 1, nonzero buttons are
+            // evidence of a connection. A zero-button connected port cannot
+            // be distinguished in v7 and is migrated as disconnected.
+            state.input_connected = [true, state.input_buttons[1] != 0];
+            state.version = STATE_VERSION;
+        }
+        if state.version != version && version != 7 {
             return Err(StateError::Corrupt(format!(
                 "payload version {} does not match header version {version}",
                 state.version
@@ -477,18 +551,47 @@ mod tests {
         }
     }
 
-    // In-repo v6 regression inputs are encoded with the current struct
-    // layout (which is byte-identical to old v6 encoders); actual old-HEAD
-    // v6 compatibility is checked separately against fixtures generated by
-    // old revision code (CR-R4-05).
+    fn legacy_v7(state: &SaveState) -> SaveStateV7 {
+        SaveStateV7 {
+            version: 7,
+            cpu: state.cpu.clone(),
+            ram: state.ram.clone(),
+            rom_crc32: state.rom_crc32,
+            nvram: state.nvram.clone(),
+            madam: state.madam.clone(),
+            clio: state.clio.clone(),
+            cdrom: state.cdrom.clone(),
+            reset_request: state.reset_request,
+            rom_overlay: state.rom_overlay,
+            media_paths: state.media_paths.clone(),
+            media_index: state.media_index,
+            media_ejected: state.media_ejected,
+            media_selection: state.media_selection,
+            swap_policy: state.swap_policy.clone(),
+            frames: state.frames,
+            input_buttons: state.input_buttons,
+            input_selected: state.input_selected,
+            frame_progress: state.frame_progress,
+        }
+    }
+
     fn v6_bytes(mutate: impl FnOnce(&mut SaveState)) -> Vec<u8> {
         let mut state = sample_state();
         mutate(&mut state);
-        state.version = 6;
+        let mut legacy = legacy_v7(&state);
+        legacy.version = 6;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(STATE_MAGIC);
         bytes.extend_from_slice(&6u32.to_le_bytes());
-        bytes.extend_from_slice(&postcard::to_allocvec(&state).unwrap());
+        bytes.extend_from_slice(&postcard::to_allocvec(&legacy).unwrap());
+        bytes
+    }
+
+    fn v7_bytes(state: &SaveState) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&legacy_v7(state)).unwrap());
         bytes
     }
 
@@ -587,7 +690,23 @@ mod tests {
     }
 
     #[test]
-    fn v7_zero_length_is_preserved_on_roundtrip() {
+    fn v7_payload_migrates_connection_state_without_inventing_empty_port() {
+        let mut state = sample_state();
+        state.input_buttons = [0, 1];
+        state.input_connected = [true, true];
+        let decoded = SaveState::decode(&v7_bytes(&state)).unwrap();
+        assert_eq!(decoded.version, STATE_VERSION);
+        assert_eq!(decoded.input_connected, [true, true]);
+        assert_eq!(decoded.input_buttons, [0, 1]);
+
+        // v7 could not represent a connected port whose buttons were all up.
+        state.input_buttons = [0, 0];
+        let decoded = SaveState::decode(&v7_bytes(&state)).unwrap();
+        assert_eq!(decoded.input_connected, [true, false]);
+    }
+
+    #[test]
+    fn v8_zero_length_is_preserved_on_roundtrip() {
         let mut state = sample_state();
         state.madam.poke(replay3do_madam::REG_DMA8_LEN, 0);
         state.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x4000);
@@ -1013,5 +1132,49 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF, 0x91, 0x00, 0xFF, 0xFF]
         );
         assert_eq!(machine.bus.input.pbus_len(), 0);
+    }
+
+    #[test]
+    fn restore_preserves_connected_port_with_zero_buttons() {
+        use replay3do_cpu::Bus;
+        use replay3do_madam::{MCTL_PLAYXEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
+        let mut source = Machine::new(MachineConfig::default()).unwrap();
+        source.bus.input.set_buttons(1, 0);
+        let saved = source.state_bytes();
+        let expected = source
+            .bus
+            .input
+            .pbus_fifo
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            expected,
+            vec![0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+
+        let mut restored = Machine::new(MachineConfig::default()).unwrap();
+        restored.load_state_bytes(&saved).unwrap();
+        assert_eq!(
+            restored
+                .bus
+                .input
+                .pbus_fifo
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        restored.bus.madam.poke(REG_DMA8_DEST, 0x1000);
+        restored.bus.madam.poke(REG_DMA8_LEN, 8);
+        restored.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        restored.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &restored.bus.ram[0x1000..0x100C],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
     }
 }
