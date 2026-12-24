@@ -1,8 +1,8 @@
 # SaveState v6 contract
 
 > **Addenda:** v7 added DMA8 idle-sentinel migration; v8 adds explicit
-> controller connection state. `STATE_VERSION` is now 8. v7 save states did
-> v6/v7 payloads did not persist whether a port was connected: migration keeps
+> controller connection state. `STATE_VERSION` is now 8. v6/v7 payloads did
+> not persist whether a port was connected: migration keeps
 > port 0 connected and infers port 1 connected only when its saved button mask
 > is nonzero. A legacy connected port 1 with all buttons released is ambiguous
 > and migrates as disconnected. v6 states also receive the existing all-zero
