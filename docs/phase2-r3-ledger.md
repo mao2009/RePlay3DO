@@ -47,7 +47,7 @@ the quota-exhausted Beam Contributor; no paid-model fallback used).
 | A operator tooling | debugger MemoryWrite old-value | **Incomplete.** Added `old_value`+`registers` fields to `replay3do-trace` event.rs only; population in debugger.rs not done, tree did not compile. Not imported. Note: trace events already carry a full register snapshot in the envelope, so the useful remainder is pre-write old-value capture in the bus layer (follow-up). |
 | B ARM CPU | empty LDM/STM (CR-P2-01/02) | **Partial, supervisor-corrected.** Produced the correct one-hunk change (`take_undefined`) but truncated `tests/arm_semantics.rs` (499 lines deleted, bogus Flat::write32). Supervisor stopped the worker, restored the test file, kept the verified hunk, added regression tests. |
 | C/D/E (CLIO/MADAM/validation) | — | Not separately staffed; supervisor implemented DMA8 (C+D) and ran all boot/game verification (E) directly. |
-| F independent review | read-only review of `6866593..ae10bf5` | Launched on openrouter/free with edit/write denied; result recorded at PR #. |
+| F independent review | read-only review of `6866593..ae10bf5` | **APPROVE**, 0 MERGE_BLOCKER (openrouter/free, edit/write excluded). F-1 (MAJOR, DMA8 dest wrap) fixed post-review; F-2 (MEDIUM, pre-change savestate DMA8_LEN=0) and F-3 (MEDIUM, ARMv3 empty-list quirk) triaged FOLLOW_UP. Re-review of the F-1 fix: supervisor-verified by new unit test. |
 
 Concurrency: 2 workers (A+B) as instructed, both via separate worktrees
 (`/tmp/replay3do-r3/{a-operator,b-cpu}`). No 429s observed from OpenRouter
@@ -126,7 +126,8 @@ reached. 4. Operator started: partial — folio opens fail with
 
 ## Quality gates at `ae10bf5`
 
-- `cargo fmt --all`: clean. `cargo test --workspace`: **548 passed, 0 failed**.
+- `cargo fmt --all`: clean. `cargo test --workspace`: **549 passed, 0 failed** (at `0eb4cf7`).
+- Independent review (worker F, openrouter/free, read-only): APPROVE, 0 CRITICAL, 0 MERGE_BLOCKER; F-1 fixed in `0eb4cf7`, F-2/F-3 FOLLOW_UP.
 - `cargo clippy --workspace --all-targets`: no errors (pre-existing warnings only).
 - Release build: OK. libretro ABI script: all 25 required symbols exported.
 - `cargo deny check licenses`: FAILS only on first-party crates being
@@ -143,3 +144,10 @@ reached. 4. Operator started: partial — folio opens fail with
   without evidence); CR-P2-08 (input connected-flag savestate audit) open.
 - Worker A remainder: bus-level old-value capture for MemoryWrite events.
 - DMA8 pad-packet data path (pbus FIFO content) not modelled.
+- F-2: savestates written before `06ed749` restore `DMA8_LEN=0`; a guest
+  that arms PLAYXEN before programming length would write one sludge
+  word at the restored dest. Guests program length first (observed);
+  normalise on restore if a case appears.
+- F-3: guest code relying on the ARMv3 empty-LDM/STM PC+base quirk
+  would now take the undefined exception. The boot trace never executes
+  an empty list (cpu_undefined=0 before the change).
