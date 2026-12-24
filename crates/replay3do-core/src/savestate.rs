@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use replay3do_clio::Clio;
 use replay3do_cpu::Arm60;
-use replay3do_madam::Madam;
+use replay3do_madam::{Madam, DMA8_IDLE_LEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{DeviceBus, ResetKind};
@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 6;
+pub const STATE_VERSION: u32 = 7;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -129,7 +129,9 @@ impl SaveState {
                     .to_string(),
             ));
         }
-        if version != STATE_VERSION {
+        // v6 states are still accepted (migrated below); only the current
+        // version is written back by `encode`.
+        if version != 6 && version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
         // postcard only reads from the slice it is given, so bounding the
@@ -142,7 +144,7 @@ impl SaveState {
                 payload.len()
             )));
         }
-        let (state, rest): (SaveState, &[u8]) =
+        let (mut state, rest): (SaveState, &[u8]) =
             postcard::take_from_bytes(payload).map_err(|e| StateError::Corrupt(e.to_string()))?;
         if !rest.is_empty() {
             return Err(StateError::Corrupt(format!(
@@ -159,6 +161,20 @@ impl SaveState {
                 "payload version {} does not match header version {version}",
                 state.version
             )));
+        }
+        if version == 6 {
+            // The DMA8 idle sentinel was introduced within v6: a v6 state
+            // may carry the power-on idle pattern (all DMA8 registers
+            // zero). Only that pattern is migrated; a v6 state with
+            // LEN == 0 but a nonzero destination/progress keeps LEN == 0
+            // (a legitimate zero-length transfer).
+            if state.madam.peek(REG_DMA8_LEN) == 0
+                && state.madam.peek(REG_DMA8_DEST) == 0
+                && state.madam.peek(REG_DMA8_PROGRESS) == 0
+            {
+                state.madam.poke(REG_DMA8_LEN, DMA8_IDLE_LEN);
+            }
+            state.version = STATE_VERSION;
         }
         state.validate()?;
         Ok(state)
@@ -448,6 +464,58 @@ mod tests {
             StateError::Corrupt(message) => assert!(message.contains("version 4")),
             other => panic!("unexpected {other}"),
         }
+    }
+
+    fn v6_bytes(mutate: impl FnOnce(&mut SaveState)) -> Vec<u8> {
+        let mut state = sample_state();
+        mutate(&mut state);
+        state.version = 6;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&state).unwrap());
+        bytes
+    }
+
+    #[test]
+    fn v6_power_on_dma8_pattern_migrates_to_idle_sentinel() {
+        // CR-R3-04: pre-sentinel v6 states carry all-zero DMA8 regs from
+        // the zeroed register file; only that pattern migrates.
+        let bytes = v6_bytes(|s| {
+            s.madam.poke(replay3do_madam::REG_DMA8_LEN, 0);
+            s.madam.poke(replay3do_madam::REG_DMA8_DEST, 0);
+            s.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0);
+        });
+        let state = SaveState::decode(&bytes).unwrap();
+        assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(
+            state.madam.peek(replay3do_madam::REG_DMA8_LEN),
+            replay3do_madam::DMA8_IDLE_LEN
+        );
+    }
+
+    #[test]
+    fn v6_zero_length_with_programmed_dest_is_preserved() {
+        // A legitimate zero-length armed transfer (LEN==0, dest set)
+        // must not be converted to the idle sentinel.
+        let bytes = v6_bytes(|s| {
+            s.madam.poke(replay3do_madam::REG_DMA8_LEN, 0);
+            s.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x4000);
+            s.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x100);
+        });
+        let state = SaveState::decode(&bytes).unwrap();
+        assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(state.madam.peek(replay3do_madam::REG_DMA8_LEN), 0);
+        assert_eq!(state.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x4000);
+    }
+
+    #[test]
+    fn v7_zero_length_is_preserved_on_roundtrip() {
+        let mut state = sample_state();
+        state.madam.poke(replay3do_madam::REG_DMA8_LEN, 0);
+        state.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x4000);
+        let decoded = SaveState::decode(&state.encode()).unwrap();
+        assert_eq!(decoded.madam.peek(replay3do_madam::REG_DMA8_LEN), 0);
     }
 
     #[test]
