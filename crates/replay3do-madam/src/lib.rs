@@ -97,6 +97,17 @@ const PLUT_INDEX_MASK: usize = VDL_CLUT_ENTRIES - 1;
 pub const MCTL_CLUTXEN: u32 = 0x0000_2000;
 /// MADAM `MCTL` bit enabling video DMA.
 pub const MCTL_VSCTXEN: u32 = 0x0000_4000;
+/// MADAM `MCTL` bit enabling the DMA8 (control-port peripheral bus) transfer.
+pub const MCTL_PLAYXEN: u32 = 0x0000_8000;
+/// MADAM DMA8 destination register (RAM address, advanced by the transfer).
+pub const REG_DMA8_DEST: u32 = 0x570;
+/// MADAM DMA8 length register: byte count still to transfer, or the idle
+/// sentinel `DMA8_IDLE_LEN` when no transfer is armed.
+pub const REG_DMA8_LEN: u32 = 0x574;
+/// MADAM DMA8 progress register (advanced alongside the destination).
+pub const REG_DMA8_PROGRESS: u32 = 0x578;
+/// DMA8 length value when idle (-4 signed).
+pub const DMA8_IDLE_LEN: u32 = 0xFFFF_FFFC;
 /// VDL DMA control word bit enabling bitmap DMA for the entry.
 pub const CDW_ENVIDDMA: u32 = 1 << 21;
 
@@ -480,6 +491,7 @@ impl Madam {
         //   ((1 << ((v >> 4) & 6)) >> 2) + ((1 << ((v >> 2) & 6)) >> 2)
         // in MiB, so 2 MiB DRAM + 1 MiB VRAM is 0x29, not a plain nibble pair.
         regs[(REG_MSYSBITS / 4) as usize] = sysbits_for(2, 1);
+        regs[(REG_DMA8_LEN / 4) as usize] = DMA8_IDLE_LEN;
         Self {
             regs,
             plut: vec![0; PLUT_ENTRIES],
@@ -573,6 +585,7 @@ impl Madam {
         self.regs.fill(0);
         self.regs[(REG_ID / 4) as usize] = id;
         self.regs[(REG_MSYSBITS / 4) as usize] = msys;
+        self.regs[(REG_DMA8_LEN / 4) as usize] = DMA8_IDLE_LEN;
         self.plut.fill(0);
         self.cel_pending = false;
         self.display_base = 0;
