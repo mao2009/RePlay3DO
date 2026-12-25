@@ -20,6 +20,9 @@ pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
 pub const STATE_VERSION: u32 = 9;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+/// Emulator-internal defensive cap for the serialized pbus FIFO remainder.
+/// Bounds deserialization/allocation; not a hardware-validated FIFO size.
+pub const PBUS_FIFO_MAX_BYTES: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -108,6 +111,10 @@ struct SaveStateV7 {
 /// Exact v8 payload layout used only for compatibility decoding.
 /// Identical to the v7 layout plus persisted controller connection
 /// state; v9 adds the pbus FIFO remainder (CR-R6-01).
+///
+/// DTO coupling: this is also the v9 wire prefix. The native-v9 decode path
+/// deserializes this prefix then reads `pbus_fifo` separately, so field
+/// order/types here must remain identical to `SaveState` minus `pbus_fifo`.
 #[derive(Serialize, Deserialize)]
 struct SaveStateV8 {
     version: u32,
@@ -190,6 +197,41 @@ impl SaveStateV7 {
     }
 }
 
+/// Peeks the declared pbus FIFO length from a postcard-encoded
+/// `Option<Vec<u8>>` without allocating the buffer. Returns `Ok(None)` for a
+/// `None` option, or `Ok(Some(len))` for `Some` with the declared length.
+fn peek_pbus_fifo_len(bytes: &[u8]) -> Result<Option<usize>, StateError> {
+    let (&tag, rest) = bytes
+        .split_first()
+        .ok_or_else(|| StateError::Corrupt("missing pbus_fifo field".to_string()))?;
+    match tag {
+        0 => Ok(None),
+        1 => {
+            let (len, _): (u64, &[u8]) = postcard::take_from_bytes(rest)
+                .map_err(|e| StateError::Corrupt(format!("pbus_fifo length: {e}")))?;
+            usize::try_from(len)
+                .map(Some)
+                .map_err(|_| StateError::Corrupt(format!("pbus_fifo length {len} overflows usize")))
+        }
+        _ => Err(StateError::Corrupt(format!(
+            "invalid pbus_fifo option tag {tag}"
+        ))),
+    }
+}
+
+/// Rebuilds the pbus FIFO bytes from saved pad state using the input
+/// subsystem's canonical logic. Used when re-encoding a legacy-migrated state
+/// so the emitted v9 file carries an explicit FIFO (native v9 requires Some).
+fn rebuild_pbus_fifo_bytes(input_buttons: [u16; 2], input_connected: [bool; 2]) -> Vec<u8> {
+    let mut input = crate::input::InputState::default();
+    input.ports[0].connected = input_connected[0];
+    input.ports[0].buttons = input_buttons[0];
+    input.ports[1].connected = input_connected[1];
+    input.ports[1].buttons = input_buttons[1];
+    input.refresh_pbus();
+    input.pbus_fifo.iter().copied().collect()
+}
+
 impl SaveState {
     pub fn from_bus(
         bus: &DeviceBus,
@@ -224,11 +266,27 @@ impl SaveState {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        // CR-R7-01: never serialize a v9 state with a missing FIFO. Legacy
+        // migrations decode as `pbus_fifo: None` and rebuild on restore; when
+        // such a state is re-encoded, materialize the rebuilt FIFO so the
+        // resulting v9 file is self-contained and valid.
+        let mut owned;
+        let state: &SaveState = if self.pbus_fifo.is_none() {
+            owned = self.clone();
+            owned.pbus_fifo = Some(rebuild_pbus_fifo_bytes(
+                self.input_buttons,
+                self.input_connected,
+            ));
+            owned.version = STATE_VERSION;
+            &owned
+        } else {
+            self
+        };
         let mut out = Vec::new();
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
         out.extend_from_slice(
-            &postcard::to_allocvec(self).expect("save state serialization cannot fail"),
+            &postcard::to_allocvec(state).expect("save state serialization cannot fail"),
         );
         out
     }
@@ -283,15 +341,54 @@ impl SaveState {
             }
             legacy.into_current()
         } else {
-            let (state, rest): (SaveState, &[u8]) = postcard::take_from_bytes(payload)
+            // v9 (current): decode the v8-compatible prefix, then the FIFO
+            // remainder manually so the declared length is checked before a
+            // buffer is allocated (CR-R7-02), and reject a missing FIFO
+            // (CR-R7-01: native v9 must carry Some, including empty).
+            let (head, rest): (SaveStateV8, &[u8]) = postcard::take_from_bytes(payload)
                 .map_err(|e| StateError::Corrupt(e.to_string()))?;
-            if !rest.is_empty() {
+            let declared_fifo_len = peek_pbus_fifo_len(rest)?;
+            let Some(fifo_len) = declared_fifo_len else {
+                return Err(StateError::Corrupt(
+                    "native v9 save state is missing pbus_fifo (expected Some)".to_string(),
+                ));
+            };
+            if fifo_len > PBUS_FIFO_MAX_BYTES {
                 return Err(StateError::Corrupt(format!(
-                    "{} trailing bytes after save state payload",
-                    rest.len()
+                    "pbus_fifo has {fifo_len} entries, expected at most {PBUS_FIFO_MAX_BYTES}"
                 )));
             }
-            state
+            let (pbus_fifo, tail): (Option<Vec<u8>>, &[u8]) =
+                postcard::take_from_bytes(rest).map_err(|e| StateError::Corrupt(e.to_string()))?;
+            if !tail.is_empty() {
+                return Err(StateError::Corrupt(format!(
+                    "{} trailing bytes after save state payload",
+                    tail.len()
+                )));
+            }
+            SaveState {
+                version: head.version,
+                cpu: head.cpu,
+                ram: head.ram,
+                rom_crc32: head.rom_crc32,
+                nvram: head.nvram,
+                madam: head.madam,
+                clio: head.clio,
+                cdrom: head.cdrom,
+                reset_request: head.reset_request,
+                rom_overlay: head.rom_overlay,
+                media_paths: head.media_paths,
+                media_index: head.media_index,
+                media_ejected: head.media_ejected,
+                media_selection: head.media_selection,
+                swap_policy: head.swap_policy,
+                frames: head.frames,
+                input_buttons: head.input_buttons,
+                input_connected: head.input_connected,
+                input_selected: head.input_selected,
+                frame_progress: head.frame_progress,
+                pbus_fifo,
+            }
         };
         // R-01: the header version is not authoritative by itself. The
         // payload carries its own version field, which a crafted or
@@ -358,12 +455,14 @@ impl SaveState {
             }
         };
         check("ram", self.ram.len(), crate::bus::RAM_SIZE)?;
-        // The hardware FIFO holds one packet per connected port plus
-        // end-of-chain padding; anything far beyond that is crafted.
+        // Emulator-internal defensive cap (not a hardware-validated FIFO size):
+        // the real FIFO holds one packet per connected port plus end-of-chain
+        // padding, but the serialized remainder is bounded here to reject
+        // crafted states before they can drive large allocations/work.
         if let Some(fifo) = &self.pbus_fifo {
-            if fifo.len() > 64 {
+            if fifo.len() > PBUS_FIFO_MAX_BYTES {
                 return Err(StateError::Corrupt(format!(
-                    "pbus_fifo has {} entries, expected at most 64",
+                    "pbus_fifo has {} entries, expected at most {PBUS_FIFO_MAX_BYTES}",
                     fifo.len()
                 )));
             }
@@ -1021,6 +1120,51 @@ mod tests {
     }
 
     #[test]
+    fn pbus_fifo_boundary_lengths_are_enforced() {
+        // CR-R7-02: boundary coverage for the emulator-internal defensive cap.
+        let mut empty = sample_state();
+        empty.pbus_fifo = Some(Vec::new());
+        let decoded = SaveState::decode(&empty.encode()).unwrap();
+        assert_eq!(decoded.pbus_fifo, Some(Vec::new()));
+
+        let mut cap = sample_state();
+        cap.pbus_fifo = Some(vec![0xA5; PBUS_FIFO_MAX_BYTES]);
+        let decoded = SaveState::decode(&cap.encode()).unwrap();
+        assert_eq!(
+            decoded.pbus_fifo.as_ref().map(Vec::len),
+            Some(PBUS_FIFO_MAX_BYTES)
+        );
+        assert_eq!(decoded.pbus_fifo.as_ref().unwrap()[0], 0xA5);
+
+        let mut over = sample_state();
+        over.pbus_fifo = Some(vec![0u8; PBUS_FIFO_MAX_BYTES + 1]);
+        let err = SaveState::decode(&over.encode()).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("pbus_fifo"), "{err}");
+    }
+
+    #[test]
+    fn native_v9_missing_pbus_fifo_is_rejected_but_empty_is_accepted() {
+        // CR-R7-01: a native v9 state must carry an explicit FIFO field
+        // (Some, including empty). `None` is reserved for migrated legacy
+        // states that predate FIFO capture and must rebuild on restore.
+        let mut missing = sample_state();
+        missing.pbus_fifo = None;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&missing).unwrap());
+        let err = SaveState::decode(&bytes).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("pbus_fifo"), "{err}");
+
+        let mut empty = sample_state();
+        empty.pbus_fifo = Some(Vec::new());
+        let decoded = SaveState::decode(&empty.encode()).unwrap();
+        assert_eq!(decoded.pbus_fifo, Some(Vec::new()));
+    }
+
+    #[test]
     fn payload_version_must_match_the_header() {
         let mut state = sample_state();
         assert_eq!(state.version, STATE_VERSION);
@@ -1337,6 +1481,64 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF],
             "remainder delivered, then 0xFF fill on the empty FIFO"
         );
+    }
+
+    #[test]
+    fn restore_preserves_partially_consumed_pbus_fifo_with_non_ff_remainder() {
+        // CR-R7-03: the preserved remainder must keep its actual bytes (not be
+        // reconstructed as 0xFF fill). Two connected ports yield an 8-byte FIFO
+        // where the unconsumed tail includes identifiable non-0xFF packet bytes.
+        use crate::input::{PAD_A, PAD_B, PAD_DOWN, PAD_UP};
+        use replay3do_cpu::Bus;
+        use replay3do_madam::{MCTL_PLAYXEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
+        let mut machine = Machine::new(MachineConfig::default()).unwrap();
+        machine.bus.input.ports[1].connected = true;
+        machine.bus.input.set_buttons(0, PAD_DOWN | PAD_A);
+        machine.bus.input.set_buttons(1, PAD_UP | PAD_B);
+        // port0: 0x80 | down(0x10) | A(0x01) = 0x91, b1 = 0x00
+        // port1: 0x80 | up(0x08) = 0x88, b1 = B(0x80)
+        let full_fifo = vec![0x91, 0x00, 0x88, 0x80, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(Vec::from(machine.bus.input.pbus_fifo.clone()), full_fifo);
+        // Partially consume the FIFO: a 2-byte DMA8 pops port 0's packet.
+        machine.bus.madam.poke(REG_DMA8_DEST, 0x1000);
+        machine.bus.madam.poke(REG_DMA8_LEN, 2);
+        machine.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        machine.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        let remainder = vec![0x88, 0x80, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            remainder,
+            "the first DMA8 consumed port 0; port 1 packet bytes remain"
+        );
+        let saved = machine.state_bytes();
+        // Diverge from the saved state, then restore.
+        machine.bus.input.set_buttons(0, 0);
+        machine.bus.input.ports[1].connected = false;
+        machine.bus.input.reset_pbus();
+        machine.load_state_bytes(&saved).unwrap();
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            remainder,
+            "restore must preserve the exact non-0xFF remainder bytes"
+        );
+        // The next DMA8 must deliver the remainder, then 0xFF fill on empty FIFO.
+        // DMA8 writes a 4-byte 0xFF sludge word at DEST, then `len` data bytes.
+        machine.bus.madam.poke(REG_DMA8_DEST, 0x2000);
+        machine.bus.madam.poke(REG_DMA8_LEN, 8);
+        machine.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        machine.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &machine.bus.ram[0x2004..0x200C],
+            &[0x88, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "remainder delivered in order, then 0xFF fill after FIFO exhaustion"
+        );
+        assert_eq!(machine.bus.input.pbus_len(), 0);
     }
 
     #[test]
