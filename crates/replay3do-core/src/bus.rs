@@ -815,6 +815,13 @@ impl DeviceBus {
                 let w = self.rom_word(addr & !3);
                 (w >> ((3 - (addr & 3)) * 8)) & 0xFF
             }
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.last().copied().unwrap_or(0) as u32
+                } else {
+                    self.unmapped_read(addr) & 0xFF
+                }
+            }
             0x032 => self.input.read(addr - SPORT_BASE) & 0xFF,
             0x033 => {
                 let w = self.madam.peek(addr - MADAM_BASE & !3);
@@ -858,6 +865,14 @@ impl DeviceBus {
             return;
         }
         match addr >> 20 {
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.push(value as u8);
+                    if self.diag_out.len() > 4096 {
+                        self.diag_out.remove(0);
+                    }
+                }
+            }
             0x032 => self.input.write(addr - SPORT_BASE, value),
             0x033 => {
                 let off = addr - MADAM_BASE;
@@ -904,6 +919,13 @@ impl DeviceBus {
                 let w = self.rom_word(addr & !3);
                 (w >> (((addr & 2) == 0) as u32 * 16)) & 0xFFFF
             }
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.last().copied().unwrap_or(0) as u32
+                } else {
+                    self.unmapped_read(addr) & 0xFFFF
+                }
+            }
             0x032 => self.input.read(addr - SPORT_BASE) & 0xFFFF,
             0x033 => {
                 let w = self.madam.peek(addr - MADAM_BASE & !3);
@@ -947,6 +969,14 @@ impl DeviceBus {
             return;
         }
         match addr >> 20 {
+            0x031 => {
+                if addr >= DIAG_BASE {
+                    self.diag_out.push(value as u8);
+                    if self.diag_out.len() > 4096 {
+                        self.diag_out.remove(0);
+                    }
+                }
+            }
             0x032 => self.input.write(addr - SPORT_BASE, value),
             0x033 => {
                 let off = addr - MADAM_BASE;
@@ -1110,6 +1140,60 @@ mod tests {
         // The diagnostic port above the NVRAM window is unaffected.
         b.write16(DIAG_BASE, 0x9999);
         assert_eq!(b.read16(base), 0x56);
+    }
+
+    #[test]
+    fn nvram_word_slot_neighbors_boundary_and_reads_stay_clean() {
+        let mut b = bus();
+        // Adjacent word slots are independent cells (neighboring-cell non-destruction).
+        let base = NVRAM_BASE;
+        b.write8(base, 0x11);
+        b.write8(base + 4, 0x22);
+        b.write8(base + 8, 0x33);
+        assert_eq!(b.read8(base), 0x11);
+        assert_eq!(b.read8(base + 4), 0x22);
+        assert_eq!(b.read8(base + 8), 0x33);
+        // All four byte offsets within a word slot map to the same cell;
+        // an odd halfword address selects the same word slot.
+        b.write16(base + 1, 0x00AA);
+        assert_eq!(b.read8(base), 0xAA);
+        assert_eq!(b.read8(base + 3), 0xAA);
+        // 32 KiB image repeats through the 256 KiB window (word-slot index wraps).
+        assert_eq!(b.read8(base + 0x2_0000), 0xAA);
+        assert_eq!(b.read8(base + 0x2_0004), 0x22);
+        // Last word slot in the window is addressable and mirrors at 32 KiB.
+        let last = NVRAM_BASE + 0x3_FFFC;
+        b.write8(last, 0x5A);
+        assert_eq!(b.read8(last), 0x5A);
+        assert_eq!(b.read8(base + 0x1_FFFC), 0x5A);
+        // Reads do not mark NVRAM dirty.
+        b.nvram.dirty = false;
+        let _ = b.read8(base);
+        let _ = b.read16(base + 2);
+        let _ = b.read32(base);
+        assert!(!b.nvram.dirty);
+    }
+
+    #[test]
+    fn diag_port_subword_accesses_match_word_contract() {
+        let mut b = bus();
+        // Word write pushes the low byte (existing contract).
+        b.write32(DIAG_BASE, 0x1122_3341);
+        assert_eq!(b.diag_out, vec![0x41]);
+        assert_eq!(b.read32(DIAG_BASE), 0x41);
+        // Sub-word writes push the low byte of the written value, like the
+        // word path and the MADAM ID debug sink.
+        b.write16(DIAG_BASE, 0x9942);
+        b.write8(DIAG_BASE + 3, 0x43);
+        assert_eq!(b.diag_out, vec![0x41, 0x42, 0x43]);
+        // Sub-word reads return the last diagnostic byte (zero-extended),
+        // consistent with the existing word read path.
+        assert_eq!(b.read8(DIAG_BASE), 0x43);
+        assert_eq!(b.read16(DIAG_BASE), 0x43);
+        assert_eq!(b.read32(DIAG_BASE), 0x43);
+        // A read below DIAG_BASE but outside the NVRAM window remains unmapped.
+        assert_eq!(b.read8(0x0310_0000), 0xFF);
+        assert_eq!(b.read16(0x0310_0000), 0xFFFF);
     }
 
     #[test]
