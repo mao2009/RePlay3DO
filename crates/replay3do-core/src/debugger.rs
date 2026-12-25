@@ -2524,6 +2524,16 @@ mod tests {
         }
         assert_eq!(debugger.instruction_trace.len(), 3);
         assert_eq!(debugger.instructions_evicted, 7);
+        // Restart clears the ring and resets the eviction counter, and the
+        // new effective limit applies from the first push.
+        debugger.start_instruction_trace(100);
+        assert_eq!(debugger.instruction_trace.len(), 0);
+        assert_eq!(debugger.instructions_evicted, 0);
+        for i in 0..5 {
+            debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, i, 0, [0; 16], 0, true);
+        }
+        assert_eq!(debugger.instruction_trace.len(), 3);
+        assert_eq!(debugger.instructions_evicted, 2);
         debugger.set_instruction_byte_limit(0);
         debugger.start_instruction_trace(100);
         assert!(!debugger.instruction_trace_enabled);
