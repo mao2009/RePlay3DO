@@ -1,12 +1,12 @@
-# Round 28 evaluation policy for RePlay3DO.
-# Derived from the round-28 Supervisor brief. Scores are evidence-gated:
+# Round 8 evaluation policy for RePlay3DO (Phase 2, PR #19).
+# Derived from the round-8 Supervisor brief. Scores are evidence-gated:
 # a reward is only awarded when its required evidence is acceptable at HEAD.
 schema_version = 1
 
 [mission]
-id = "replay3do-round28-operator"
+id = "replay3do-round8-operator"
 objective = "TITLE_SCREEN_REACHED"
-description = "Break the Operator startup stop, keep the A/B/C/D integration, and converge CR27 without game-specific hacks."
+description = "Break the Operator startup stop (CR-R7-01..15), keep R7 results, and converge without game-specific hacks."
 profile = "general-oss"
 
 [scope]
