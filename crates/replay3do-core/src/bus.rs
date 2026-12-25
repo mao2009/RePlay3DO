@@ -1030,6 +1030,7 @@ impl Bus for DeviceBus {
 mod tests {
     use super::*;
     use crate::bios::BiosImage;
+    use crate::bios::BiosSource;
     use crate::nvram::Nvram;
 
     fn bus() -> DeviceBus {
@@ -2234,5 +2235,59 @@ mod tests {
         // Writing MCTL without PLAYXEN does not start another transfer.
         b.write32(MADAM_BASE + replay3do_madam::REG_MCTL, 0);
         assert_eq!(b.stats.dma8_transfers, 1);
+    }
+
+    #[test]
+    fn direct_128k_rom_zero_fills_tail_and_anvil_matches_base() {
+        let data: Vec<u8> = (0..128 * 1024)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
+            .collect();
+        let bios = BiosImage {
+            data: data.clone(),
+            source: BiosSource::UserProvided,
+            path: None,
+            size: data.len(),
+            crc32: crc32fast::hash(&data),
+        };
+        let mut b = DeviceBus::new(
+            bios,
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        );
+        // Backing ROM contains the 128 KiB payload at offset 0.
+        assert_eq!(&b.rom[..data.len()], &data[..]);
+        // First reset-overlay word reads payload bytes in BE order.
+        assert!(b.rom_overlay);
+        let word = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        assert_eq!(b.read32(0), word);
+        // 128 KiB..1 MiB tail is zero-filled, not mirror-wrapped.
+        assert!(b.rom[128 * 1024..1024 * 1024].iter().all(|&x| x == 0));
+        // Guest-visible read at the first tail offset is zero, not a mirror.
+        assert_eq!(b.read32(ROM_BASE + 128 * 1024), 0);
+        // ANVIL alias returns the same base ROM contents.
+        assert_eq!(b.read32(ANVIL_ROM_BASE), b.read32(ROM_BASE));
+        assert_eq!(b.read32(ROM_BASE), word);
+    }
+
+    #[test]
+    fn existing_1mib_rom_path_unchanged() {
+        let data = vec![0xCDu8; 1024 * 1024];
+        let bios = BiosImage {
+            data: data.clone(),
+            source: BiosSource::UserProvided,
+            path: None,
+            size: data.len(),
+            crc32: crc32fast::hash(&data),
+        };
+        let mut b = DeviceBus::new(
+            bios,
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        );
+        assert_eq!(&b.rom[..data.len()], &data[..]);
+        let word = u32::from_be_bytes([0xCD, 0xCD, 0xCD, 0xCD]);
+        assert!(b.rom_overlay);
+        assert_eq!(b.read32(0), word);
+        assert_eq!(b.read32(ANVIL_ROM_BASE), b.read32(ROM_BASE));
     }
 }
