@@ -36,8 +36,8 @@ and ours' supposedly divergent chain is reproduced verbatim by ref at
 f89–f92. First divergence is a MISSING write at aligned event #50
 (ref f91: pc `0x14188` writes `[0x37fb4]=0x36b40`, r0=`0x364d0`,
 r1=`0x36b40`, lr=`0x1d4cc`); ours has zero anchor writes f221–f400 because
-guest progress stalls before that allocator call. The defect is upstream
-in guest progress / completion signalling, not in the allocator.
+guest progress stalls before that allocator call. Stall originates upstream of the allocator (guest progress / completion
+signalling path); cause unisolated — not in the allocator itself.
 
 ## Lane B (CR-R13-02): loader task blocking condition located
 
@@ -110,8 +110,8 @@ Workspace tests 591 PASS (unchanged), fmt PASS, 812f baseline EXACT MATCH
 
 PARTIAL_CHECKPOINT: two long-standing hypotheses refuted (free-list defect,
 CD/DMA payload defect); blocker narrowed to the non-returning module-load
-SWI 0x10025 and its missing server-task readiness, with all HW-visible
-inputs at that point present. Next: trace the server task's expected wakeup
+SWI 0x10025 and its missing server-task readiness, with all DMA/XBUS HW-visible inputs (DONE + bit29 FIQ) present; INT_AUDIO
+bit11 absent, demoted downstream (see Lane B). Next: trace the server task's expected wakeup
 path (which signal/port should ready it after DMA FIQ dispatch at
 `0x2ae70`/`0x21f70`) and compare its task struct/queue state ours vs ref
 at the aligned moment after f221.
