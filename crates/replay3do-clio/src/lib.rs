@@ -646,6 +646,16 @@ impl Clio {
     pub fn raise_cdrom_interrupt(&mut self) {
         self.raise_interrupt(INT_CDROM);
     }
+
+    /// INT1 source raised by a completed MADAM DMA8 transfer (bit 0).
+    pub const INT1_DMA8: u32 = 1 << 0;
+
+    /// Raise an INT1 source. INT1 is summarised into INT0 bit 31 on reads
+    /// and into the FIQ line while any enabled source is pending.
+    pub fn raise_int1_interrupt(&mut self, bit: u32) {
+        let pending = self.reg(REG_INT1_PENDING);
+        self.set_reg(REG_INT1_PENDING, pending | bit);
+    }
 }
 
 #[cfg(test)]

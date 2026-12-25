@@ -86,8 +86,16 @@ pub enum EventKind {
     ModuleUnload { base: u32, id: u64, reason: String },
     /// Execution reached a watched PC.
     PcReach { target: u32 },
-    /// A watched address was written.
-    MemoryWrite { address: u32, value: u32, width: u8 },
+    /// A watched address was written. `old_value` is the pre-write RAM
+    /// contents when captured (see BusEvent::Access); `None` for MMIO or
+    /// when capture was unavailable. Registers are already in the event
+    /// envelope and are not duplicated here.
+    MemoryWrite {
+        address: u32,
+        value: u32,
+        width: u8,
+        old_value: Option<u32>,
+    },
     /// A watched value appeared in a register or in memory.
     ValueSeen { value: u32, location: String },
     /// A breakpoint stopped the machine.

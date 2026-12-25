@@ -283,6 +283,13 @@ struct TraceArgs {
     /// Instruction ring size.
     #[arg(long, default_value_t = 262144)]
     instruction_limit: usize,
+    /// Instruction ring byte budget in bytes (default: unchanged
+    /// 64 MiB library default; capped by the core at 256 MiB).
+    /// The effective record limit is the minimum of this budget
+    /// (converted to records) and --instruction-limit, and is
+    /// reported in the JSON summary.
+    #[arg(long)]
+    instruction_byte_limit: Option<usize>,
     /// Only keep these event kinds (comma separated, repeatable).
     #[arg(long = "filter", value_delimiter = ',')]
     filter: Vec<String>,
@@ -1160,6 +1167,9 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         pc_max: args.pc_max,
     };
     machine.start_event_trace(args.event_limit, filter);
+    if let Some(bytes) = args.instruction_byte_limit {
+        machine.debugger.set_instruction_byte_limit(bytes);
+    }
     machine.start_instruction_trace(args.instruction_limit);
     for pc in &args.break_pc {
         machine.set_breakpoint(*pc, None);
@@ -1289,6 +1299,9 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         "events_dropped": machine.debugger.events_dropped,
         "events_retained": machine.debugger.trace.len(),
         "instructions_retained": machine.debugger.instruction_trace.len(),
+        "instructions_evicted": machine.debugger.instructions_evicted,
+        "instructions_limit": machine.debugger.instruction_limit,
+        "instruction_byte_limit": machine.debugger.instruction_byte_limit,
         "modules": machine.debugger.modules,
         "swi_pairing": machine.debugger.swi_stats,
         "performance": machine.performance(),

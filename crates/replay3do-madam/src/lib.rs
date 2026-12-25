@@ -97,6 +97,17 @@ const PLUT_INDEX_MASK: usize = VDL_CLUT_ENTRIES - 1;
 pub const MCTL_CLUTXEN: u32 = 0x0000_2000;
 /// MADAM `MCTL` bit enabling video DMA.
 pub const MCTL_VSCTXEN: u32 = 0x0000_4000;
+/// MADAM `MCTL` bit enabling the DMA8 (control-port peripheral bus) transfer.
+pub const MCTL_PLAYXEN: u32 = 0x0000_8000;
+/// MADAM DMA8 destination register (RAM address, advanced by the transfer).
+pub const REG_DMA8_DEST: u32 = 0x570;
+/// MADAM DMA8 length register: byte count still to transfer, or the idle
+/// sentinel `DMA8_IDLE_LEN` when no transfer is armed.
+pub const REG_DMA8_LEN: u32 = 0x574;
+/// MADAM DMA8 progress register (advanced alongside the destination).
+pub const REG_DMA8_PROGRESS: u32 = 0x578;
+/// DMA8 length value when idle (-4 signed).
+pub const DMA8_IDLE_LEN: u32 = 0xFFFF_FFFC;
 /// VDL DMA control word bit enabling bitmap DMA for the entry.
 pub const CDW_ENVIDDMA: u32 = 1 << 21;
 
@@ -442,6 +453,12 @@ pub struct Madam {
     pub vdl: VdlState,
     pub framebuffer: Vec<u32>,
     pub stats: MadamStats,
+    /// Bounding byte range `[start, end)` of VRAM pixels written by the most
+    /// recent CEL list, for narrow direct-RAM write observation.
+    /// Transient trace state: skipped in both directions by serde so save
+    /// states keep their exact layout.
+    #[serde(skip)]
+    pub cel_write_bbox: Option<(u32, u32)>,
 }
 
 impl Default for Madam {
@@ -480,6 +497,7 @@ impl Madam {
         //   ((1 << ((v >> 4) & 6)) >> 2) + ((1 << ((v >> 2) & 6)) >> 2)
         // in MiB, so 2 MiB DRAM + 1 MiB VRAM is 0x29, not a plain nibble pair.
         regs[(REG_MSYSBITS / 4) as usize] = sysbits_for(2, 1);
+        regs[(REG_DMA8_LEN / 4) as usize] = DMA8_IDLE_LEN;
         Self {
             regs,
             plut: vec![0; PLUT_ENTRIES],
@@ -493,6 +511,7 @@ impl Madam {
             vdl: VdlState::default(),
             framebuffer: vec![0xFF00_0000; MAX_WIDTH * MAX_HEIGHT],
             stats: MadamStats::default(),
+            cel_write_bbox: None,
         }
     }
 
@@ -573,8 +592,10 @@ impl Madam {
         self.regs.fill(0);
         self.regs[(REG_ID / 4) as usize] = id;
         self.regs[(REG_MSYSBITS / 4) as usize] = msys;
+        self.regs[(REG_DMA8_LEN / 4) as usize] = DMA8_IDLE_LEN;
         self.plut.fill(0);
         self.cel_pending = false;
+        self.cel_write_bbox = None;
         self.display_base = 0;
         self.display_width = 320;
         self.display_bpp = 2;
@@ -629,10 +650,13 @@ impl Madam {
         }
     }
 
-    fn vram_write16(vram: &mut [u8], addr: u32, value: u16) {
+    fn vram_write16(vram: &mut [u8], addr: u32, value: u16) -> bool {
         let a = addr as usize;
-        if let Some(s) = vram.get_mut(a..a + 2) {
+        if let Some(s) = vram.get_mut(a..a.saturating_add(2)) {
             s.copy_from_slice(&value.to_be_bytes());
+            true
+        } else {
+            false
         }
     }
 
@@ -971,7 +995,16 @@ impl Madam {
             return;
         }
         self.cel_pending = false;
+        self.cel_write_bbox = None;
         self.run_cel_list(vram);
+    }
+
+    /// Take the bounding byte range of VRAM pixel writes from the last CEL
+    /// list. Returns `None` when no pixels were written. CEL writes can be
+    /// scattered across VRAM, so this is a bounding range, not a claim that
+    /// every byte in it changed.
+    pub fn take_cel_write_bbox(&mut self) -> Option<(u32, u32)> {
+        self.cel_write_bbox.take()
     }
 
     fn run_cel_list(&mut self, vram: &mut [u8]) {
@@ -1415,7 +1448,12 @@ impl Madam {
             y,
             self.wmod() as i32,
         ) as u32);
-        Self::vram_write16(ram, dst, pixel);
+        if Self::vram_write16(ram, dst, pixel) {
+            self.cel_write_bbox = Some(match self.cel_write_bbox {
+                Some((start, end)) => (start.min(dst), end.max(dst.saturating_add(2))),
+                None => (dst, dst.saturating_add(2)),
+            });
+        }
         let row = y as usize * MAX_WIDTH + x as usize;
         self.framebuffer[row] = Self::rgb555_to_argb(pixel);
         self.stats.cel_pixels += 1;
@@ -2209,6 +2247,45 @@ mod tests {
         assert_eq!(m.framebuffer[2 * MAX_WIDTH], Madam::rgb555_to_argb(0x7C00));
         // Destination VRAM is written too.
         assert_eq!(u16::from_be_bytes([ram[0], ram[1]]), 0x001F);
+    }
+
+    #[test]
+    fn cel_list_reports_bounding_range_of_direct_vram_writes() {
+        // CR-R4-07 observation support: MADAM CEL blits mutate the shared
+        // RAM slice directly. Report their bounding range once per list.
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        ram[0x400..0x402].copy_from_slice(&0x001Fu16.to_be_bytes());
+        let flags = CCB_LAST | CCB_CCBPRE | CCB_SPABS | CCB_PPABS;
+        for (i, w) in [flags, 0, 0x400, 0, 0, 0].iter().enumerate() {
+            let a = 0x200 + i * 4;
+            ram[a..a + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let cursor = 0x200 + 24;
+        ram[cursor..cursor + 4].copy_from_slice(&(0x46u32 | PRE0_LINEAR).to_be_bytes());
+        ram[cursor + 4..cursor + 8].copy_from_slice(&(1u32 | (1 << 12)).to_be_bytes());
+        assert_eq!(m.take_cel_write_bbox(), None);
+        m.poke(REG_SPRSTRT, 0x200);
+        m.run_pending_cel(&mut ram);
+        assert!(m.stats.cel_pixels > 0);
+        assert_eq!(m.take_cel_write_bbox(), Some((0, 2)), "pixels at VRAM 0");
+        assert_eq!(m.take_cel_write_bbox(), None, "consumed once");
+    }
+
+    #[test]
+    fn cel_bbox_ignores_out_of_range_vram_writes() {
+        let mut m = Madam::new();
+        let mut ram = vec![0u8; 0x1000];
+        m.poke(REG_REGCTL3, ram.len() as u32);
+        let cel = CelPipeline::default();
+        let dec = PixDec {
+            color: 0x1234,
+            amv: 0,
+            raw_vh: 0,
+            transparent: false,
+        };
+        m.draw_texel(&mut ram, &cel, &dec, 0, 0);
+        assert_eq!(m.take_cel_write_bbox(), None);
     }
 
     #[test]

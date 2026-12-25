@@ -368,6 +368,8 @@ pub struct Debugger {
     /// Byte budget for retained instruction records.
     pub instruction_byte_limit: usize,
     pub instruction_trace_enabled: bool,
+    /// Instruction records discarded when the ring was full.
+    pub instructions_evicted: u64,
     pub breakpoints: Vec<Breakpoint>,
     pub watchpoints: Vec<Watchpoint>,
     pub value_watches: Vec<ValueWatch>,
@@ -423,6 +425,7 @@ impl Debugger {
             instruction_limit: DEFAULT_INSTRUCTION_LIMIT,
             instruction_byte_limit: DEFAULT_INSTRUCTION_BYTES,
             instruction_trace_enabled: false,
+            instructions_evicted: 0,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             value_watches: Vec::new(),
@@ -492,6 +495,7 @@ impl Debugger {
         self.instruction_limit = limit.min(MAX_INSTRUCTION_LIMIT).min(byte_cap);
         self.instruction_trace.clear();
         self.instruction_trace.shrink_to_fit();
+        self.instructions_evicted = 0;
         self.instruction_trace_enabled = self.instruction_limit > 0;
     }
 
@@ -895,6 +899,23 @@ impl Debugger {
         bios_crc32: u32,
         media: &Option<String>,
     ) {
+        // Mirror write-trace ranges into the bus so direct RAM writes
+        // (XBUS DMA, DMA8, MADAM CEL) are observed at range granularity.
+        // Only resync when the set changes, to keep the per-step path cheap.
+        let monitor_ranges: &[(u32, u32)] = if self.event_trace_enabled() {
+            &self.write_watches
+        } else {
+            &[]
+        };
+        if bus.direct_write_watches.len() != monitor_ranges.len()
+            || bus
+                .direct_write_watches
+                .iter()
+                .zip(monitor_ranges)
+                .any(|(current, &(start, end))| *current != (start, end.max(start)))
+        {
+            bus.enable_direct_write_watches(monitor_ranges);
+        }
         let pc = cpu.pc();
 
         // 1. Observation that never stops: module entry transitions are
@@ -1046,6 +1067,7 @@ impl Debugger {
         if self.instruction_trace_enabled && insn_valid {
             if self.instruction_trace.len() == self.instruction_limit {
                 self.instruction_trace.pop_front();
+                self.instructions_evicted += 1;
             }
             self.instruction_trace.push_back(InstructionRecord::new(
                 pc_before,
@@ -1069,6 +1091,7 @@ impl Debugger {
                     address,
                     value,
                     width,
+                    old_value,
                 } => {
                     if address >= 0x0300_0000 {
                         self.emit(
@@ -1108,12 +1131,17 @@ impl Debugger {
                             );
                         }
                     }
+                    // CR-R4-08: word accesses ignore address bits [1:0], so
+                    // the bytes actually changed start at the effective
+                    // address (same address `old_value` was captured from),
+                    // not the requested address recorded in the bus event.
+                    let effective = crate::bus::effective_access_address(address, width);
+                    let access_end = effective.saturating_add(width.saturating_sub(1) as u32);
                     let mut watched = Vec::new();
-                    let access_end = address.saturating_add(width.saturating_sub(1) as u32);
                     for watch in &mut self.watchpoints {
                         if !watch.enabled
                             || access_end < watch.address
-                            || address > watch.end_address
+                            || effective > watch.end_address
                             || !watch.access.matches(op)
                         {
                             continue;
@@ -1126,19 +1154,31 @@ impl Debugger {
                         watch.hits += 1;
                         watched.push(watch.access.as_str().to_string());
                     }
-                    if op == 1 {
-                        if let Some((start, end)) = self
+                    if op == 1
+                        && self
                             .write_watches
                             .iter()
-                            .find(|(start, end)| address <= *end && access_end >= *start)
-                            .copied()
-                        {
-                            let _ = (start, end);
+                            .any(|(start, end)| effective <= *end && access_end >= *start)
+                    {
+                        self.emit(
+                            EventKind::MemoryWrite {
+                                address: effective,
+                                value,
+                                width,
+                                old_value,
+                            },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            pc_before,
+                        );
+                        if effective != address {
                             self.emit(
-                                EventKind::MemoryWrite {
-                                    address,
-                                    value,
-                                    width,
+                                EventKind::Marker {
+                                    label: format!(
+                                        "unaligned_write:requested=0x{address:08x}:effective=0x{effective:08x}"
+                                    ),
                                 },
                                 cpu,
                                 frame,
@@ -1150,13 +1190,13 @@ impl Debugger {
                     }
                     for access in watched {
                         self.stop(StopReason::Watchpoint {
-                            address,
+                            address: effective,
                             value,
                             access: access.clone(),
                         });
                         self.emit(
                             EventKind::Watchpoint {
-                                address,
+                                address: effective,
                                 value,
                                 access,
                             },
@@ -1176,7 +1216,7 @@ impl Debugger {
                             }
                         }
                         for _ in 0..hits {
-                            let location = format!("memory@0x{address:08x}");
+                            let location = format!("memory@0x{effective:08x}");
                             self.stop(StopReason::ValueWatch {
                                 value,
                                 location: location.clone(),
@@ -1207,6 +1247,49 @@ impl Debugger {
                     if self.auto_module_detect {
                         self.scan_aif(bus, address, length, cpu, frame, bios_crc32, media);
                     }
+                }
+                BusEvent::DirectWrite {
+                    source,
+                    address,
+                    length,
+                } => {
+                    // CR-R4-07: one narrow observation per overlapping
+                    // monitored range, never one event per DMA byte.
+                    // For precise DMA8/XBUS ranges, `MemoryWrite` keeps
+                    // address-filtered tracing working. A MADAM CEL range is
+                    // only a bounding box of scattered pixels, so emitting a
+                    // concrete MemoryWrite there would claim a possibly
+                    // untouched byte changed; its marker is the honest signal.
+                    if source != "madam_cel_bbox" {
+                        // Direct writes always target RAM; peek8 could read
+                        // the boot ROM overlay instead.
+                        let byte = bus.ram.get(address as usize).copied().unwrap_or(0) as u32;
+                        self.emit(
+                            EventKind::MemoryWrite {
+                                address,
+                                value: byte,
+                                width: 1,
+                                old_value: None,
+                            },
+                            cpu,
+                            frame,
+                            bios_crc32,
+                            media,
+                            pc_before,
+                        );
+                    }
+                    self.emit(
+                        EventKind::Marker {
+                            label: format!(
+                                "direct_ram_write:{source}@0x{address:08x}+0x{length:x}"
+                            ),
+                        },
+                        cpu,
+                        frame,
+                        bios_crc32,
+                        media,
+                        pc_before,
+                    );
                 }
             }
         }
@@ -1950,6 +2033,7 @@ mod tests {
             address: 0x210,
             value: 0xAB,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -1976,6 +2060,7 @@ mod tests {
             address: 0x200,
             value: 0x11223344,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -1999,6 +2084,7 @@ mod tests {
             address: 0x304,
             value: 0xAB,
             width: 4,
+            old_value: Some(0x12345678),
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
@@ -2010,12 +2096,177 @@ mod tests {
             .find(|event| matches!(event.kind, EventKind::MemoryWrite { .. }))
             .unwrap();
         match event.kind {
-            EventKind::MemoryWrite { address, value, .. } => {
+            EventKind::MemoryWrite {
+                address,
+                value,
+                old_value,
+                ..
+            } => {
                 assert_eq!(address, 0x304);
                 assert_eq!(value, 0xAB);
+                assert_eq!(old_value, Some(0x12345678));
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn unaligned_word_write_matches_effective_range_and_reports_requested() {
+        // CR-R4-08: write32(0x2002) changes [0x2000..0x2004), which is also
+        // where old_value comes from. Watch matching and the MemoryWrite event
+        // must use that effective range, with a marker for the requested one.
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.add_write_watch(0x2000, 0x2003);
+        debugger.add_write_watch(0x360c0, 0x360cf);
+        debugger.add_watchpoint(0x2000, 0x2003, WatchAccess::Write, None);
+        debugger.add_value_watch(0x1122_3344, false, true);
+        bus.enable_step_events(16);
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x2002,
+            value: 0x1122_3344,
+            width: 4,
+            old_value: Some(0xCAFE_BABE),
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        let writes: Vec<_> = debugger
+            .trace
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::MemoryWrite { .. }))
+            .collect();
+        assert_eq!(writes.len(), 1);
+        match writes[0].kind {
+            EventKind::MemoryWrite {
+                address,
+                value,
+                width,
+                old_value,
+            } => {
+                assert_eq!(address, 0x2000);
+                assert_eq!(value, 0x1122_3344);
+                assert_eq!(width, 4);
+                assert_eq!(old_value, Some(0xCAFE_BABE));
+            }
+            _ => unreachable!(),
+        }
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Marker { label }
+                if label == "unaligned_write:requested=0x00002002:effective=0x00002000"
+        )));
+        assert_eq!(
+            debugger.stop_reason,
+            Some(StopReason::Watchpoint {
+                address: 0x2000,
+                value: 0x1122_3344,
+                access: "write".into(),
+            })
+        );
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::ValueSeen { location, .. }
+                if location == "memory@0x00002000"
+        )));
+
+        // A watch on bytes beyond the effective range (but inside the
+        // requested unaligned word range) must not be notified.
+        debugger.clear_stop();
+        debugger.trace.clear();
+        debugger.clear_watchpoints();
+        debugger.clear_write_watches();
+        debugger.add_write_watch(0x2004, 0x2005);
+        bus.step_events.push(BusEvent::Access {
+            op: 1,
+            address: 0x2002,
+            value: 0x1122_3344,
+            width: 4,
+            old_value: Some(0xCAFE_BABE),
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        assert!(!debugger
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MemoryWrite { .. })));
+    }
+
+    #[test]
+    fn direct_ram_write_observation_reports_source_and_range_without_stopping() {
+        // CR-R4-07: direct writes (DMA8 / XBUS / MADAM) overlapping a
+        // write-trace range are observed once per overlap, without stopping
+        // the machine or logging every byte.
+        let mut debugger = Debugger::new();
+        let mut bus = bus();
+        let mut cpu = cpu();
+        debugger.start_event_trace(64, TraceFilter::default());
+        debugger.add_write_watch(0x26bc0, 0x26bcf);
+        debugger.add_write_watch(0x360c0, 0x360cf);
+        bus.enable_step_events(16);
+        bus.enable_direct_write_watches(&[(0x26bc0, 0x26bcf), (0x360c0, 0x360cf)]);
+        bus.ram[0x26bc0] = 0x5A;
+        bus.step_events.push(BusEvent::DirectWrite {
+            source: "dma8",
+            address: 0x26bc0,
+            length: 0x10,
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        assert!(!debugger.stop_requested());
+        let writes: Vec<_> = debugger
+            .trace
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::MemoryWrite { .. }))
+            .collect();
+        assert_eq!(writes.len(), 1);
+        match writes[0].kind {
+            EventKind::MemoryWrite {
+                address,
+                value,
+                width,
+                ..
+            } => {
+                assert_eq!(address, 0x26bc0);
+                assert_eq!(value, 0x5A, "post-write byte at overlap start");
+                assert_eq!(width, 1);
+            }
+            _ => unreachable!(),
+        }
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Marker { label }
+                if label == "direct_ram_write:dma8@0x00026bc0+0x10"
+        )));
+
+        debugger.clear_stop();
+        debugger.trace.clear();
+        bus.step_events.push(BusEvent::DirectWrite {
+            source: "madam_cel_bbox",
+            address: 0x26bc0,
+            length: 0x10,
+        });
+        debugger.before_step(&cpu, &mut bus, 0, 0, &None);
+        debugger.after_step(
+            &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,
+        );
+        assert!(!debugger
+            .trace
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MemoryWrite { .. })));
+        assert!(debugger.trace.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::Marker { label }
+                if label == "direct_ram_write:madam_cel_bbox@0x00026bc0+0x10"
+        )));
     }
 
     #[test]
@@ -2272,8 +2523,54 @@ mod tests {
             debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, i, 0, [0; 16], 0, true);
         }
         assert_eq!(debugger.instruction_trace.len(), 3);
+        assert_eq!(debugger.instructions_evicted, 7);
+        // Restart clears the ring and resets the eviction counter, and the
+        // new effective limit applies from the first push.
+        debugger.start_instruction_trace(100);
+        assert_eq!(debugger.instruction_trace.len(), 0);
+        assert_eq!(debugger.instructions_evicted, 0);
+        for i in 0..5 {
+            debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, i, 0, [0; 16], 0, true);
+        }
+        assert_eq!(debugger.instruction_trace.len(), 3);
+        assert_eq!(debugger.instructions_evicted, 2);
         debugger.set_instruction_byte_limit(0);
         debugger.start_instruction_trace(100);
+        assert!(!debugger.instruction_trace_enabled);
+    }
+
+    #[test]
+    fn instruction_byte_limit_default_raise_and_cap() {
+        let recsize = std::mem::size_of::<InstructionRecord>().max(1);
+
+        // Default effective limit is derived from the default byte budget.
+        let mut debugger = Debugger::new();
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, DEFAULT_INSTRUCTION_BYTES);
+        assert_eq!(
+            debugger.instruction_limit,
+            DEFAULT_INSTRUCTION_BYTES / recsize
+        );
+        assert!(debugger.instruction_trace_enabled);
+
+        // Raising the byte limit raises the effective limit for the same requested count.
+        let raised = DEFAULT_INSTRUCTION_BYTES + recsize * 16;
+        debugger.set_instruction_byte_limit(raised);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, raised);
+        assert_eq!(debugger.instruction_limit, raised / recsize);
+
+        // Exceeding the maximum byte budget caps the effective limit.
+        debugger.set_instruction_byte_limit(MAX_INSTRUCTION_BYTES + recsize * 128);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, MAX_INSTRUCTION_BYTES);
+        assert_eq!(debugger.instruction_limit, MAX_INSTRUCTION_BYTES / recsize);
+
+        // A zero byte budget disables instruction tracing.
+        debugger.set_instruction_byte_limit(0);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, 0);
+        assert_eq!(debugger.instruction_limit, 0);
         assert!(!debugger.instruction_trace_enabled);
     }
 
@@ -2326,6 +2623,7 @@ mod tests {
             address: 0x400,
             value: 0xD13D_1014,
             width: 4,
+            old_value: None,
         });
         debugger.after_step(
             &mut cpu, &mut bus, 0, 0, &None, 0x100, 0x13, [0; 16], 0, true,

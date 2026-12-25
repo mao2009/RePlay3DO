@@ -702,6 +702,9 @@ impl Machine {
             let DeviceBus { madam, ram, .. } = &mut self.bus;
             madam.render_frame(&ram[..RAM_SIZE]);
         }
+        // Refill the player-bus FIFO for the next frame from the latest pad
+        // state (the reference rebuilds the pbus packet on every frame poll).
+        self.bus.input.refresh_pbus();
         self.frames += 1;
         if self.config.audio_enabled {
             let mut samples = Vec::new();
@@ -1046,7 +1049,20 @@ impl Machine {
         self.frames = state.frames;
         self.bus.input.ports[0].buttons = state.input_buttons[0];
         self.bus.input.ports[1].buttons = state.input_buttons[1];
+        self.bus.input.ports[0].connected = state.input_connected[0];
+        self.bus.input.ports[1].connected = state.input_connected[1];
         self.bus.input.selected = state.input_selected;
+        // CR-R6-01: v9 states carry the exact unconsumed FIFO remainder
+        // (a mid-frame save may sit between DMA8 transfers); migrated
+        // v6/v7/v8 states have no remainder (`None`) and rebuild the
+        // FIFO from the pad state, as before v9.
+        match &state.pbus_fifo {
+            Some(bytes) => {
+                self.bus.input.pbus_fifo.clear();
+                self.bus.input.pbus_fifo.extend(bytes.iter().copied());
+            }
+            None => self.bus.input.refresh_pbus(),
+        }
         self.frame_progress = state.frame_progress;
         self.bus.media = media;
         let media_label = self.bus.media.current_label();

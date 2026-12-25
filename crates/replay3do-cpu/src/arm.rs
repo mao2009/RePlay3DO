@@ -1185,11 +1185,17 @@ impl Arm60 {
         let count = list.count_ones();
 
         if list == 0 {
-            // ARMv3 documents an empty list as transferring PC and the base
-            // register. That quirk is not implemented: the encoding is
-            // recorded as undefined rather than silently moving 64 bytes.
-            self.stats.undefined += 1;
-            self.stats.last_undefined = insn;
+            // CR-R3-05: the ARM60 hardware behaviour for an empty register
+            // list is UNCONFIRMED. ARMv3-generic documentation describes a
+            // PC+base-register transfer quirk for empty lists on some
+            // ARMv3 cores, but no primary ARM60 source or hardware
+            // measurement in this repo confirms whether the ARM60 does
+            // that, takes undefined, or does something else. This
+            // interpreter currently takes the undefined exception for
+            // consistency with other unsupported encodings; that is a
+            // placeholder choice, NOT verified hardware compatibility.
+            // Do not cite the regression tests as hardware proof.
+            self.take_undefined(insn);
             return;
         }
 

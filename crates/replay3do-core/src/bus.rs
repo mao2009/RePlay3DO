@@ -85,14 +85,42 @@ pub enum ResetKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusEvent {
     /// CPU memory access. `op` is 0 for read, 1 for write; `width` is 1, 2 or 4.
+    /// For writes, `old_value` is the pre-write contents captured from the
+    /// RAM slice (never via an MMIO read, which would have side effects);
+    /// `None` when the target is not fully inside RAM or for reads.
     Access {
         op: u8,
         address: u32,
         value: u32,
         width: u8,
+        old_value: Option<u32>,
     },
     /// XBUS DMA transfer into RAM.
     Dma { address: u32, length: u32 },
+    /// Non-CPU direct RAM write overlapping a monitored write range
+    /// (XBUS DMA, DMA8 or MADAM CEL blit). Emitted once per overlapping
+    /// range per transfer, never per byte; `address` is the start of the
+    /// overlap and `length` its byte count.
+    DirectWrite {
+        source: &'static str,
+        address: u32,
+        length: u32,
+    },
+}
+
+/// Effective start address of a bus access of `width` bytes.
+///
+/// ARM60 word accesses ignore address bits [1:0], so the bytes actually
+/// changed begin at `address & !3` even when the requested address is
+/// unaligned. Byte and halfword accesses use the requested address.
+/// `old_value` capture and debugger range matching must both use this
+/// effective address, not the raw requested address (CR-R4-08).
+pub fn effective_access_address(address: u32, width: u8) -> u32 {
+    if width == 4 {
+        address & !3
+    } else {
+        address
+    }
 }
 
 /// Bus diagnostics.
@@ -113,6 +141,8 @@ pub struct BusStats {
     pub xbus_dmas: u64,
     /// XBUS DMAs that ran out of CD data before the requested length.
     pub xbus_dma_underruns: u64,
+    /// MADAM DMA8 (control-port peripheral bus) transfers run.
+    pub dma8_transfers: u64,
 }
 
 /// The machine's memory and peripheral bus.
@@ -136,6 +166,9 @@ pub struct DeviceBus {
     /// Per-step access log used by the debugger (empty when disabled).
     pub step_events: Vec<BusEvent>,
     pub step_event_limit: usize,
+    /// Write-trace ranges mirrored from the debugger for narrow observation
+    /// of direct (non-CPU) RAM writes. Empty unless event tracing is active.
+    pub direct_write_watches: Vec<(u32, u32)>,
     pub stats: BusStats,
 }
 
@@ -166,6 +199,7 @@ impl DeviceBus {
             mmio_log_limit: 0,
             step_events: Vec::new(),
             step_event_limit: 0,
+            direct_write_watches: Vec::new(),
             stats: BusStats::default(),
         }
     }
@@ -177,6 +211,8 @@ impl DeviceBus {
         self.cdrom.reset();
         self.reset_request = None;
         self.input.ports[0].buttons = 0;
+        self.input.ports[1].buttons = 0;
+        self.input.refresh_pbus();
     }
 
     pub fn vram(&self) -> &[u8] {
@@ -289,6 +325,16 @@ impl DeviceBus {
                 if off == REG_SPRSTRT {
                     let Self { madam, ram, .. } = self;
                     madam.run_pending_cel(&mut ram[..RAM_SIZE]);
+                    // MADAM's CEL blit writes VRAM through the shared RAM
+                    // slice; report the bounding box of those writes once,
+                    // not per pixel. A bounding box may include addresses
+                    // the CEL did not touch, so it is labelled _bbox.
+                    if let Some((start, end)) = madam.take_cel_write_bbox() {
+                        self.record_direct_ram_write("madam_cel_bbox", start as u64, end as u64);
+                    }
+                }
+                if off == replay3do_madam::REG_MCTL && value & replay3do_madam::MCTL_PLAYXEN != 0 {
+                    self.run_dma8();
                 }
             }
         }
@@ -315,6 +361,50 @@ impl DeviceBus {
         self.step_events.clear();
         if limit == 0 {
             self.step_events.shrink_to_fit();
+            self.direct_write_watches.clear();
+            self.direct_write_watches.shrink_to_fit();
+        }
+    }
+
+    /// Mirror the debugger's write-trace ranges for direct RAM writes.
+    ///
+    /// Only transfers overlapping one of `ranges` produce a `DirectWrite`
+    /// event; no per-byte logging and no generic tracing framework.
+    pub fn enable_direct_write_watches(&mut self, ranges: &[(u32, u32)]) {
+        self.direct_write_watches.clear();
+        for &(start, end) in ranges {
+            if self.direct_write_watches.len() >= crate::debugger::MAX_WRITE_WATCHES {
+                break;
+            }
+            self.direct_write_watches.push((start, end.max(start)));
+        }
+    }
+
+    /// Emit one `DirectWrite` event per monitored range overlapped by the
+    /// RAM byte range `[start, end)`. The transfer's own length is irrelevant
+    /// to the event count: a large fill overlapping one watch produces one
+    /// event, not one per byte.
+    fn record_direct_ram_write(&mut self, source: &'static str, start: u64, end: u64) {
+        if self.step_event_limit == 0 || self.direct_write_watches.is_empty() || start >= end {
+            return;
+        }
+        let ram_len = self.ram.len() as u64;
+        let start = start.min(ram_len);
+        let end = end.min(ram_len);
+        for &(watch_start, watch_end) in &self.direct_write_watches {
+            let overlap_start = start.max(watch_start as u64);
+            let overlap_end = end.min((watch_end as u64).saturating_add(1));
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            if self.step_events.len() >= self.step_event_limit {
+                break;
+            }
+            self.step_events.push(BusEvent::DirectWrite {
+                source,
+                address: overlap_start as u32,
+                length: (overlap_end - overlap_start) as u32,
+            });
         }
     }
 
@@ -333,11 +423,36 @@ impl DeviceBus {
             return;
         }
         if self.step_events.len() < self.step_event_limit {
+            // All write call sites record before the inner write runs, so
+            // the pre-write RAM contents are still intact here. Capture is
+            // a plain slice read of RAM only: an MMIO read could pop a
+            // FIFO or change device state, so non-RAM targets stay `None`.
+            // DMA fills (XBUS/DMA8) do not emit Access events and are not
+            // captured.
+            let old_value = if op == 1 {
+                // Word writes mask the address in write_word_inner, so the
+                // captured word must use the same effective aligned start
+                // (CR-R4-08).
+                let start = effective_access_address(address, width) as usize;
+                let end = start.saturating_add(width as usize);
+                if end <= self.ram.len() {
+                    let mut v = 0u32;
+                    for &b in &self.ram[start..end] {
+                        v = (v << 8) | b as u32;
+                    }
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.step_events.push(BusEvent::Access {
                 op,
                 address,
                 value,
                 width,
+                old_value,
             });
         }
     }
@@ -425,6 +540,75 @@ impl DeviceBus {
         Some(byte)
     }
 
+    /// Run one MADAM DMA8 transfer (control-port peripheral bus in).
+    ///
+    /// Triggered synchronously by an `MCTL` write that sets `PLAYXEN`.
+    /// The first word is sludge (`0xFFFFFFFF`; `DMA8_LEN` counts the bytes
+    /// after it), followed by bytes from the player-bus FIFO built from the
+    /// connected pads ([`InputState::refresh_pbus`]); once the FIFO runs
+    /// dry the remaining bytes use the `0xFF` idle-line fill. With no real
+    /// packet bytes (empty FIFO) the transfer is all `0xFF`, matching the
+    /// empty-pbus behaviour. On completion `PLAYXEN` clears, the length
+    /// register takes the idle sentinel, destination/progress advance by
+    /// the full requested transfer size, and CLIO INT1 bit 0 is raised
+    /// (summarised into INT0 bit 31 / FIQ). A negative (idle) length still
+    /// completes the handshake without writing or consuming the FIFO.
+    ///
+    /// Writes are clamped at the RAM end (a destination at or beyond the
+    /// RAM end writes nothing, never wrapping back into low RAM), while
+    /// `DEST` (24-bit wrap) and `PROGRESS` (u32 wrap) advance by the full
+    /// `4 + length` requested bytes. The current model also clocks/consumes
+    /// available pbus bytes for the full requested transfer even if its RAM
+    /// destination is out of range; that exact FIFO-on-invalid-destination
+    /// hardware behavior is unconfirmed. Unaligned guest behaviour is
+    /// unconfirmed; the byte-count model keeps writes inside the programmed
+    /// byte range.
+    fn run_dma8(&mut self) {
+        use replay3do_madam::{DMA8_IDLE_LEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
+        let dest = self.madam.peek(REG_DMA8_DEST) & 0x00FF_FFFF;
+        let progress = self.madam.peek(REG_DMA8_PROGRESS);
+        let length = self.madam.peek(REG_DMA8_LEN) as i32;
+        if length >= 0 {
+            // The first word is sludge and the remaining `length` bytes
+            // come from the pbus FIFO, padded with 0xFF when it runs dry.
+            let total_bytes = 4u64 + length as u64;
+            // The write range is [dest, min(dest + total_bytes, ram.len()));
+            // addresses at or beyond the RAM end write nothing, so a
+            // destination near the 24-bit wrap cannot wrap back into
+            // low RAM (review F-1).
+            let start = dest as u64;
+            let end = (start + total_bytes).min(self.ram.len() as u64);
+            if start < end {
+                self.ram[start as usize..end as usize].fill(0xFF);
+                self.record_direct_ram_write("dma8", start, end);
+            }
+            // Consume queued pbus bytes for the requested data portion
+            // (after the sludge word). Clamping the RAM writes does not
+            // change the requested transfer quantity or register advance.
+            let pbus_bytes = self.input.pbus_len().min(length as usize);
+            for i in 0..pbus_bytes {
+                let byte = self.input.pop_pbus_byte().unwrap_or(0xFF);
+                let addr = start + 4 + i as u64;
+                if addr < end {
+                    self.ram[addr as usize] = byte;
+                }
+            }
+            // The destination register wraps at 24 bits.
+            let dest = ((start + total_bytes) & 0x00FF_FFFF) as u32;
+            let progress = progress.wrapping_add(total_bytes as u32);
+            self.madam.poke(REG_DMA8_DEST, dest);
+            self.madam.poke(REG_DMA8_PROGRESS, progress);
+        }
+        self.madam.poke(REG_DMA8_LEN, DMA8_IDLE_LEN);
+        let mctl = self.madam.peek(replay3do_madam::REG_MCTL);
+        self.madam.poke(
+            replay3do_madam::REG_MCTL,
+            mctl & !replay3do_madam::MCTL_PLAYXEN,
+        );
+        self.clio.raise_int1_interrupt(Clio::INT1_DMA8);
+        self.stats.dma8_transfers += 1;
+    }
+
     /// Copy the CD-ROM data FIFO into memory, as the 3DO XBUS DMA does.
     ///
     /// Target address and length come from the MADAM DMA registers 0x540 and
@@ -493,6 +677,13 @@ impl DeviceBus {
             if underrun {
                 break;
             }
+        }
+        if transferred_bytes > 0 {
+            self.record_direct_ram_write(
+                "xbus_dma",
+                target as u64,
+                target as u64 + transferred_bytes as u64,
+            );
         }
         if underrun {
             self.stats.xbus_dma_underruns += 1;
@@ -839,6 +1030,7 @@ impl Bus for DeviceBus {
 mod tests {
     use super::*;
     use crate::bios::BiosImage;
+    use crate::bios::BiosSource;
     use crate::nvram::Nvram;
 
     fn bus() -> DeviceBus {
@@ -874,7 +1066,8 @@ mod tests {
     #[test]
     fn sub_word_mmio_access_is_big_endian() {
         let mut b = bus();
-        // MADAM MCTL register.
+        // MADAM MCTL register. The pattern avoids MCTL bit 15 (PLAYXEN),
+        // which would arm a DMA8 transfer and clear itself on completion.
         b.write32(MADAM_BASE + 0x008, 0x1122_3344);
         assert_eq!(b.read8(MADAM_BASE + 0x008), 0x11);
         assert_eq!(b.read8(MADAM_BASE + 0x009), 0x22);
@@ -884,8 +1077,8 @@ mod tests {
         assert_eq!(b.read16(MADAM_BASE + 0x00A), 0x3344);
         b.write8(MADAM_BASE + 0x009, 0xAA);
         assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3344);
-        b.write16(MADAM_BASE + 0x00A, 0xBBCC);
-        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_BBCC);
+        b.write16(MADAM_BASE + 0x00A, 0x3BCC);
+        assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3BCC);
     }
 
     #[test]
@@ -1120,6 +1313,444 @@ mod tests {
     }
 
     #[test]
+    fn dma8_completion_fills_dest_clears_playxwen_and_raises_int1() {
+        let mut b = bus();
+        b.input.reset_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x0FF0);
+        b.ram[0x1000..0x100C].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN | replay3do_madam::MCTL_VSCTXEN,
+        );
+        assert_eq!(b.stats.dma8_transfers, 1);
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &[0xFFu8; 12],
+            "sludge word plus two padding words on an empty pbus"
+        );
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x100C);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 0x0FFC);
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_LEN),
+            replay3do_madam::DMA8_IDLE_LEN
+        );
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_MCTL) & replay3do_madam::MCTL_PLAYXEN,
+            0,
+            "PLAYXEN clears on completion"
+        );
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0,
+            "INT1 DMA8 source raised"
+        );
+    }
+
+    #[test]
+    fn dma8_with_idle_length_completes_handshake_without_writing() {
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(
+            replay3do_madam::REG_DMA8_LEN,
+            replay3do_madam::DMA8_IDLE_LEN,
+        );
+        b.ram[0x1000..0x1004].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0x1000..0x1004], [0xAA; 4], "no sludge word when idle");
+        assert_eq!(b.stats.dma8_transfers, 1);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+    }
+
+    #[test]
+    fn dma8_dest_near_wrap_cannot_overwrite_low_ram() {
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x00FF_FFFC);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 16);
+        b.ram[0..16].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            b.ram[0..16],
+            [0xAA; 16],
+            "wrapped dest must not write low RAM"
+        );
+        assert_eq!(b.stats.dma8_transfers, 1);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+    }
+
+    #[test]
+    fn dma8_length_matrix_writes_exactly_sludge_plus_length_bytes() {
+        // CR-R3-01/02: for every length class the fill is exactly
+        // 4 (sludge) + length bytes; the byte after the programmed
+        // range is untouched (no word-rounding over-write).
+        for length in [0u32, 1, 2, 3, 4, 5, 7, 8] {
+            let mut b = bus();
+            b.input.reset_pbus();
+            b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x2000);
+            b.madam.poke(replay3do_madam::REG_DMA8_LEN, length);
+            b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x100);
+            b.ram[0x2000..0x2010].fill(0xAA);
+            b.write32(
+                MADAM_BASE + replay3do_madam::REG_MCTL,
+                replay3do_madam::MCTL_PLAYXEN,
+            );
+            let total = 4 + length as usize;
+            assert!(
+                b.ram[0x2000..0x2000 + total].iter().all(|&x| x == 0xFF),
+                "len {length}"
+            );
+            assert_eq!(b.ram[0x2000 + total], 0xAA, "over-write len {length}");
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_DMA8_DEST),
+                0x2000 + total as u32,
+                "len {length}"
+            );
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS),
+                0x100 + total as u32,
+                "len {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn dma8_huge_length_is_clamped_without_wrapping_into_low_ram() {
+        // CR-R3-01: i32::MAX must complete promptly (one clamped fill,
+        // no per-word loop) and must not wrap into low RAM.
+        let mut b = bus();
+        b.input.reset_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x00FF_FFF0);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, i32::MAX as u32);
+        b.ram[0..16].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0..16], [0xAA; 16]);
+        assert_eq!(b.stats.dma8_transfers, 1);
+        let expected_dest = ((0x00FF_FFF0u64 + 4 + i32::MAX as u64) & 0x00FF_FFFF) as u32;
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), expected_dest);
+        // From inside RAM the fill stops exactly at the RAM end.
+        let mut b = bus();
+        b.input.reset_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, i32::MAX as u32);
+        b.ram[0x0FFC..0x1000].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0x0FFC..0x1000], [0xAA; 4], "before dest unchanged");
+        assert!(
+            b.ram[0x1000..RAM_SIZE].iter().all(|&x| x == 0xFF),
+            "fill to RAM end"
+        );
+    }
+
+    #[test]
+    fn dma8_boundaries_ram_end_beyond_ram_unaligned_and_progress_wrap() {
+        // CR-R3-03.
+        let mut b = bus();
+        b.madam
+            .poke(replay3do_madam::REG_DMA8_DEST, (RAM_SIZE - 2) as u32);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.ram[RAM_SIZE - 4..RAM_SIZE].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[RAM_SIZE - 4..RAM_SIZE - 2], [0xAA; 2]);
+        assert_eq!(b.ram[RAM_SIZE - 2..], [0xFF; 2], "clamped at RAM end");
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_DEST),
+            ((RAM_SIZE as u64 - 2 + 12) & 0x00FF_FFFF) as u32
+        );
+
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x400000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.ram[0x1000..0x1010].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            b.ram[0x1000..0x1010],
+            [0xAA; 16],
+            "beyond RAM writes nothing"
+        );
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x40000C);
+        assert_eq!(b.stats.dma8_transfers, 1);
+
+        let mut b = bus();
+        b.input.reset_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1002);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        b.ram[0x1000..0x1010].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0x1002..0x100A], [0xFF; 8], "unaligned dest fill");
+        assert_eq!(b.ram[0x1001], 0xAA);
+        assert_eq!(b.ram[0x100A], 0xAA);
+
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.madam
+            .poke(replay3do_madam::REG_DMA8_PROGRESS, u32::MAX - 2);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS),
+            9,
+            "progress wraps u32"
+        );
+    }
+
+    #[test]
+    fn dma8_negative_lengths_complete_without_writing() {
+        for len in [-1i32, -100] {
+            let mut b = bus();
+            b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+            b.madam.poke(replay3do_madam::REG_DMA8_LEN, len as u32);
+            b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x40);
+            b.ram[0x1000..0x1004].fill(0xAA);
+            b.write32(
+                MADAM_BASE + replay3do_madam::REG_MCTL,
+                replay3do_madam::MCTL_PLAYXEN,
+            );
+            assert_eq!(b.ram[0x1000..0x1004], [0xAA; 4], "len {len}");
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_DMA8_DEST),
+                0x1000,
+                "len {len}"
+            );
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS),
+                0x40,
+                "len {len}"
+            );
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_MCTL) & replay3do_madam::MCTL_PLAYXEN,
+                0,
+                "len {len}"
+            );
+            assert_eq!(
+                b.madam.peek(replay3do_madam::REG_DMA8_LEN),
+                replay3do_madam::DMA8_IDLE_LEN,
+                "len {len}"
+            );
+            assert_eq!(b.stats.dma8_transfers, 1, "len {len}");
+        }
+    }
+
+    #[test]
+    fn dma8_int1_fiq_integration_mask_pending_and_coexistence() {
+        // CR-R3-06: DMA8 -> INT1 pending -> INT0 bit31 summary -> FIQ,
+        // through mask set/clear and pending clear, coexisting with an
+        // INT0 source.
+        use replay3do_clio::{
+            INT0_SECONDARY, INT_CDROM, REG_INT0_CLEAR, REG_INT0_MASK, REG_INT0_PENDING,
+            REG_INT1_CLEAR, REG_INT1_MASK, REG_INT1_MASK_CLEAR, REG_INT1_PENDING,
+        };
+        let mut b = bus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_ne!(
+            b.clio.peek_raw(REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0,
+            "INT1 pending raised"
+        );
+        assert!(!b.clio.fiq_line(), "masked INT1 must not raise FIQ yet");
+        b.clio.poke(REG_INT1_MASK, Clio::INT1_DMA8);
+        assert_ne!(
+            b.clio.peek(REG_INT0_PENDING) & INT0_SECONDARY,
+            0,
+            "INT0 bit31 summary"
+        );
+        assert!(b.clio.fiq_line(), "enabled DMA8 INT1 raises FIQ");
+        b.clio.poke(REG_INT1_MASK_CLEAR, Clio::INT1_DMA8);
+        assert!(!b.clio.fiq_line(), "mask clear drops FIQ");
+        assert_ne!(
+            b.clio.peek_raw(REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0,
+            "pending survives mask clear"
+        );
+        b.clio.poke(REG_INT1_MASK, Clio::INT1_DMA8);
+        assert!(b.clio.fiq_line());
+        // Coexistence: FIQ stays after INT1 pending is cleared.
+        b.clio.raise_interrupt(INT_CDROM);
+        b.clio.poke(REG_INT0_MASK, INT_CDROM);
+        b.clio.poke(REG_INT1_CLEAR, Clio::INT1_DMA8);
+        assert_eq!(
+            b.clio.peek_raw(REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0,
+            "INT1 pending cleared"
+        );
+        assert!(b.clio.fiq_line(), "INT0 CDROM source keeps FIQ");
+        b.clio.poke(REG_INT0_CLEAR, INT_CDROM);
+        assert!(!b.clio.fiq_line(), "all sources cleared");
+    }
+
+    #[test]
+    fn step_event_write_captures_pre_write_ram_old_value() {
+        // Trace old_value (R3 Worker A remainder): RAM writes capture the
+        // pre-write bytes; MMIO writes capture None without any MMIO read.
+        let mut b = bus();
+        b.enable_step_events(16);
+        b.ram[0x1000..0x1004].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        b.write32(0x1000, 0x0102_0304);
+        b.write8(0x1001, 0xFF);
+        let events = b.take_step_events();
+        let writes: Vec<(u32, u32, Option<u32>)> = events
+            .iter()
+            .filter_map(|e| match e {
+                BusEvent::Access {
+                    op: 1,
+                    address,
+                    value,
+                    old_value,
+                    ..
+                } => Some((*address, *value, *old_value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes[0], (0x1000, 0x01020304, Some(0xDEADBEEF)));
+        assert_eq!(writes[1], (0x1001, 0xFF, Some(0x02)), "sub-word old byte");
+        // Unaligned write32: capture uses the aligned word start (review R4-01).
+        b.ram[0x2000..0x2004].copy_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        b.write32(0x2002, 0x11223344);
+        let events = b.take_step_events();
+        let w = events.iter().find_map(|e| match e {
+            BusEvent::Access {
+                op: 1,
+                address,
+                old_value,
+                ..
+            } if *address == 0x2002 => Some(*old_value),
+            _ => None,
+        });
+        assert_eq!(
+            w,
+            Some(Some(0xCAFEBABE)),
+            "aligned capture for unaligned write32"
+        );
+        // MMIO write: no capture, target register still gets the value.
+        b.clio.poke(replay3do_clio::REG_INT1_MASK, 0);
+        b.write32(MADAM_BASE + replay3do_madam::REG_MCTL, 0);
+        let events = b.take_step_events();
+        let mmio = events.iter().find_map(|e| match e {
+            BusEvent::Access {
+                op: 1,
+                address,
+                old_value,
+                ..
+            } if *address == MADAM_BASE + replay3do_madam::REG_MCTL => Some(*old_value),
+            _ => None,
+        });
+        assert_eq!(mmio, Some(None), "MMIO old_value must be None");
+        // Disabled tracing captures nothing.
+        b.enable_step_events(0);
+        b.write32(0x1000, 0);
+        assert!(b.take_step_events().is_empty());
+    }
+
+    #[test]
+    fn direct_write_watch_overlap_is_one_event_per_range_not_per_byte() {
+        // CR-R4-07: DMA8 and XBUS DMA write RAM directly. With narrow
+        // monitors (e.g. spin word 0x360cc, item table 0x26bc0), a large
+        // transfer overlapping one range produces one observation, not one
+        // event per byte, and disjoint ranges produce none.
+        let mut b = bus();
+        b.enable_step_events(16);
+        b.enable_direct_write_watches(&[(0x26bc0, 0x26bff), (0x360c0, 0x360cf)]);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x26b00);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 0xF5CC);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        let directs: Vec<(&'static str, u32, u32)> = b
+            .take_step_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                BusEvent::DirectWrite {
+                    source,
+                    address,
+                    length,
+                } => Some((source, address, length)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(directs.len(), 2, "one per overlapping watch range");
+        assert_eq!(directs[0], ("dma8", 0x26bc0, 0x40));
+        assert_eq!(directs[1], ("dma8", 0x360c0, 0x10));
+        assert_eq!(b.stats.dma8_transfers, 1);
+
+        // A disjoint monitored range emits no DirectWrite events.
+        b.enable_direct_write_watches(&[(0x1000, 0x1003)]);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x26b00);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 0x10);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert!(!b
+            .take_step_events()
+            .iter()
+            .any(|e| matches!(e, BusEvent::DirectWrite { .. })));
+    }
+
+    #[test]
+    fn xbus_dma_direct_write_reports_transferred_overlap() {
+        let (mut b, _dir, _image) = iso_bus();
+        b.enable_step_events(16);
+        b.enable_direct_write_watches(&[(0x26bc0, 0x26bc3)]);
+        request_one_sector(&mut b);
+        b.madam.poke(MADAM_DMA_ADDRESS, 0x26bb8);
+        b.madam.poke(MADAM_DMA_LENGTH, 8);
+        b.write32(CLIO_BASE + 0x304, CLIO_XBUS_DMA_ENABLE | 0x4000_0000);
+        let events = b.take_step_events();
+        let dma = events.iter().find_map(|e| match e {
+            BusEvent::DirectWrite {
+                source,
+                address,
+                length,
+            } if *source == "xbus_dma" => Some((*address, *length)),
+            _ => None,
+        });
+        assert_eq!(dma, Some((0x26bc0, 4)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, BusEvent::DirectWrite { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn rom_sub_word_reads_after_overlay() {
         let mut b = bus();
         b.rom[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
@@ -1334,5 +1965,329 @@ mod tests {
         assert_eq!(b.read8(0), 0x11);
         assert_eq!(b.read8(1), 0x22);
         assert_eq!(b.read16(2), 0x3344);
+    }
+
+    // ---- CR-R4-01/02/03: pbus data path and DMA8 contract ----
+
+    #[test]
+    fn dma8_delivers_real_pbus_packet_and_pads_idle_tail() {
+        use crate::input::{PAD_A, PAD_B, PAD_DOWN, PAD_START};
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_DOWN | PAD_A | PAD_B | PAD_START);
+        assert_eq!(
+            Vec::from(b.input.pbus_fifo.clone()),
+            vec![0x91, 0xA0, 0xFF, 0xFF]
+        );
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x0FF0);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN | replay3do_madam::MCTL_VSCTXEN,
+        );
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, // sludge word
+                0x91, 0xA0, 0xFF, 0xFF, // joypad packet + end-of-chain bytes
+                0xFF, 0xFF, 0xFF, 0xFF, // idle-line fill once the FIFO runs dry
+            ]
+        );
+        assert_eq!(b.input.pbus_len(), 0, "the FIFO was consumed");
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x100C);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 0x0FFC);
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_LEN),
+            replay3do_madam::DMA8_IDLE_LEN
+        );
+        assert_eq!(b.stats.dma8_transfers, 1);
+    }
+
+    #[test]
+    fn dma8_two_connected_pads_fill_two_packet_words() {
+        use crate::input::{PAD_A, PAD_B};
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        b.input.set_buttons(1, PAD_B);
+        assert_eq!(b.input.pbus_len(), 8);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, // sludge
+                0x81, 0x00, 0x80, 0x80, // port 0 and port 1 packets
+                0xFF, 0xFF, 0xFF, 0xFF, // end-of-chain word
+            ]
+        );
+        assert_eq!(b.input.pbus_len(), 0);
+    }
+
+    #[test]
+    fn dma8_bus_reset_rebuilds_idle_pbus_packet_and_empty_fifo_fills_idle() {
+        use crate::input::PAD_A;
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        b.input.set_buttons(1, PAD_A);
+        assert_eq!(
+            Vec::from(b.input.pbus_fifo.clone()),
+            vec![0x81, 0x00, 0x81, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        b.reset();
+        assert_eq!(b.input.ports[0].buttons, 0);
+        assert_eq!(b.input.ports[1].buttons, 0);
+        assert_eq!(
+            Vec::from(b.input.pbus_fifo.clone()),
+            vec![0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            "reset clears pressed buttons on both ports and rebuilds idle packets"
+        );
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &b.ram[0x1000..0x100C],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,]
+        );
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x100C);
+        // With no connected port the FIFO is empty and the whole transfer
+        // comes from the 0xFF idle-line fill.
+        b.input.reset_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x2000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(&b.ram[0x2000..0x200C], &[0xFFu8; 12]);
+    }
+
+    #[test]
+    fn dma8_pbus_fifo_drains_across_transfers_and_refills() {
+        use crate::input::PAD_A;
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        for (dest, len, expect_packet) in [(0x1000u32, 8u32, true), (0x2000, 8, false)] {
+            b.madam.poke(replay3do_madam::REG_DMA8_DEST, dest);
+            b.madam.poke(replay3do_madam::REG_DMA8_LEN, len);
+            b.write32(
+                MADAM_BASE + replay3do_madam::REG_MCTL,
+                replay3do_madam::MCTL_PLAYXEN,
+            );
+            if expect_packet {
+                assert_eq!(
+                    &b.ram[dest as usize + 4..dest as usize + 8],
+                    &[0x81, 0x00, 0xFF, 0xFF]
+                );
+            } else {
+                assert_eq!(&b.ram[dest as usize..dest as usize + 12], &[0xFFu8; 12]);
+            }
+        }
+        b.input.refresh_pbus();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x3000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(&b.ram[0x3004..0x3008], &[0x81, 0x00, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn dma8_pbus_data_at_ram_boundary_advances_regs_by_requested_transfer() {
+        use crate::input::PAD_A;
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        let dest = (RAM_SIZE - 8) as u32;
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, dest);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 8);
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x100);
+        b.ram[RAM_SIZE - 12..].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        // Only the eight in-RAM bytes are written (carrying the sludge word
+        // and real pbus data), while DEST/PROGRESS advance by the full
+        // requested 12 bytes.
+        assert_eq!(b.ram[RAM_SIZE - 12..RAM_SIZE - 8], [0xAA; 4]);
+        assert_eq!(
+            b.ram[RAM_SIZE - 8..],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x00, 0xFF, 0xFF]
+        );
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_DEST),
+            ((dest as u64 + 12) & 0x00FF_FFFF) as u32
+        );
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 0x10C);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+        assert_eq!(b.stats.dma8_transfers, 1);
+
+        // The current model consumes pbus bytes even when the whole RAM target
+        // is out of range; do not mistake this modeled behavior for confirmed
+        // hardware FIFO semantics.
+        let mut out = bus();
+        out.input.set_buttons(0, PAD_A);
+        out.madam
+            .poke(replay3do_madam::REG_DMA8_DEST, (RAM_SIZE + 0x100) as u32);
+        out.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        out.ram[RAM_SIZE - 4..].fill(0xAA);
+        out.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(out.input.pbus_len(), 0);
+        assert_eq!(out.ram[RAM_SIZE - 4..], [0xAA; 4]);
+    }
+
+    #[test]
+    fn dma8_unaligned_dest_places_pbus_bytes_after_sludge() {
+        use crate::input::PAD_A;
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1002);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x100);
+        b.ram[0x1000..0x1010].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0x1001], 0xAA);
+        assert_eq!(
+            b.ram[0x1002..0x100A],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x00, 0xFF, 0xFF]
+        );
+        assert_eq!(b.ram[0x100A], 0xAA);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x100A);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 0x108);
+    }
+
+    #[test]
+    fn dma8_negative_length_does_not_consume_pbus_or_write_ram() {
+        use crate::input::PAD_A;
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        let packet: Vec<u8> = b.input.pbus_fifo.iter().copied().collect();
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(
+            replay3do_madam::REG_DMA8_LEN,
+            replay3do_madam::DMA8_IDLE_LEN,
+        );
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0x40);
+        b.ram[0x1000..0x1010].fill(0xAA);
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN,
+        );
+        assert_eq!(b.ram[0x1000..0x1010], [0xAA; 16]);
+        assert_eq!(Vec::from(b.input.pbus_fifo.clone()), packet);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x1000);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 0x40);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+    }
+
+    #[test]
+    fn dma8_playxen_completion_is_synchronous_and_clio_observable() {
+        use crate::input::PAD_A;
+        use replay3do_clio::{INT0_SECONDARY, REG_INT0_PENDING, REG_INT1_CLEAR, REG_INT1_MASK};
+        let mut b = bus();
+        b.input.set_buttons(0, PAD_A);
+        b.clio.poke(REG_INT1_CLEAR, !0);
+        b.madam.poke(replay3do_madam::REG_DMA8_DEST, 0x1000);
+        b.madam.poke(replay3do_madam::REG_DMA8_LEN, 4);
+        b.madam.poke(replay3do_madam::REG_DMA8_PROGRESS, 0);
+        // One MCTL write arms and completes the transfer before the next
+        // instruction: PLAYXEN is clear, INT1 is pending, other MCTL bits stay.
+        b.write32(
+            MADAM_BASE + replay3do_madam::REG_MCTL,
+            replay3do_madam::MCTL_PLAYXEN | replay3do_madam::MCTL_VSCTXEN,
+        );
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_MCTL),
+            replay3do_madam::MCTL_VSCTXEN
+        );
+        assert_eq!(
+            b.madam.peek(replay3do_madam::REG_DMA8_LEN),
+            replay3do_madam::DMA8_IDLE_LEN
+        );
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_DEST), 0x1008);
+        assert_eq!(b.madam.peek(replay3do_madam::REG_DMA8_PROGRESS), 8);
+        assert_ne!(
+            b.clio.peek_raw(replay3do_clio::REG_INT1_PENDING) & Clio::INT1_DMA8,
+            0
+        );
+        b.clio.poke(REG_INT1_MASK, Clio::INT1_DMA8);
+        assert_ne!(b.clio.peek(REG_INT0_PENDING) & INT0_SECONDARY, 0);
+        assert!(b.clio.fiq_line());
+        // Writing MCTL without PLAYXEN does not start another transfer.
+        b.write32(MADAM_BASE + replay3do_madam::REG_MCTL, 0);
+        assert_eq!(b.stats.dma8_transfers, 1);
+    }
+
+    #[test]
+    fn direct_128k_rom_zero_fills_tail_and_anvil_matches_base() {
+        let data: Vec<u8> = (0..128 * 1024)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
+            .collect();
+        let bios = BiosImage {
+            data: data.clone(),
+            source: BiosSource::UserProvided,
+            path: None,
+            size: data.len(),
+            crc32: crc32fast::hash(&data),
+        };
+        let mut b = DeviceBus::new(
+            bios,
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        );
+        // Backing ROM contains the 128 KiB payload at offset 0.
+        assert_eq!(&b.rom[..data.len()], &data[..]);
+        // First reset-overlay word reads payload bytes in BE order.
+        assert!(b.rom_overlay);
+        let word = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        assert_eq!(b.read32(0), word);
+        // 128 KiB..1 MiB tail is zero-filled, not mirror-wrapped.
+        assert!(b.rom[128 * 1024..1024 * 1024].iter().all(|&x| x == 0));
+        // Guest-visible read at the first tail offset is zero, not a mirror.
+        assert_eq!(b.read32(ROM_BASE + 128 * 1024), 0);
+        // ANVIL alias returns the same base ROM contents.
+        assert_eq!(b.read32(ANVIL_ROM_BASE), b.read32(ROM_BASE));
+        assert_eq!(b.read32(ROM_BASE), word);
+    }
+
+    #[test]
+    fn existing_1mib_rom_path_unchanged() {
+        let data = vec![0xCDu8; 1024 * 1024];
+        let bios = BiosImage {
+            data: data.clone(),
+            source: BiosSource::UserProvided,
+            path: None,
+            size: data.len(),
+            crc32: crc32fast::hash(&data),
+        };
+        let mut b = DeviceBus::new(
+            bios,
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            Nvram::new(),
+        );
+        assert_eq!(&b.rom[..data.len()], &data[..]);
+        let word = u32::from_be_bytes([0xCD, 0xCD, 0xCD, 0xCD]);
+        assert!(b.rom_overlay);
+        assert_eq!(b.read32(0), word);
+        assert_eq!(b.read32(ANVIL_ROM_BASE), b.read32(ROM_BASE));
     }
 }

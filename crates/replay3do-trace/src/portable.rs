@@ -154,10 +154,12 @@ fn details(event: &TraceEvent) -> Map<String, Value> {
             address,
             value,
             width,
+            old_value,
         } => {
             map.insert("memory_address".into(), json!(address));
             map.insert("value".into(), json!(value));
             map.insert("width".into(), json!(width));
+            map.insert("old_value".into(), json!(old_value));
         }
         EventKind::ValueSeen { value, .. } => {
             map.insert("value".into(), json!(value));
