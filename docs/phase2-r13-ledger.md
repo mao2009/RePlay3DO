@@ -1,8 +1,9 @@
 # Phase 2 Round 13 — Supervisor ledger (PARTIAL_CHECKPOINT candidate)
 
 Supervisor: Muse Ember 1.1 (`PI_MODEL=muse-ember-1.1`, `PI_PROVIDER=opencode-go`).
-Workers: Lane A/B/C `opencode-go/hy4-flash`, Lane D + reviewer
-`opencode-go/iceman-contributor-free` (reviewer `opencode-go/hy4-flash`).
+Workers: Lane A/B/C `opencode-go/hy4-flash`, Lane D
+`opencode-go/iceman-contributor-free`; independent reviewer
+`opencode-go/hy4-flash`.
 Billing UNKNOWN. Evaluator/Enforcer improvement DEFERRED_BY_OWNER (O-13-02/03);
 existing gate run at end, policy-integra frozen (round12 mission).
 
