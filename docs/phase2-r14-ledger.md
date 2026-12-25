@@ -19,8 +19,9 @@ response whose own text states the GPT Luna launch failed and presents it as
 a read-only technical review, NOT independent GPT Luna advice. Recorded
 honestly: **advisor unavailable**; the produced review text was treated only
 as hypothesis input (its suggestions — observe Wait/Signal/IO-completion in
-f220–221, suspect XBUS DONE/FIQ ordering — coincide with Lane B's direct
-findings but are not evidence). No advisor approval was used as review.
+f220–221, suspect XBUS DONE/FIQ ordering — that suspicion was not supported by
+Lane B/C (DONE set, bit29 dispatched/cleared); only the Wait/Signal
+observation framing coincides). Not evidence. No advisor approval was used as review.
 
 ## Lane A (CR-R13-01): free-list divergence REFUTED as a defect
 
