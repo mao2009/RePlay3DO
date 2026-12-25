@@ -14,9 +14,8 @@ published.
 | 5DO | 1.27.0, `$HOME/opt/5do/FiveDo.Cli` |
 | Opera core | `opera-libretro` `ad9d717`, `$HOME/src/opera-libretro/opera_libretro.so` |
 | BIOS | `oss-3do-bios` `72caebf`, independently rebuilt, 1 MiB, sha256 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc` |
-| Disc | MEDIA-A-D1, `$HOME/rom/3do/MEDIA-A/` |
-| Disc cue | sha256 `f54f1a0c07ad76bb5122c4eb4440b9d11f49512c532511c6229fa7552c35278c` |
-| Disc bin | sha256 `43d2c2005a83cbdc3b4c9049755875043e698f9c6e962ffe1bcaee03ede72d83` |
+| Disc | MEDIA-A-D1 (`$HOME/rom/3do/MEDIA-A/`) |
+| Disc cue / bin | hashes measured locally and deliberately not published |
 | Emulator source | commit `fe4768c` on `mao2009/r20-a-privserver` (the boot results were measured at `704ae5d`; `fe4768c` only resets pending SWI frames at trace start, which does not change guest execution) |
 | Emulator binary | release build from `fe4768c`, sha256 `81248a9cea7c1a87bfdd8a9209e1b35ce7430d731c3029fbca6479d080c9c58c` |
 
@@ -117,7 +116,7 @@ the SWI discard bookkeeping changed.
 | Lanes merged | B `02b779f`, A `276f0fe`, C `9e5a573`, D `c7125c3` (all based on `5ad981a`) |
 | Emulator binary | release `replay3do`, sha256 `7f8c7742f20b5a3825157214435fbbf37528e38de0cdbef47ddd5dc5acc654d9` |
 | BIOS | `oss-3do-bios` `72caebf`, sha256 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc` |
-| Disc | MEDIA-A-D1 (cue/bin hashes in the round 20 A table) |
+| Disc | MEDIA-A-D1 (cue/bin hashes are owner-managed and not published) |
 | Tests | `cargo test --workspace`: 493 passed, 0 failed |
 | Quality gates | `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets` (no errors) |
 
