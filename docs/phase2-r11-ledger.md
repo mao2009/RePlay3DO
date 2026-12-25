@@ -2,8 +2,10 @@
 
 Supervisor: Muse Ember 1.1 (`PI_MODEL=muse-ember-1.1`, `PI_PROVIDER=opencode-go`).
 Workers: Lane A/B/D `opencode-go/hy4-flash` (Owner-approved for hard tasks;
-actual model confirmed in fleet status per run), Lane C + reviewer
-`opencode-go/iceman-contributor-free`. Free-tier billing: UNKNOWN.
+actual model confirmed in fleet status per run), Lane C
+`opencode-go/iceman-contributor-free`; independent reviewer
+`opencode-go/hy4-flash` (Hy4, actual model as reported by reviewer).
+Free-tier billing: UNKNOWN (Hy4 cost: no metered billing data available).
 Hy4 cost: no independently metered billing data available (UNKNOWN);
 model IDs verified in `pi --list-models` (`opencode-go/hy4-flash` exists).
 
@@ -40,8 +42,11 @@ reference ~3.94 — the experiment OVERSHOOTS reference throughput ~2.2x
 datasheet N=2 untested). Boot progress identical (SWI 158, still spins).
 CPU unit tests: 33/33 pass unmodified in experiment worktree.
 
-Judgment: H1 (timing model causes the stop) — integrated timing change does
-NOT break the stop; support weakened. H6 (fetch-only charging is not
+Judgment: H1 has two senses — (a) Lane A's H1 'fetch-only charging
+under-models per-instruction CPU time' is SUPPORTED with caveat (throughput
+changes materially, accuracy unproven); (b) H1 as 'timing model causes the
+Operator stop' is weakened: the integrated timing change does NOT break
+the stop. Both agree there is no breakthrough. H6 (fetch-only charging is not
 ARM60 timing) — OBSERVED nonconformity, but the experiment as implemented is
 not spec-validated enough for Condition-II integration (overshoot, ROM wait
 model crude). Decision: NOT integrated; experiment retained in isolated
@@ -92,7 +97,9 @@ trust decision). No legitimate observed path exists for test/runtime/review
 evidence without either evaluator changes (out of scope) or the Owner trust
 decision. Gate at final HEAD therefore expected EvidenceRequired; a
 CI-derived analyzer-report JSON (gh API → tool/exit_code/head_sha/findings)
-is supplied as self_reported data, not disguised. No trust flags added.
+is supplied as self_reported data, not disguised. (The caller JSON declares
+observed=true; the evaluator downgrades it to self_reported under the frozen
+policy — no exploit.) No trust flags added.
 
 ## CR-R10-05 worker operations
 
