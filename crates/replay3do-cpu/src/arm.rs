@@ -620,6 +620,111 @@ impl Arm60 {
         self.enter_exception(VECTOR_UNDEFINED, Mode::Undefined, 4, None);
     }
 
+    /// Extra memory wait for an instruction/vector fetch beyond the single
+    /// DRAM fetch already covered by the S cycle of the class cost.
+    ///
+    /// `bus.fetch_cycles()` reports 1 for DRAM and 17 for ROM; subtracting 1
+    /// keeps ROM wait states (16) without double-counting DRAM fetch cycles.
+    fn fetch_wait<B: Bus>(bus: &mut B, addr: u32) -> u32 {
+        bus.fetch_cycles(addr).saturating_sub(1)
+    }
+
+    /// Pure encoding check mirroring the MRS/MSR branch of `try_mrs_msr`.
+    fn is_mrs_msr(insn: u32) -> bool {
+        insn & 0x0FBF_0FFF == 0x010F_0000
+            || insn & 0x0FB0_FFF0 == 0x0120_F000
+            || insn & 0x0FB0_F000 == 0x0320_F000
+    }
+
+    /// ARM60 S/I/N cycle cost of `insn` (excluding extra memory wait).
+    ///
+    /// Behavioral facts from FiveDo `Arm60.cs`: S=1, I=1 (lines 28-29) and
+    /// N=4 for the default FreeDO-compatible timing mode (line 87). Step starts
+    /// at `-Scycle` (line 335), so each charge below is the additional cost on
+    /// top of S=1:
+    /// - condition fail: S only (lines 335, 348)
+    /// - MRS/MSR, DP writing PC/CPSR: I+N (lines 729, 752)
+    /// - register-shifted DP operand: +I (line 673)
+    /// - MUL: min(16, ((CalcBits(Rs)+5)>>1)-1) (lines 551-552)
+    /// - halfword/swap: 2N+I (line 625)
+    /// - LDR: N+I, +S+N if Rd=PC (lines 841, 844)
+    /// - STR: -S+2N (line 874)
+    /// - LDM: (n-1)S+N+I, +S+N if PC in list (lines 902, 1007)
+    /// - STM: (n-2)S+2N (line 1091)
+    /// - B, SWI, undefined: S+N (lines 1104, 1109, 1144)
+    /// - exception entry (EnterFiq/EnterIrq, lines 1152-1159): S only; returns
+    ///   are priced by the DP/LDM PC charges above.
+    fn instruction_cycles(&self, insn: u32) -> u32 {
+        const S: u32 = 1;
+        const I: u32 = 1;
+        const N: u32 = 4;
+        if !Self::cond(insn >> 28, self.cpsr) {
+            return S;
+        }
+        let extra = match (insn >> 26) & 0x3 {
+            0b00 => {
+                if Self::is_mrs_msr(insn) {
+                    I + N
+                } else if insn & 0x0FC0_00F0 == 0x0000_0090 {
+                    let rs = self.reg(((insn >> 8) & 0xF) as usize);
+                    let bits = 32 - rs.leading_zeros();
+                    ((bits + 5) >> 1).saturating_sub(1).min(16)
+                } else if insn & 0x0F80_00F0 == 0x0080_0090 {
+                    // Long multiply has no dedicated `_cycles -=` site in Arm60.cs.
+                    0
+                } else if insn & 0x0FB0_0FF0 == 0x0100_0090 {
+                    2 * N + I
+                } else if insn & 0x0E00_0090 == 0x0000_0090
+                    && (insn >> 5) & 3 != 0
+                    && (insn & (1 << 20) != 0 || (insn >> 5) & 3 == 1)
+                {
+                    2 * N + I
+                } else if insn & 0x0200_0090 == 0x0000_0090 {
+                    S + N
+                } else {
+                    let mut c = 0;
+                    if insn & (1 << 25) == 0 && insn & (1 << 4) != 0 {
+                        c += I;
+                    }
+                    let rd = (insn >> 12) & 0xF;
+                    let write = !matches!((insn >> 21) & 0xF, 0x8..=0xB);
+                    if write && rd == 15 {
+                        c += I + N;
+                    }
+                    c
+                }
+            }
+            0b01 => {
+                let load = insn & (1 << 20) != 0;
+                let rd = (insn >> 12) & 0xF;
+                if load {
+                    N + I + if rd == 15 { S + N } else { 0 }
+                } else {
+                    (-(S as i32) + 2 * (N as i32)) as u32
+                }
+            }
+            0b10 => {
+                if insn & (1 << 25) != 0 {
+                    S + N
+                } else {
+                    let count = (insn & 0xFFFF).count_ones();
+                    let load = insn & (1 << 20) != 0;
+                    if count == 0 {
+                        // Empty list takes the undefined exception in block_transfer.
+                        S + N
+                    } else if load {
+                        (count - 1) * S + N + I + if insn & 0x8000 != 0 { S + N } else { 0 }
+                    } else {
+                        count.saturating_sub(2) * S + 2 * N
+                    }
+                }
+            }
+            // SWI (line 1109) and coprocessor/undefined (line 1144).
+            _ => S + N,
+        };
+        S + extra
+    }
+
     /// Execute one instruction.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> StepResult {
         if self.halted {
@@ -628,22 +733,24 @@ impl Arm60 {
         if self.fiq_line && !self.flag(FLAG_F) {
             self.exceptions.fiq += 1;
             self.last_insn_valid = false;
+            let cost = 1 + Self::fetch_wait(bus, VECTOR_FIQ);
             self.enter_exception(VECTOR_FIQ, Mode::Fiq, 4, None);
-            self.cycles += 4;
-            bus.tick(4);
+            self.cycles += cost as u64;
+            bus.tick(cost);
             return StepResult::Executed;
         }
         if self.irq_line && !self.flag(FLAG_I) {
             self.exceptions.irq += 1;
             self.last_insn_valid = false;
+            let cost = 1 + Self::fetch_wait(bus, VECTOR_IRQ);
             self.enter_exception(VECTOR_IRQ, Mode::Irq, 4, None);
-            self.cycles += 4;
-            bus.tick(4);
+            self.cycles += cost as u64;
+            bus.tick(cost);
             return StepResult::Executed;
         }
         let pc = self.r[15];
-        let cost = bus.fetch_cycles(pc).max(1);
         let insn = bus.fetch32(pc & !3);
+        let cost = self.instruction_cycles(insn) + Self::fetch_wait(bus, pc);
         self.last_pc = pc;
         self.last_insn = insn;
         self.last_insn_valid = true;
