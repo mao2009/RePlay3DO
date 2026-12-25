@@ -1,12 +1,13 @@
-# Round 8 evaluation policy for RePlay3DO (Phase 2, PR #19).
-# Derived from the round-8 Supervisor brief. Scores are evidence-gated:
+# Round 10 evaluation policy for RePlay3DO (Phase 2, PR #19).
+# Prepared and frozen before the Round 10 evaluated session (preparation commit).
+# Scores are evidence-gated:
 # a reward is only awarded when its required evidence is acceptable at HEAD.
 schema_version = 1
 
 [mission]
-id = "replay3do-round8-operator"
+id = "replay3do-round10-operator"
 objective = "TITLE_SCREEN_REACHED"
-description = "Break the Operator startup stop (CR-R7-01..15), keep R7 results, and converge without game-specific hacks."
+description = "Prove the Operator stop root cause (CR-R9-01..10), keep R8/R9 results, strengthen diagnostics, and converge without game-specific hacks."
 profile = "general-oss"
 
 [scope]
