@@ -1052,7 +1052,17 @@ impl Machine {
         self.bus.input.ports[0].connected = state.input_connected[0];
         self.bus.input.ports[1].connected = state.input_connected[1];
         self.bus.input.selected = state.input_selected;
-        self.bus.input.refresh_pbus();
+        // CR-R6-01: v9 states carry the exact unconsumed FIFO remainder
+        // (a mid-frame save may sit between DMA8 transfers); migrated
+        // v6/v7/v8 states have no remainder (`None`) and rebuild the
+        // FIFO from the pad state, as before v9.
+        match &state.pbus_fifo {
+            Some(bytes) => {
+                self.bus.input.pbus_fifo.clear();
+                self.bus.input.pbus_fifo.extend(bytes.iter().copied());
+            }
+            None => self.bus.input.refresh_pbus(),
+        }
         self.frame_progress = state.frame_progress;
         self.bus.media = media;
         let media_label = self.bus.media.current_label();

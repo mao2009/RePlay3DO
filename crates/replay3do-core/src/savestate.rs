@@ -17,7 +17,7 @@ use crate::cdrom::Cdrom;
 use crate::nvram::Nvram;
 
 pub const STATE_MAGIC: &[u8; 5] = b"R3DOS";
-pub const STATE_VERSION: u32 = 8;
+pub const STATE_VERSION: u32 = 9;
 /// Upper bound for a save state payload (defends against crafted lengths).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -73,6 +73,12 @@ pub struct SaveState {
     /// Partial frame in progress `(start cycle, target cycle, instructions)`.
     /// `None` means the state was taken at a frame boundary.
     pub frame_progress: Option<(u64, u64, u64)>,
+    /// Unconsumed player-bus FIFO bytes at save time (v9, CR-R6-01).
+    /// `Some` preserves the exact DMA8 consumption position for a
+    /// mid-frame save; `None` (migrated v6/v7/v8 states, which never
+    /// recorded the FIFO) rebuilds the FIFO from the pad state on
+    /// restore, matching the pre-v9 behaviour.
+    pub pbus_fifo: Option<Vec<u8>>,
 }
 
 /// Exact v7 payload layout used only for compatibility decoding.
@@ -99,6 +105,63 @@ struct SaveStateV7 {
     frame_progress: Option<(u64, u64, u64)>,
 }
 
+/// Exact v8 payload layout used only for compatibility decoding.
+/// Identical to the v7 layout plus persisted controller connection
+/// state; v9 adds the pbus FIFO remainder (CR-R6-01).
+#[derive(Serialize, Deserialize)]
+struct SaveStateV8 {
+    version: u32,
+    cpu: Arm60,
+    ram: Vec<u8>,
+    rom_crc32: u32,
+    nvram: Nvram,
+    madam: Madam,
+    clio: Clio,
+    cdrom: Cdrom,
+    reset_request: Option<ResetKind>,
+    rom_overlay: bool,
+    media_paths: Vec<PathBuf>,
+    media_index: Option<usize>,
+    media_ejected: bool,
+    media_selection: usize,
+    swap_policy: String,
+    frames: u64,
+    input_buttons: [u16; 2],
+    input_connected: [bool; 2],
+    input_selected: usize,
+    frame_progress: Option<(u64, u64, u64)>,
+}
+
+impl SaveStateV8 {
+    fn into_current(self) -> SaveState {
+        SaveState {
+            version: self.version,
+            cpu: self.cpu,
+            ram: self.ram,
+            rom_crc32: self.rom_crc32,
+            nvram: self.nvram,
+            madam: self.madam,
+            clio: self.clio,
+            cdrom: self.cdrom,
+            reset_request: self.reset_request,
+            rom_overlay: self.rom_overlay,
+            media_paths: self.media_paths,
+            media_index: self.media_index,
+            media_ejected: self.media_ejected,
+            media_selection: self.media_selection,
+            swap_policy: self.swap_policy,
+            frames: self.frames,
+            input_buttons: self.input_buttons,
+            input_connected: self.input_connected,
+            input_selected: self.input_selected,
+            frame_progress: self.frame_progress,
+            // v8 never recorded the FIFO consumption position; restore
+            // rebuilds it from the pad state (pre-v9 behaviour).
+            pbus_fifo: None,
+        }
+    }
+}
+
 impl SaveStateV7 {
     fn into_current(self) -> SaveState {
         SaveState {
@@ -122,6 +185,7 @@ impl SaveStateV7 {
             input_connected: [true, self.input_buttons[1] != 0],
             input_selected: self.input_selected,
             frame_progress: self.frame_progress,
+            pbus_fifo: None,
         }
     }
 }
@@ -155,6 +219,7 @@ impl SaveState {
             input_connected: [bus.input.ports[0].connected, bus.input.ports[1].connected],
             input_selected: bus.input.selected,
             frame_progress,
+            pbus_fifo: Some(bus.input.pbus_fifo.iter().copied().collect()),
         }
     }
 
@@ -182,9 +247,9 @@ impl SaveState {
                     .to_string(),
             ));
         }
-        // v6 and v7 states are accepted through explicit compatibility paths;
+        // v6, v7 and v8 states are accepted through explicit compatibility paths;
         // only the current version is written back by `encode`.
-        if version != 6 && version != 7 && version != STATE_VERSION {
+        if version != 6 && version != 7 && version != 8 && version != STATE_VERSION {
             return Err(StateError::BadVersion(version));
         }
         // postcard only reads from the slice it is given, so bounding the
@@ -199,6 +264,16 @@ impl SaveState {
         }
         let mut state = if version <= 7 {
             let (legacy, rest): (SaveStateV7, &[u8]) = postcard::take_from_bytes(payload)
+                .map_err(|e| StateError::Corrupt(e.to_string()))?;
+            if !rest.is_empty() {
+                return Err(StateError::Corrupt(format!(
+                    "{} trailing bytes after save state payload",
+                    rest.len()
+                )));
+            }
+            legacy.into_current()
+        } else if version == 8 {
+            let (legacy, rest): (SaveStateV8, &[u8]) = postcard::take_from_bytes(payload)
                 .map_err(|e| StateError::Corrupt(e.to_string()))?;
             if !rest.is_empty() {
                 return Err(StateError::Corrupt(format!(
@@ -227,6 +302,12 @@ impl SaveState {
                 "payload version {} does not match header version {version}",
                 state.version
             )));
+        }
+        if version == 8 {
+            // v8 did not persist the pbus FIFO consumption position
+            // (CR-R6-01); it migrates with `pbus_fifo: None` and restore
+            // rebuilds the FIFO from the pad state.
+            state.version = STATE_VERSION;
         }
         if version == 7 {
             // v7 did not persist port connection state. The legacy-layout
@@ -277,6 +358,16 @@ impl SaveState {
             }
         };
         check("ram", self.ram.len(), crate::bus::RAM_SIZE)?;
+        // The hardware FIFO holds one packet per connected port plus
+        // end-of-chain padding; anything far beyond that is crafted.
+        if let Some(fifo) = &self.pbus_fifo {
+            if fifo.len() > 64 {
+                return Err(StateError::Corrupt(format!(
+                    "pbus_fifo has {} entries, expected at most 64",
+                    fifo.len()
+                )));
+            }
+        }
         self.nvram
             .validate_state()
             .map_err(|e| StateError::Corrupt(format!("nvram: {e}")))?;
@@ -882,6 +973,44 @@ mod tests {
     }
 
     #[test]
+    fn version_eight_state_decodes_without_fifo_remainder() {
+        // CR-R6-01: a genuine v8 payload (no pbus_fifo field) must keep
+        // decoding after the v9 bump, migrating to `pbus_fifo: None` so
+        // restore rebuilds the FIFO from the pad state.
+        let state = sample_state();
+        let legacy = SaveStateV8 {
+            version: 8,
+            cpu: state.cpu.clone(),
+            ram: state.ram.clone(),
+            rom_crc32: state.rom_crc32,
+            nvram: state.nvram.clone(),
+            madam: state.madam.clone(),
+            clio: state.clio.clone(),
+            cdrom: state.cdrom.clone(),
+            reset_request: state.reset_request,
+            rom_overlay: state.rom_overlay,
+            media_paths: state.media_paths.clone(),
+            media_index: state.media_index,
+            media_ejected: state.media_ejected,
+            media_selection: state.media_selection,
+            swap_policy: state.swap_policy.clone(),
+            frames: state.frames,
+            input_buttons: state.input_buttons,
+            input_connected: state.input_connected,
+            input_selected: state.input_selected,
+            frame_progress: state.frame_progress,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&legacy).unwrap());
+        let decoded = SaveState::decode(&bytes).unwrap();
+        assert_eq!(decoded.version, STATE_VERSION);
+        assert_eq!(decoded.pbus_fifo, None);
+        assert_eq!(decoded.input_connected, state.input_connected);
+    }
+
+    #[test]
     fn payload_version_must_match_the_header() {
         let mut state = sample_state();
         assert_eq!(state.version, STATE_VERSION);
@@ -1145,6 +1274,59 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF, 0x91, 0x00, 0xFF, 0xFF]
         );
         assert_eq!(machine.bus.input.pbus_len(), 0);
+    }
+
+    #[test]
+    fn restore_preserves_partially_consumed_pbus_fifo() {
+        // CR-R6-01: a save taken after a DMA8 transfer has partially
+        // consumed the pbus FIFO must restore the unconsumed remainder,
+        // not rebuild a full FIFO from the pad state (which would replay
+        // already-consumed bytes on the next DMA8).
+        use crate::input::{PAD_A, PAD_DOWN};
+        use replay3do_cpu::Bus;
+        use replay3do_madam::{MCTL_PLAYXEN, REG_DMA8_DEST, REG_DMA8_LEN, REG_DMA8_PROGRESS};
+        let mut machine = Machine::new(MachineConfig::default()).unwrap();
+        machine.bus.input.set_buttons(0, PAD_DOWN | PAD_A);
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            vec![0x91, 0x00, 0xFF, 0xFF]
+        );
+        // Partially consume the FIFO: a 2-byte DMA8 pops [0x91, 0x00].
+        machine.bus.madam.poke(REG_DMA8_DEST, 0x1000);
+        machine.bus.madam.poke(REG_DMA8_LEN, 2);
+        machine.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        machine.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            vec![0xFF, 0xFF],
+            "the first DMA8 consumed the packet head"
+        );
+        let saved = machine.state_bytes();
+        // Diverge from the saved state, then restore.
+        machine.bus.input.set_buttons(0, 0);
+        machine.bus.input.reset_pbus();
+        machine.load_state_bytes(&saved).unwrap();
+        assert_eq!(
+            Vec::from(machine.bus.input.pbus_fifo.clone()),
+            vec![0xFF, 0xFF],
+            "restore must preserve the partially consumed FIFO remainder"
+        );
+        // The next DMA8 must deliver the remainder, not a rebuilt packet.
+        machine.bus.madam.poke(REG_DMA8_DEST, 0x2000);
+        machine.bus.madam.poke(REG_DMA8_LEN, 4);
+        machine.bus.madam.poke(REG_DMA8_PROGRESS, 0);
+        machine.bus.write32(
+            crate::bus::MADAM_BASE + replay3do_madam::REG_MCTL,
+            MCTL_PLAYXEN,
+        );
+        assert_eq!(
+            &machine.bus.ram[0x2004..0x2008],
+            &[0xFF, 0xFF, 0xFF, 0xFF],
+            "remainder delivered, then 0xFF fill on the empty FIFO"
+        );
     }
 
     #[test]
