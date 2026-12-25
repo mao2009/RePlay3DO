@@ -47,10 +47,10 @@ Lane B built on this branch in the same worktree (uncommitted on top).
   entry `0x38230` (base `0x36500`, first sector only) IS reached at f214 in
   svc mode, and `0x36918` (SWI site in staging copy) never executes. At f214
   the final copy at `0x40f00` contains none of sectors 306–308 yet; by f400
-  it is complete. So in ours the kernel jumps to the init entry from the
-  truncated staging image before relocation completes — the module init
-  therefore never registers the folio. WHY the entry base differs
-  (loader base computation vs load-completion signalling race) is UNKNOWN.
+  it is complete. So in ours the kernel executes the init entry PC `0x38230` from the staging
+  base while the final copy is still incomplete (base-selection mechanism
+  UNKNOWN: loader base computation vs load-completion signalling race not
+  yet traced) — the module init therefore never registers the folio.
 - CR-R11-15 PC discrepancy resolved: loop head `0x18fc0`, compare `0x18ff4
   TEQ r6,r5`, branch `0x18ff8`, SWI-relative offset 379 — R11 report cited
   the loop entry, ledger the compare; both correct, different instructions.
