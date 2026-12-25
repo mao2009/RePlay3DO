@@ -7,6 +7,28 @@ use serde::{Deserialize, Serialize};
 
 pub const NVRAM_SIZE: usize = 32 * 1024;
 
+// 3DO DiscLabel / LinkedMemBlock constants (Portfolio OS filesystem format).
+const DISC_LABEL_RECORD_TYPE: u8 = 1;
+const VOLUME_SYNC_BYTE: u8 = b'Z'; // 0x5A
+const VOLUME_SYNC_BYTE_LEN: usize = 5;
+const VOLUME_STRUCTURE_LINKED_MEM: u8 = 2;
+const FINGERPRINT_FREEBLOCK: u32 = 0x7AA5_65BD;
+const FINGERPRINT_ANCHORBLOCK: u32 = 0x855A_02B6;
+const NVRAM_VOLUME_UNIQUE_ID: u32 = u32::MAX; // -1i32
+const NVRAM_ROOT_UNIQUE_ID: u32 = u32::MAX - 1; // -2i32
+
+fn write_be_u32(buf: &mut [u8], offset: usize, value: u32) {
+    if let Some(slot) = buf.get_mut(offset..offset + 4) {
+        slot.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn write_bytes(buf: &mut [u8], offset: usize, bytes: &[u8]) {
+    let Some(dst) = buf.get_mut(offset..) else { return; };
+    let n = bytes.len().min(dst.len());
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
 /// 3DO NVRAM contents and optional backing file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nvram {
@@ -35,16 +57,22 @@ impl Nvram {
     }
 
     pub fn new() -> Self {
-        Self {
+        let mut nvram = Self {
             data: vec![0; NVRAM_SIZE],
             path: None,
             dirty: false,
-        }
+        };
+        nvram.format();
+        nvram
     }
 
     /// Load NVRAM from a file (32 KiB). A missing or short file is zero padded
     /// and an oversized file is truncated. At most [`NVRAM_SIZE`] bytes are
     /// read so a corrupt file cannot force an unbounded allocation.
+    ///
+    /// If the resulting image is not a valid 3DO NVRAM filesystem (e.g. missing
+    /// or unformatted), it is formatted with a fresh DiscLabel so the OS can
+    /// recognize the NVRAM device descriptor.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut data = Vec::with_capacity(NVRAM_SIZE);
@@ -56,11 +84,88 @@ impl Nvram {
             Err(e) => return Err(e),
         }
         data.resize(NVRAM_SIZE, 0);
-        Ok(Self {
+        let mut nvram = Self {
             data,
             path: Some(path),
             dirty: false,
-        })
+        };
+        nvram.format_if_uninitialized();
+        Ok(nvram)
+    }
+
+    /// Returns true when the NVRAM begins with a valid 3DO DiscLabel.
+    ///
+    /// This matches the 3DO "format" tool's volume header check: record type 1,
+    /// five 'Z' (0x5A) sync bytes, and linked-memory volume structure version 2.
+    pub fn is_initialized(&self) -> bool {
+        if self.data.len() < 132 {
+            return false;
+        }
+        if self.data[0] != DISC_LABEL_RECORD_TYPE {
+            return false;
+        }
+        if self.data[6] != VOLUME_STRUCTURE_LINKED_MEM {
+            return false;
+        }
+        self.data[1..1 + VOLUME_SYNC_BYTE_LEN]
+            .iter()
+            .all(|&b| b == VOLUME_SYNC_BYTE)
+    }
+
+    /// Format the NVRAM as an empty 3DO linked-memory filesystem.
+    ///
+    /// Layout follows the 3DO Portfolio OS `format`/`lmadm` tools (DiscLabel +
+    /// anchor LinkedMemBlock + free LinkedMemBlock). The formatted image is what
+    /// a real 3DO uses for fresh/save-game NVRAM and is required for the OS to
+    /// recognize the NVRAM device descriptor at 0x03140000.
+    pub fn format(&mut self) {
+        if self.data.len() != NVRAM_SIZE {
+            self.data.resize(NVRAM_SIZE, 0);
+        }
+        self.data.fill(0);
+
+        // DiscLabel (132 bytes)
+        self.data[0] = DISC_LABEL_RECORD_TYPE;
+        for b in &mut self.data[1..1 + VOLUME_SYNC_BYTE_LEN] {
+            *b = VOLUME_SYNC_BYTE;
+        }
+        self.data[6] = VOLUME_STRUCTURE_LINKED_MEM;
+        // dl_VolumeFlags = 0 (already zeroed)
+        write_bytes(&mut self.data, 8, b"RePlay3DO formatted");
+        write_bytes(&mut self.data, 40, b"nvram");
+        write_be_u32(&mut self.data, 72, NVRAM_VOLUME_UNIQUE_ID);
+        write_be_u32(&mut self.data, 76, 1); // dl_VolumeBlockSize
+        write_be_u32(&mut self.data, 80, NVRAM_SIZE as u32); // dl_VolumeBlockCount
+        write_be_u32(&mut self.data, 84, NVRAM_ROOT_UNIQUE_ID);
+        write_be_u32(&mut self.data, 88, 0); // dl_RootDirectoryBlockCount
+        write_be_u32(&mut self.data, 92, 1); // dl_RootDirectoryBlockSize
+        write_be_u32(&mut self.data, 96, 0); // dl_RootDirectoryLastAvatarIndex
+        write_be_u32(&mut self.data, 100, 132); // dl_RootDirectoryAvatarList[0] = sizeof(DiscLabel)
+
+        // Anchor LinkedMemBlock at offset 132
+        let anchor = 132usize;
+        let free_off = anchor + 20usize;
+        write_be_u32(&mut self.data, anchor, FINGERPRINT_ANCHORBLOCK);
+        write_be_u32(&mut self.data, anchor + 4, free_off as u32); // flink -> free block
+        write_be_u32(&mut self.data, anchor + 8, free_off as u32); // blink -> free block
+        write_be_u32(&mut self.data, anchor + 12, 20); // blockcount
+        write_be_u32(&mut self.data, anchor + 16, 20); // headerblockcount
+
+        // Free LinkedMemBlock at offset 152
+        let free = free_off;
+        write_be_u32(&mut self.data, free, FINGERPRINT_FREEBLOCK);
+        write_be_u32(&mut self.data, free + 4, anchor as u32); // flink -> label/anchor
+        write_be_u32(&mut self.data, free + 8, anchor as u32); // blink -> label/anchor
+        write_be_u32(&mut self.data, free + 12, (NVRAM_SIZE - anchor - 20) as u32);
+        write_be_u32(&mut self.data, free + 16, 20);
+        // Do not mark dirty: formatting is initialization, not a guest save.
+    }
+
+    /// Format only when the current contents are not a valid 3DO NVRAM image.
+    pub fn format_if_uninitialized(&mut self) {
+        if !self.is_initialized() {
+            self.format();
+        }
     }
 
     pub fn save(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -143,43 +248,67 @@ mod tests {
     }
 
     #[test]
-    fn new_is_one_full_image() {
+    fn new_is_formatted_full_image() {
         let nvram = Nvram::new();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
-        assert!(nvram.data.iter().all(|&b| b == 0));
+        assert!(nvram.is_initialized());
         assert!(!nvram.dirty);
+        // DiscLabel magic the OS reads as an NVRAM device descriptor.
+        assert_eq!(nvram.data[0], 1); // record type
+        assert_eq!(&nvram.data[1..6], &[b'Z'; 5]); // sync bytes
+        assert_eq!(nvram.data[6], 2); // linked-mem volume structure
+        assert_eq!(&nvram.data[40..45], b"nvram");
     }
 
     #[test]
-    fn missing_file_loads_as_zeroed_image() {
+    fn missing_file_loads_as_formatted_image() {
         let dir = TempDir::new();
         let path = dir.path().join("absent.nvram");
         let nvram = Nvram::load(&path).unwrap();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
-        assert!(nvram.data.iter().all(|&b| b == 0));
+        assert!(nvram.is_initialized());
+        assert!(!nvram.dirty);
         assert_eq!(nvram.path.as_deref(), Some(path.as_path()));
     }
 
     #[test]
-    fn short_file_is_zero_padded() {
+    fn uninitialized_file_is_formatted() {
         let dir = TempDir::new();
         let path = dir.path().join("short.nvram");
+        // A short/garbage file is not a valid 3DO NVRAM label.
         std::fs::write(&path, [1u8, 2, 3]).unwrap();
         let nvram = Nvram::load(&path).unwrap();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
-        assert_eq!(&nvram.data[..3], &[1, 2, 3]);
-        assert!(nvram.data[3..].iter().all(|&b| b == 0));
+        assert!(nvram.is_initialized());
+        assert!(!nvram.dirty);
     }
 
     #[test]
-    fn oversized_file_is_truncated_to_the_nvram_window() {
+    fn oversized_uninitialized_file_is_truncated_then_formatted() {
         let dir = TempDir::new();
         let path = dir.path().join("huge.nvram");
         let image: Vec<u8> = (0..NVRAM_SIZE + 4096).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &image).unwrap();
         let nvram = Nvram::load(&path).unwrap();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
-        assert_eq!(nvram.data, image[..NVRAM_SIZE]);
+        assert!(nvram.is_initialized());
+    }
+
+    #[test]
+    fn initialized_file_is_preserved() {
+        let dir = TempDir::new();
+        let path = dir.path().join("valid.nvram");
+        let mut original = Nvram::new();
+        // Simulate a saved game byte written by the OS.
+        original.data[500] = 0xAB;
+        std::fs::write(&path, &original.data).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert!(nvram.is_initialized());
+        assert_eq!(nvram.data[500], 0xAB);
+        // Structural fields preserved.
+        assert_eq!(nvram.data[0], 1);
+        assert_eq!(&nvram.data[1..6], &[b'Z'; 5]);
+        assert_eq!(nvram.data[6], 2);
     }
 
     #[test]
