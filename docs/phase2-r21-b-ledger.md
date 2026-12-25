@@ -401,3 +401,190 @@ Run 7/8 — arg/item dumps at failing SWI call:
   failing-return path and nested SWI return values, but not for every internal branch.
 - No product code changed. No BIOS/disc image or real disc name/path copied into repo artifacts.
 - Existing `cargo test -p replay3do-cli` was not re-run in this round (no code change; build only).
+
+## 9. R21-B redeploy: kernel-internal trace during blocked SWI 0x10025 (frame 337 -> 929)
+
+Scope: evidence only (no product fix). Same pinned BIOS + MEDIA-B-D1 (anonymized). Existing trace features only.
+Runs stopped at `0x25a38` (frame 929), which covers the full 0x3fa24-call -> 0x3fa28-error-return window.
+
+### 9.1 (a) Writer PC of item+0x5c = D13D1014 + call chain
+
+`--write-trace 0x1f1bdc-0x1f1bdf` (item `0x1f1b80+0x5c`, frames 0..929):
+
+| Frame | Instr | PC | Addr | Value | Old | Width | Note |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 327 | 4,791,102 | `0x18a80` | `0x1f1bdc` | `0x0` | `0x0` | 4 | allocator clear |
+| 336 | 6,604,958 | `0x14ad8` | `0x1f1bdc` | `0x0` | `0x0` | 4 | zero |
+| 336 | 6,686,633 | `0x2a72c` | `0x1f1bdc` | `0x64` | (byte) | 1 | byte write |
+| 337 | 6,752,902 | `0x1a27c` | `0x1f1bdc` | `0x0001002a` | `0x6475636b` | 4 | init/status |
+| 337 | 6,771,967 | `0x14adc` | `0x1f1bdc` | `0x0` | `0x0001002a` | 4 | clear |
+| 337 | 6,772,800 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,793,518 | `0x39e44` | `0x1f1bdc` | `0x0` | `0x0` | 4 | status copy path (0 value) |
+| 337 | 6,839,917 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,853,569 | `0x14adc` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,854,410 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,873,333 | `0x39e44` | `0x1f1bdc` | `0x0` | `0x0` | 4 | status copy path (0 value) |
+| 337 | 6,876,973 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,889,081 | `0x14adc` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,890,463 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 337 | 6,909,483 | `0x39e44` | `0x1f1bdc` | `0x0` | `0x0` | 4 | status copy path (0 value) |
+| 337 | 6,912,252 | `0x1bb08` | `0x1f1bdc` | `0x0` | `0x0` | 4 | clear |
+| 929 | 130,266,894 | `0x39e44` | `0x1f1bdc` | `0xD13D1014` | `0x0` | 4 | **failing status propagation** |
+
+Direct writer (frame 929): `pc=0x39e44` (`STR r0,[r6,#0x5c]`, `r0=D13D1014`, `r6=0x001f1b80`, `lr=0x39e0c`).
+Call-chain context (instruction trace, pre-exec): `0x14178..0x14198` returned to `0x39e0c`;
+`0x39e0c LDR r0,[r4,#0x5c]!` loaded `D13D1014` from `[0x1f2a00+0x5c]=0x1f2a5c` (`r4` became `0x1f2a5c`);
+`0x39e10..0x39e2c` checked low bits and branched to `0x39e44`, which stored `D13D1014` to `[0x1f1b80+0x5c]`.
+
+Origin of the `D13D1014` value (same frame-929 SWI 0x10025 kernel handling window):
+`0x32440 STR r2,[r1,#0x5c]!` (`r0=0x001fd5f0 item, r1=0x001f2a00, r2=D13D1014, lr=0x32828`) stored
+`D13D1014` to `0x1f2a5c`. Call chain: `0x32818..0x32824 BLNE 0x32384` -> `0x32384` checked item
+`0x001fd5f0` type byte (`[r0,#0x10e] == 0` => `r3=0xffffffff`), took out-of-range default
+(`0x32398 B 0x32440`) and stored `D13D1014` (R19A mechanism). This status was then propagated to
+`0x1f1b80+0x5c` by `0x39e44`, and SWI 0x10025 returned `D13D1014` to `0x3fa28`.
+
+### 9.2 (b) item+0x10e history
+
+`--write-trace 0x1f1c8e-0x1f1c8e` (item `0x1f1b80+0x10e`):
+
+| Frame | Instr | PC | Addr | Value | Old | Width |
+|---:|---:|---:|---:|---:|---:|---:|
+| 336 | 6,686,633 | `0x2a72c` | `0x1f1c8e` | `0x63` | (byte, prior unset) | 1 |
+
+No other writes observed (0..929). The item `0x1f1b80` type byte was set to `0x63` (non-zero) at frame 336.
+
+Important distinction (FACT): the D13D1014 decision was made on a *different* item, `0x001fd5f0`
+(checked at `0x32384`, type byte `[0x001fd5f0+0x10e] == 0` as shown by `r3=0xffffffff` before
+`0x32394/0x32398`), not on `0x1f1b80`.
+
+### 9.3 (c) Deferred-cleanup list contents (anchor 0x1fbc24 / sentinel 0x1fbc3c)
+
+List walk convention (from `0x3d4a0..0x3d52c` disasm): head pointer at `base+0xa8 = 0x1fbc38`,
+sentinel at `base+0xac = 0x1fbc3c`; node next `[r9+0x00]`, item ptr `[r9+0x44]`, flags `[r9+0x48]`;
+dispatch uses item `[r8+0x78]` / `[r8+0x7c]`.
+
+**Frame 332 (at `0x211a8`)** dump `0x1fbc20..0x1fbc7f`:
+
+```
+001fbc20: 00 1f bc 18 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc30: 00 00 00 20 00 03 87 ec 00 1f bc 3c 00 00 00 00
+001fbc40: 00 1f bc 38 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc50: 00 00 00 20 00 03 87 f8 00 1f 36 00 00 00 00 00
+001fbc60: 00 1f 36 00 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc70: 00 00 00 20 00 03 88 00 00 1f bc 7c 00 00 00 00
+```
+
+`[0x1fbc38] = 0x001fbc3c` (sentinel), `[0x1fbc40] = 0x001fbc38` => **empty list**.
+
+**Frame 929 (at `0x25a38`)** dump `0x1fbc20..0x1fbc7f`:
+
+```
+001fbc20: 00 1f bc 18 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc30: 00 00 00 20 00 03 87 ec 00 1f 14 40 00 00 00 00
+001fbc40: 00 1f 14 40 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc50: 00 00 00 20 00 03 87 f8 00 1f 18 a0 00 00 00 00
+001fbc60: 00 1f 36 00 00 00 00 00 00 00 00 00 01 02 00 80
+001fbc70: 00 00 00 20 00 03 88 00 00 1f bc 7c 00 00 00 00
+```
+
+`[0x1fbc38] = 0x001f1440` => first node `0x1f1440`.
+
+Node `0x1f1440` dump (frame 929):
+
+```
+001f1440: 00 1f bc 3c 00 1f bc 38 03 01 00 90 00 00 00 a4
+001f1450: 00 1f 14 64 00 00 00 00 00 00 00 4c 00 00 00 3d
+001f1460: 00 00 00 00 63 64 2d 72 6f 6d 00 00 00 00 00 00
+001f1470: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+001f1480: 00 00 00 00 00 1f 12 e0 00 00 00 42 00 00 08 00
+001f1490: 00 04 e2 00 25 84 f8 55 00 00 00 00 00 00 00 01
+```
+
+- `next = [0x1f1440] = 0x001fbc3c` (sentinel) — single node.
+- `prev = [0x1f1444] = 0x001fbc38`
+- `item = [0x1f1484] = 0x001f12e0`
+- `flags = [0x1f1488] = 0x00000042`
+- name = `"cd-rom"`
+
+Item `0x1f12e0` dispatch fields (frame 929):
+
+```
+001f12e0: 00 1f 11 20 00 1f c5 a0 01 0f 01 10 00 00 01 54
+...
+001f1350: 01 00 00 00 00 03 92 98 00 03 93 a8 00 03 9b e8
+001f1360: 00 03 9d 08 00 03 9d cc 00 00 00 00 00 00 00 00
+```
+
+- `[item+0x78] = [0x1f1358] = 0x000393a8` (cd-rom dispatch)
+- `[item+0x7c] = [0x1f135c] = 0x00039be8`
+
+**Task node (dispatch `0x3db3c`) absence:** confirmed. Only node present is cd-rom (`0x393a8`).
+No `0x3db3c` dispatch observed in list. This matches R16 (R16 also notes `0x3db3c` appears only as
+static literal at `0x3a7a4`).
+
+### 9.4 (d) Who executes 0x33c60 (task context evidence)
+
+`0x33c60` is executed synchronously by the loader task (usr mode), not by a server task after context switch.
+
+Evidence (FACT):
+- `0x33c60` call site: frame 332, `usr`, `cpsr=0x20000010`, `r0=0x1f2548 r1=0x364f0 r9=0x1f1d94 r10=0x377f0 r11=0x37f20 sp=0x37efc lr=0`.
+- `0x343a4` entry / `0x343d4` tail-call: same task frame (`r10=0x377f0 r11=0x37f20 sp=0x37efc lr=0x33c64`, usr).
+- Failing SWI `0x10025` at `0x3fa24` (inside target `0x3f758`): frame 337, `usr`, `r10=0x377f0 r11=0x37ef8 sp=0x37d40 lr=0x3` (same stack family).
+- SWI `0x10025` return at `0x3fa28`: frame 929, same usr stack family (`r10=0x377f0 r11=0x37ef8 sp=0x37d40`), `r0=D13D1014`.
+- `0x3f758` epilogue returns to `0x33c64` (frame 929, `r10=0x377f0 r11=0x37f20 sp=0x37efc`), then `0x33e24 SWI 0x10012` from same task.
+
+Mode/SWI activity during block window 337..929 (from event trace, 88 SWI calls/returns, 21 mode_change events):
+- mode_change events are only `fiq -> svc` (21). No usr<->svc mode_change events recorded.
+- SWI 0x10025 calls in window: `pc=0x3f878` frame 337 -> ret `0x3f87c` value `0x0`; `pc=0x3fa24` frame 337 -> ret `0x3fa28` frame 929 value `0xD13D1014`.
+- Last SWI in window is `0x10012` at `pc=0x33e24` frame 929 (the loader task's ReplyMsg after 0x3fa24 returns), confirming same task resumes and replies.
+- Other SWIs in window are kernel/module service calls observed in SVC/kernel handling (e.g. `0x1000e`, `0x30004`, `0x10007/0x10006` from PCs such as `0x3d810/0x1d11c`); they do not show a server-task execution of 0x33c60.
+
+Conclusion (FACT): the 0x33c60/0x3f758 path is the loader task's synchronous execution; it blocks in kernel on SWI 0x10025 and resumes in the same context at frame 929.
+
+### 9.5 (e) Signal 0x100 delivery attempts to TCB 0x1ff840 during block
+
+`--write-trace 0x1ff870-0x1ff873` (TCB `0x1ff840 + 0x30` pending, frames 0..929):
+
+| Frame | Instr | PC | Addr | Value | Old | Width |
+|---:|---:|---:|---:|---:|---:|---:|
+| 327 | 4,794,631 | `0x18a84` | `0x1ff870` | `0x0` | `0x0` | 4 |
+| 327 | 4,811,617 | `0x14adc` | `0x1ff870` | `0x0` | `0x0` | 4 |
+| 336 | 6,722,742 | `0x22b0c` | `0x1ff870` | `0x24` | `0x0` | 4 |
+| 337 | 6,773,186 | `0x22b0c` | `0x1ff870` | `0xc` | `0x24` | 4 |
+| 337 | 6,854,841 | `0x22b0c` | `0x1ff870` | `0xc` | `0xc` | 4 |
+| 337 | 6,890,956 | `0x22b0c` | `0x1ff870` | `0xc` | `0xc` | 4 |
+| 337 | 6,912,706 | `0x22b0c` | `0x1ff870` | `0xc` | `0xc` | 4 |
+
+No writes after frame 337 instr 6,912,706 (the last is just after the 0x3fa24 SWI call at instr 6,912,044).
+No `0x100` bit is ever set in pending `0x1ff870` during 0..929. No 0x100 delivery attempt observed.
+
+### 9.6 Link to R16 Task-node absence (evidence-limited)
+
+**Connects (FACT):**
+- R16's structural precondition remains present: deferred-cleanup list lacks Task node (`0x3db3c`) and contains only cd-rom (`0x393a8`) at frame 929 (and is empty at frame 332). No `0x100` pending bit is delivered to TCB `0x1ff840` during the 337-929 block.
+
+**Does not connect as the direct cause of this specific return (FACT):**
+- The blocked SWI `0x10025` at `0x3fa24` **returns** at frame 929 with `D13D1014` (it does not hang forever in this window). The `D13D1014` is produced by kernel item-type validation: item `0x001fd5f0` has type byte 0 at check time (`0x32384` default path) => `0x32440` stores `D13D1014` to `0x1f2a5c` => `0x39e44` propagates to `0x1f1bdc` => SWI returns `D13D1014`.
+- This is a different failure mode than R16's "SWI 0x10025 never returns because 0x100 never arrives". The missing Task node / missing 0x100 signal may still be necessary upstream context, but this trace shows the immediate failing decision is the 0x32384 invalid-item-type path on `0x001fd5f0`, not a timeoutless non-return.
+
+**Unresolved:** why `0x001fd5f0` type byte is 0 at this check (upstream). No emulator-side cause proven.
+
+### 9.7 Commands (anonymized disc)
+
+```sh
+# write-trace item+0x5c, item+0x10e, TCB pending during block
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio --break-pc 0x25a38 \
+  --events /tmp/r21b-block-writes.jsonl --event-limit 200000 \
+  --filter breakpoint,swi_call,swi_return,exception,exception_return,mode_change,fiq,timer,memory_write \
+  --write-trace 0x1f1bdc-0x1f1bdf --write-trace 0x1f1c8e-0x1f1c8e --write-trace 0x1ff870-0x1ff873 \
+  --json
+
+# deferred-cleanup list snapshots
+./target/release/replay3do trace ... --break-pc 0x211a8 --dump-addr 0x1fbc20 --dump-len 96 --json
+./target/release/replay3do trace ... --break-pc 0x25a38 --dump-addr 0x1fbc20 --dump-len 96 --json
+./target/release/replay3do trace ... --break-pc 0x25a38 --dump-addr 0x1f1440 --dump-len 96 --json
+./target/release/replay3do trace ... --break-pc 0x25a38 --dump-addr 0x1f12e0 --dump-len 160 --json
+```
