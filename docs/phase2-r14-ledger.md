@@ -44,7 +44,8 @@ in guest progress / completion signalling, not in the allocator.
 - Last loader action: init task created f214 (SWI 0x1002a at `0x40088`).
   Final SWI of the run: f220 SWI 0x10025 at `0x3fa24`
   (args r4=`0x40f00`, r3=`0xeb00074a`) — the module-load request — which
-  NEVER RETURNS (1 of 9 `swi_unmatched`).
+  has no `swi_return` (call id=157 in flags2 trace; the 9 `swi_unmatched`
+  events are unrelated supervisor returns with no open frame).
 - Handler path `0x18468 → 0x1bd1c → 0x19f90 → 0x1bb38 → 0x1bc38 → 0x1dfd4 →
   0x1cf38 → 0x1c8bc..0x1c8e8 → 0x1fd0c → 0x1869c` switches to user at
   `0x284ec` (Operator idle loop) instead of returning; scheduler priority
