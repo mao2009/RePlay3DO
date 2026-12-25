@@ -53,7 +53,8 @@ replay3do mcp --bios panafz10.bin --disc game.cue
 ```
 
 Disc swap policies (`--swap-policy auto-reset|no-reset|manual-reset`) are
-selectable everywhere; `auto-reset` is the default based on Opera's MEDIA-A verification (see `COMPATIBILITY.md`).
+selectable everywhere; `auto-reset` is the default based on Opera's MEDIA-A
+verification (see `COMPATIBILITY.md`).
 
 ## Documentation
 

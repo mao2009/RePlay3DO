@@ -37,7 +37,7 @@ class.
 |---|---|---|---|
 | KI-017 | High | BIOS | The Opera Boot ROM is available locally (not committed). The in-disc 3DO OS now loads and executes; the CLI rejects the 128 KiB Boot ROM and needs a 512 KiB/1 MiB/2 MiB image. |
 | KI-018 | High | Games | No commercial game has been verified to boot. RePlay3DO now loads and starts the in-disc OS from the MEDIA-A disc; game launch is not reached (KI-024, KI-031). |
-| KI-019 | Medium | Disc swap | Auto/no/manual reset policies are implemented and tested at the API level; the MEDIA-A 1->2->3->1 gameplay path has not been reproduced. |
+| KI-019 | Medium | Disc swap | Auto/no/manual reset policies are implemented and tested at the API level; the MEDIA-A-D1->2->3->1 gameplay path has not been reproduced. |
 | KI-020 | Low | DSP clock | The DAC cadence uses a 25 MHz-derived tick constant while the machine feeds 12.5 MHz ARM cycles (~22 kHz effective). The 3DO DSP clock topology is unconfirmed; recorded as an open question, not guessed. |
 
 ## Licensing and tooling

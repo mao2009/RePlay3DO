@@ -38,7 +38,7 @@ record review, and independent review.
 | Opera / opera-libretro (`libretro` and Owner fork) | local `ff40046` worktree | FreeDO modified LGPL with non-commercial notes (see its `LICENSE`): non-commercial use must give full credit; commercial use needs owner approval | Behavioural specification reference (memory map, register offsets, boot observations). No code copied. |
 | Opera Boot (`trapexit/opera-boot`) | 131072-byte ROM, sha256 `6cbd0664...` | GPL-2.0-only | External Boot ROM used only as a local test ROM. Never bundled. |
 | FreeDO / 4DO | as cited by Opera | FreeDO modified LGPL / GPL-2.0 for 4DO parts | Historical reference through Opera's documentation. No local copy used in this round. |
-| 5DO | `/home/loach/opt/5do` | FreeDO modified LGPL (+ GPL-2.0 game database) | Comparison reference only. No code copied. |
+| 5DO | `$HOME/opt/5do` | FreeDO modified LGPL (+ GPL-2.0 game database) | Comparison reference only. No code copied. |
 | 3DO hardware documentation / patents | public | facts are not copyrightable | Hardware facts (memory map, devices). |
 | ARM architecture | public architecture descriptions | - | CPU semantics. No ARM code copied. |
 | libretro API | public ABI documentation | - | Re-declared in Rust; `libretro.h` was not copied into the tree. |
@@ -239,7 +239,7 @@ That says nothing about model training data; the limitation is recorded in
 
 Summary of the FreeDO/Opera `LICENSE`, followed by the verbatim excerpt (the
 LICENSE file lives in the opera-libretro worktree, outside this repository, at
-`/home/loach/src/opera-libretro/LICENSE`; it starts with
+`$HOME/src/opera-libretro/LICENSE`; it starts with
 "Opera / FreeDO licensing"):
 
 * owners may develop closed-source derivative work,
@@ -512,7 +512,7 @@ module declaration plus a `pub use` list; in structure mode a long identifier
 list normalizes to `ID, ID, ...` and matches a similar token run in
 `opera_arm.c`. It is a normalization false positive, not translated logic.
 
-Unavailable references: `/home/loach/opt/5do` (binary distribution, no source),
+Unavailable references: `$HOME/opt/5do` (binary distribution, no source),
 4DO source mirror (not present). Not compared, not assumed independent.
 
 The v2 scan still cannot detect reordered or heavily rewritten logic; low
@@ -588,7 +588,7 @@ only. It is not hardware-confirmed and does not resolve the legal question;
 
 | Project | Local availability | Recorded license information | Comparison |
 |---|---|---|---|
-| 5DO | `/home/loach/opt/5do`, binary bundle v1.27.0 (`c25fab8`) | `LICENSE`: FreeDO modified LGPL with the verbatim FreeDO notice; `THIRD-PARTY-NOTICES.md` and `docs/Licensing.md`: 4DO game database GPL-2.0, Opera inherits the same modified LGPL, donationware non-commercial, no written rights-holder permission and no clean-room replacement | No C# source in the bundle: code **uncompared**, not assumed independent |
+| 5DO | `$HOME/opt/5do`, binary bundle v1.27.0 (`c25fab8`) | `LICENSE`: FreeDO modified LGPL with the verbatim FreeDO notice; `THIRD-PARTY-NOTICES.md` and `docs/Licensing.md`: 4DO game database GPL-2.0, Opera inherits the same modified LGPL, donationware non-commercial, no written rights-holder permission and no clean-room replacement | No C# source in the bundle: code **uncompared**, not assumed independent |
 | 4DO | not present locally (no checkout under `~/src`) | Public source is cited as `github.com/4do/4do`; per 5DO's notices the project is GPL-2.0 with a FreeDO modified-LGPL core. The official text is not verified locally | **Uncompared**, not assumed independent |
 
 ### 16.3 Newly derived vs reference-observed
@@ -604,7 +604,7 @@ only. It is not hardware-confirmed and does not resolve the legal question;
 
 ### 16.4 license-analyzer-rs
 
-`/home/loach/src/license-analyzer-rs` at `1924118` still contains only
+`$HOME/src/license-analyzer-rs` at `1924118` still contains only
 `LICENSE` (MIT) and `.gitignore`. It has no implementation and is **not
 usable**, so it was not used. No Issue was opened and nothing was posted.
 
