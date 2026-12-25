@@ -1,9 +1,9 @@
-# Phase 2 Round 20 Worker B — CR19-02 NVRAM semantics verification + one spec-clear Alpha HW improvement
+# Phase 2 Round 20 Worker B — CR19-02 NVRAM semantics verification + one internal-contract-consistent Alpha HW improvement
 
 Worktree: `/tmp/r19s19/b20-hw`, branch `phase2/r20-b-hw`, base
 `0b2e85166b06b09004343964e395898d3b416c5b` (which already contains the R19B
 NVRAM halfword-write fix `37a46ab`). Scope: CR19-02 NVRAM halfword-semantics
-verification (all seven items) and one spec-clear Alpha HW improvement in the
+verification (all seven items) and one internal-contract-consistent Alpha HW improvement in the
 0x031 NVRAM/diagnostic periphery. No other worktree, PR19, or Worker A file
 was touched. Worker A's likely surface (`machine.rs` SWI/scheduler, CPU SWI,
 `debugger.rs`, `replay3do-trace`) was not modified.
@@ -170,7 +170,7 @@ Evidence:
   and last-slot mirror (`base + 0x1_FFFC`) to ensure wrapping selects the
   intended cell without disturbing neighbors.
 
-## 2. Chosen HW improvement (one spec-clear item)
+## 2. Chosen HW improvement (one internal-contract-consistent item)
 
 **Implemented: 0x031 diagnostic-port sub-word (8/16-bit) read/write access,
 matching the existing word-path contract.**
