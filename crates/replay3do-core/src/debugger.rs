@@ -368,6 +368,8 @@ pub struct Debugger {
     /// Byte budget for retained instruction records.
     pub instruction_byte_limit: usize,
     pub instruction_trace_enabled: bool,
+    /// Instruction records discarded when the ring was full.
+    pub instructions_evicted: u64,
     pub breakpoints: Vec<Breakpoint>,
     pub watchpoints: Vec<Watchpoint>,
     pub value_watches: Vec<ValueWatch>,
@@ -423,6 +425,7 @@ impl Debugger {
             instruction_limit: DEFAULT_INSTRUCTION_LIMIT,
             instruction_byte_limit: DEFAULT_INSTRUCTION_BYTES,
             instruction_trace_enabled: false,
+            instructions_evicted: 0,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
             value_watches: Vec::new(),
@@ -492,6 +495,7 @@ impl Debugger {
         self.instruction_limit = limit.min(MAX_INSTRUCTION_LIMIT).min(byte_cap);
         self.instruction_trace.clear();
         self.instruction_trace.shrink_to_fit();
+        self.instructions_evicted = 0;
         self.instruction_trace_enabled = self.instruction_limit > 0;
     }
 
@@ -1063,6 +1067,7 @@ impl Debugger {
         if self.instruction_trace_enabled && insn_valid {
             if self.instruction_trace.len() == self.instruction_limit {
                 self.instruction_trace.pop_front();
+                self.instructions_evicted += 1;
             }
             self.instruction_trace.push_back(InstructionRecord::new(
                 pc_before,
@@ -2518,8 +2523,44 @@ mod tests {
             debugger.after_step(&mut cpu, &mut bus, 0, 0, &None, i, 0, [0; 16], 0, true);
         }
         assert_eq!(debugger.instruction_trace.len(), 3);
+        assert_eq!(debugger.instructions_evicted, 7);
         debugger.set_instruction_byte_limit(0);
         debugger.start_instruction_trace(100);
+        assert!(!debugger.instruction_trace_enabled);
+    }
+
+    #[test]
+    fn instruction_byte_limit_default_raise_and_cap() {
+        let recsize = std::mem::size_of::<InstructionRecord>().max(1);
+
+        // Default effective limit is derived from the default byte budget.
+        let mut debugger = Debugger::new();
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, DEFAULT_INSTRUCTION_BYTES);
+        assert_eq!(
+            debugger.instruction_limit,
+            DEFAULT_INSTRUCTION_BYTES / recsize
+        );
+        assert!(debugger.instruction_trace_enabled);
+
+        // Raising the byte limit raises the effective limit for the same requested count.
+        let raised = DEFAULT_INSTRUCTION_BYTES + recsize * 16;
+        debugger.set_instruction_byte_limit(raised);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, raised);
+        assert_eq!(debugger.instruction_limit, raised / recsize);
+
+        // Exceeding the maximum byte budget caps the effective limit.
+        debugger.set_instruction_byte_limit(MAX_INSTRUCTION_BYTES + recsize * 128);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, MAX_INSTRUCTION_BYTES);
+        assert_eq!(debugger.instruction_limit, MAX_INSTRUCTION_BYTES / recsize);
+
+        // A zero byte budget disables instruction tracing.
+        debugger.set_instruction_byte_limit(0);
+        debugger.start_instruction_trace(MAX_INSTRUCTION_LIMIT);
+        assert_eq!(debugger.instruction_byte_limit, 0);
+        assert_eq!(debugger.instruction_limit, 0);
         assert!(!debugger.instruction_trace_enabled);
     }
 

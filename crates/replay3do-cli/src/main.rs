@@ -1299,6 +1299,7 @@ fn cmd_trace(args: TraceArgs) -> Result<ExitCode, Failure> {
         "events_dropped": machine.debugger.events_dropped,
         "events_retained": machine.debugger.trace.len(),
         "instructions_retained": machine.debugger.instruction_trace.len(),
+        "instructions_evicted": machine.debugger.instructions_evicted,
         "instructions_limit": machine.debugger.instruction_limit,
         "instruction_byte_limit": machine.debugger.instruction_byte_limit,
         "modules": machine.debugger.modules,
