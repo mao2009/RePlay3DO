@@ -5,7 +5,7 @@ Workers: Lane A/B/C `opencode-go/hy4-flash`, Lane D
 `opencode-go/iceman-contributor-free`; independent reviewer
 `opencode-go/hy4-flash`.
 Billing UNKNOWN. Evaluator/Enforcer improvement DEFERRED_BY_OWNER (O-13-02/03);
-existing gate run at end, policy-integra frozen (round12 mission).
+existing gate run at end, policy frozen (round12 mission).
 
 Base: PR #19 R12 end `f2beebe` (local == remote at start).
 
