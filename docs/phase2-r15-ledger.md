@@ -81,7 +81,7 @@ Base: PR #19 R14 end `4a77dbd` (local == remote at start).
   returns because loader TCB signal 0x100 never arrives; deferred-cleanup
   dispatch diverges upstream (`0x3d508` item selection). Root HW cause
   still UNKNOWN.
-- H4 (CD/DMA/IRQ): REFUTED at descriptor+DONE/FIQ scope (Lane C).
+- H4 (DMA8/INT1 completion path): REFUTED at descriptor+DONE/FIQ scope (Lane C).
 - Free-list defect: REFUTED (R14). Poll-reg claim (Lane A 0x2acdc):
   UNRECONCILED with Lane B's 0x3d508 claim (different aligned pairs);
   both are guest-internal divergences whose emulator-side cause is unproven.
