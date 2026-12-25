@@ -887,7 +887,13 @@ impl DeviceBus {
                     0x580..=0x5BF => self.cdrom.write_command(&[value as u8], &mut self.media),
                     0x5C0..=0x5FF => self.cdrom.write_param(&[value as u8], &mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
-                        self.cdrom.write(off & !3, value, &mut self.media)
+                        // Non-FIFO XBUS device registers are 32-bit words; merge
+                        // the byte into its big-endian lane (same RMW contract as
+                        // other MMIO, see docs/verification.md CR-07).
+                        let shift = (3 - (addr & 3)) * 8;
+                        let old = self.cdrom.read(off & !3, &mut self.media);
+                        let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
+                        self.cdrom.write(off & !3, new, &mut self.media);
                     }
                     _ => {
                         let shift = (3 - (addr & 3)) * 8;
@@ -992,7 +998,13 @@ impl DeviceBus {
                     0x580..=0x5BF => self.cdrom.write_command(&byte, &mut self.media),
                     0x5C0..=0x5FF => self.cdrom.write_param(&byte, &mut self.media),
                     _ if (0x500..0x600).contains(&off) => {
-                        self.cdrom.write(off & !3, value, &mut self.media)
+                        // Non-FIFO XBUS device registers are 32-bit words; merge
+                        // the halfword into its big-endian lane (same RMW contract
+                        // as other MMIO, see docs/verification.md CR-07).
+                        let shift = if addr & 2 == 0 { 16 } else { 0 };
+                        let old = self.cdrom.read(off & !3, &mut self.media);
+                        let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
+                        self.cdrom.write(off & !3, new, &mut self.media);
                     }
                     _ => {
                         let shift = if addr & 2 == 0 { 16 } else { 0 };
@@ -1194,6 +1206,47 @@ mod tests {
         // A read below DIAG_BASE but outside the NVRAM window remains unmapped.
         assert_eq!(b.read8(0x0310_0000), 0xFF);
         assert_eq!(b.read16(0x0310_0000), 0xFFFF);
+    }
+
+    #[test]
+    fn xbus_non_fifo_cdrom_register_subword_writes_use_big_endian_rmw() {
+        let mut b = bus();
+
+        // XBUS select (0x500) is a plain 32-bit latch: sub-word writes must
+        // merge into the addressed lane, not replace the whole word.
+        let select = CLIO_BASE + 0x500;
+        b.write32(select, 0x1234_5678);
+        assert_eq!(b.read32(select), 0x1234_5678);
+        b.write8(select, 0xAA);
+        assert_eq!(
+            b.read32(select),
+            0xAA34_5678,
+            "byte write must merge into the addressed big-endian lane"
+        );
+        b.write8(select + 3, 0x11);
+        assert_eq!(b.read32(select), 0xAA34_5611);
+        b.write16(select, 0xBEEF);
+        assert_eq!(b.read32(select), 0xBEEF_5611);
+        b.write16(select + 2, 0x3344);
+        assert_eq!(b.read32(select), 0xBEEF_3344);
+
+        // XBUS poll (0x540) has write side effects (reset bit 3, power-on
+        // bit 7). A sub-word write must be merged into the word lane so a
+        // non-low-byte write cannot be misread as a raw poll value.
+        let poll = CLIO_BASE + 0x540;
+        b.write32(select, 0); // drive device selected
+        b.write32(poll, 0x03); // enable status+data, no reset/power-on bit
+        let before = b.read32(poll);
+        assert_eq!(before & 0x0F, 0x03);
+        // Writing 0x08 to the MSB lane would wrongly trigger POLL_RESET if the
+        // raw byte were passed as the poll value (pre-fix bug).
+        b.write8(poll, 0x08);
+        let after = b.read32(poll);
+        assert_eq!(
+            after & 0x0F,
+            0x03,
+            "high-byte poll write must not be interpreted as a raw poll value"
+        );
     }
 
     #[test]
