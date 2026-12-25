@@ -24,8 +24,9 @@ rewritten.
 
 CLI (v2)
 --------
-No arguments keeps the historical repository audit: ``crates/**/*.rs`` against
-``$HOME/src/opera-libretro/libopera``.  The JSON schema of the default
+The reference checkout is supplied at runtime via ``OPERA_REFERENCE_DIR`` or
+``--reference``; the default target is ``crates/**/*.rs``. Without a reference
+the script exits 1 with a hint.  The JSON schema of the default
 ``docs/code-similarity.json`` output changed in v2: it is now an object with
 reproducibility metadata instead of a bare list of rows.
 
