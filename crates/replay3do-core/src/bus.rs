@@ -941,6 +941,11 @@ impl DeviceBus {
             self.ram[a..a + 2].copy_from_slice(&(value as u16).to_be_bytes());
             return;
         }
+        if let Some(i) = Self::nvram_index(addr) {
+            self.stats.nvram_accesses += 1;
+            self.nvram.write(i, value as u8);
+            return;
+        }
         match addr >> 20 {
             0x032 => self.input.write(addr - SPORT_BASE, value),
             0x033 => {
@@ -1079,6 +1084,32 @@ mod tests {
         assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3344);
         b.write16(MADAM_BASE + 0x00A, 0x3BCC);
         assert_eq!(b.read32(MADAM_BASE + 0x008), 0x11AA_3BCC);
+    }
+
+    #[test]
+    fn nvram_halfword_writes_reach_the_same_cells_as_other_widths() {
+        let mut b = bus();
+        // The NVRAM window is word-addressed: all four byte offsets of a word
+        // select the same 32 KiB cell, and the image repeats in the window
+        // (the same cell is reachable at +0x2_0000).
+        let base = NVRAM_BASE + 0x10;
+        let cell = 4;
+        b.write16(base, 0x12AB);
+        assert_eq!(b.nvram.read(cell), 0xAB, "halfword write must reach NVRAM");
+        assert!(b.nvram.dirty, "halfword write must mark NVRAM dirty");
+        assert_eq!(b.read8(base), 0xAB);
+        assert_eq!(b.read16(base), 0xAB);
+        assert_eq!(b.read32(base), 0xAB);
+        assert_eq!(b.read8(base + 0x2_0000), 0xAB, "mirror must see the write");
+        // Other access widths write the same cell.
+        b.write8(base + 2, 0x34);
+        assert_eq!(b.read16(base), 0x34);
+        b.write32(base + 1, 0x0056);
+        assert_eq!(b.read16(base), 0x56);
+        assert_eq!(b.stats.nvram_accesses, 9);
+        // The diagnostic port above the NVRAM window is unaffected.
+        b.write16(DIAG_BASE, 0x9999);
+        assert_eq!(b.read16(base), 0x56);
     }
 
     #[test]
