@@ -1011,6 +1011,16 @@ mod tests {
     }
 
     #[test]
+    fn oversized_pbus_fifo_is_rejected() {
+        // CR-R6-01 (review R7-02): the v9 FIFO remainder is bounded;
+        // a crafted oversized remainder must be rejected on decode.
+        let mut state = sample_state();
+        state.pbus_fifo = Some(vec![0u8; 65]);
+        let err = SaveState::decode(&state.encode()).unwrap_err();
+        assert!(matches!(err, StateError::Corrupt(_)), "{err}");
+    }
+
+    #[test]
     fn payload_version_must_match_the_header() {
         let mut state = sample_state();
         assert_eq!(state.version, STATE_VERSION);

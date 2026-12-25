@@ -87,8 +87,11 @@ full FIFO (`[0x91,0x00,0xFF,0xFF]`) instead of the remainder
   back to `refresh_pbus()` for migrated states (`None`).
 - v6/v7/v8 decode unchanged through explicit legacy structs
   (`SaveStateV8` added); v8 migrates with `pbus_fifo: None`.
-- Verified with a **genuine v8 state produced by the R6-end binary**
-  (`001100a` worktree): the new build loads it and re-saves as v9.
+- Manual local verification (not an in-repo fixture; review R7-03): a
+  genuine v8 state produced by the R6-end binary (`001100a` worktree,
+  CLI `run --save-state`, no disc) loads in the new build and re-saves
+  as v9. The automated in-repo evidence remains the synthetic-layout
+  `version_eight_state_decodes_without_fifo_remainder` test.
   Frame-boundary behaviour is unchanged (the FIFO is refilled every
   frame; the preserved remainder only matters for mid-frame saves).
 
@@ -130,8 +133,14 @@ full FIFO (`[0x91,0x00,0xFF,0xFF]`) instead of the remainder
 
 ## Independent review
 
-TODO at commit time: W6 verdict is recorded in the PR thread / follow-up
-commit. This ledger does not claim review completion.
+Completed at `cd3f68a` by a separate read-only reviewer session
+(`opencode-go/iceman-contributor-free`): **APPROVE_WITH_FOLLOWUPS**,
+0 MERGE_BLOCKER, 3 P2 findings (R7-01 stale savestate doc, R7-02 missing
+oversized-FIFO negative test, R7-03 manual-vs-automated evidence wording),
+all addressed in the follow-up commit. Limitation recorded: the reviewer
+environment had no shell/git, so it reviewed full file contents at HEAD
+plus the working-tree diff check rather than executing the literal
+`001100a..cd3f68a` git diff; the range diff is available on the PR.
 
 ## Verdict
 

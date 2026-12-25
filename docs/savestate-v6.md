@@ -1,7 +1,14 @@
 # SaveState v6 contract
 
 > **Addenda:** v7 added DMA8 idle-sentinel migration; v8 adds explicit
-> controller connection state. `STATE_VERSION` is now 8. v6/v7 payloads did
+> controller connection state; v9 records the unconsumed player-bus FIFO
+> remainder (`pbus_fifo: Option<Vec<u8>>`, CR-R6-01) so a mid-frame save
+> taken between DMA8 transfers restores the exact consumption position
+> instead of replaying already-consumed bytes. Migrated v6/v7/v8 states
+> carry `pbus_fifo: None` and rebuild the FIFO from the pad state on
+> restore (pre-v9 behaviour); frame-boundary saves are unaffected
+> because the FIFO is refilled every frame. `STATE_VERSION` is now 9.
+> v6/v7 payloads did
 > not persist whether a port was connected: migration keeps
 > port 0 connected and infers port 1 connected only when its saved button mask
 > is nonzero. A legacy connected port 1 with all buttons released is ambiguous
