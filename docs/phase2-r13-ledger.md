@@ -45,10 +45,14 @@ Two R12 premises were wrong and are corrected by this round's evidence:
 ## Lane B (CR-R12-03): CD/DMA/RAM comparison
 
 - CD commands, LBAs, DMA destinations and sizes for LBA306–309 are IDENTICAL
-  ours vs ref (306→0x36500 len 0x800/0x7fc quirk, 307→0x41700, 308→0x41f00,
-  309→0x42700; same packet bytes). Control LBA303 matches 512/512 words.
+  ours vs ref at descriptor level (306→0x36500 len 0x800/0x7fc quirk,
+  307→0x41700, 308→0x41f00, 309→0x42700; same packet bytes and observed
+  leading words; full-sector payload identity for 306–309 is unverified).
+  Control LBA303 matches 512/512 words.
 - Order differs: ref stages all four at f89, then builds relocated image at
-  `0x40f00` and executes entry `0x42c30` ~f90–91 (registration f91). Ours
+  `0x40f00`; the directly observed registration site is `0x41318` (SWI
+  0x10000, f91), while entry-at-`0x42c30` (base+0x1d30) is an inference
+  from the AIF offset, not directly observed in ref traces this round. Ours
   reads them f220–221, CPU-copies sector 306 verbatim (unpatched) to
   `0x40f00` (loop at `0x14898`, f220), never executes `0x42c30` by f230.
 - Final-base content: ours vs ref diverges at +0x00/+0x04/+0x10/+0x28 (patch
@@ -111,8 +115,8 @@ policy, frozen) run at final HEAD: see report.
 
 ## Verdict
 
-PARTIAL_CHECKPOINT: CD/DMA layer exonerated for this load (identical
-transfers); failure localized to guest loader execution — free-list/heap
+PARTIAL_CHECKPOINT: CD/DMA descriptors exonerated for this load (identical descriptors and
+observed leading words; full payloads unverified); failure localized to guest loader execution — free-list/heap
 layout already diverges at allocation time, and ours never performs the
 relocation+entry dispatch sequence. First causal divergence still NOT
 claimed (loader inputs on ref side lack register capture). Next: paired
