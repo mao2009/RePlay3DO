@@ -191,7 +191,7 @@ not in the emulator: the machine only reports architectural events.
 
 Environment: oss-3do-bios pinned build (commit `72caebf`, sha256
 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc`) and
-Psychic Detective Disc 1. Neither the BIOS nor the disc image is stored in
+MEDIA-A-D1. Neither the BIOS nor the disc image is stored in
 this repository, and no trace or memory dump is committed (traces contain
 BIOS instruction words and RAM contents).
 

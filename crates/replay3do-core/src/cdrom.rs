@@ -2136,7 +2136,7 @@ mod tests {
     #[test]
     fn absolute_msf_matches_the_confirmed_disc_geometry() {
         // TOC lead-outs measured from the reference disc_data in its runtime
-        // save states (Psychic Detective discs 1-3, leadout LBA): the disc
+        // save states (MEDIA-A discs 1-3, leadout LBA): the disc
         // info MSF is the absolute address, so these are the exact bytes the
         // drive returns for those discs.
         assert_eq!(lba_to_msf(320302), [0x47, 0x0C, 0x34]);

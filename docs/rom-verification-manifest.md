@@ -23,7 +23,7 @@ measured locally and deliberately not published.
 | Executable SHA-256 | `156cc0e4d4dfa9d85c805ffada443e21380df9b7f3fadcef11d328184a3f16cd` |
 | libretro core SHA-256 | not built in this round |
 | BIOS | oss-3do-bios pinned build, commit `72caebf`, SHA-256 `22a16ce73206568b008cdfdd826147fdd6c6f9f9189d9cfada27b5724b1cd7dc` |
-| Media | Psychic Detective Disc 1 (Owner-owned; SHA-256 measured locally, not published) |
+| Media | MEDIA-A-D1 (Owner-owned; SHA-256 measured locally, not published) |
 | Command | `replay3do trace --bios <oss> --disc <disc1.cue> --frames 700 --filter swi_call,swi_return,swi_unmatched,module_load,module_entry,module_entry_executed --events /tmp/swi.jsonl --json` |
 | Trace configuration | instruction and event rings bounded; CD device events enabled |
 | Trace SHA-256 | not committed (contains BIOS code and RAM contents) |

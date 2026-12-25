@@ -38,5 +38,5 @@ No forced register or error-code change was made.
 ## Other checks
 
 - `origin/main` still has no common ancestor with the development history.
-- No new game title-screen claim: Psychic Detective still stops before
+- No new game title-screen claim: MEDIA-A still stops before
   Operamath initialization.

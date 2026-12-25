@@ -36,7 +36,7 @@ Portfolio strings and `CD001`). No game boot is claimed.
 |---|---|---|
 | Real 3DO BIOS boot | `BLOCKED_ENVIRONMENT` | No BIOS image available in this environment |
 | BIOS video output | `BLOCKED_ENVIRONMENT` | No BIOS |
-| Game boot (Psychic Detective, D no Shokutaku) | `BLOCKED_ENVIRONMENT` | No BIOS, and CD-ROM emulation is partial |
+| Game boot (MEDIA-A, MEDIA-B) | `BLOCKED_ENVIRONMENT` | No BIOS, and CD-ROM emulation is partial |
 | Full disc 1->2->3->1 swap gameplay | `BLOCKED_ENVIRONMENT` | Needs BIOS + a long play session |
 | RetroArch runtime | `BLOCKED_ENVIRONMENT` | RetroArch fails to start (`libjack.so.0` missing) |
 | GUI runtime | `BLOCKED_ENVIRONMENT` | No display server |
@@ -61,7 +61,7 @@ The API supports `auto-reset`, `no-reset` and `manual-reset`; reinserting the
 same disc never resets.
 
 The default is `auto-reset`, based on the existing Opera verification of
-Psychic Detective:
+MEDIA-A:
 
 * Disc 1->2, 2->3 and 3->1 succeeded with an automatic reset,
 * progress continued from NVRAM after the reset,

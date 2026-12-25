@@ -24,8 +24,9 @@ rewritten.
 
 CLI (v2)
 --------
-No arguments keeps the historical repository audit: ``crates/**/*.rs`` against
-``/home/loach/src/opera-libretro/libopera``.  The JSON schema of the default
+The reference checkout is supplied at runtime via ``OPERA_REFERENCE_DIR`` or
+``--reference``; the default target is ``crates/**/*.rs``. Without a reference
+the script exits 1 with a hint.  The JSON schema of the default
 ``docs/code-similarity.json`` output changed in v2: it is now an object with
 reproducibility metadata instead of a bare list of rows.
 
@@ -48,6 +49,7 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -55,7 +57,13 @@ import sys
 from typing import NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_REFERENCE = pathlib.Path("/home/loach/src/opera-libretro/libopera")
+# The reference checkout is owner-supplied at runtime; no personal path is
+# hardcoded in the public source.
+DEFAULT_REFERENCE = (
+    pathlib.Path(os.environ["OPERA_REFERENCE_DIR"])
+    if os.environ.get("OPERA_REFERENCE_DIR")
+    else None
+)
 DEFAULT_TARGET = ROOT / "crates"
 DEFAULT_JSON = ROOT / "docs" / "code-similarity.json"
 FIXTURES_DIR = pathlib.Path(__file__).resolve().parent / "similarity-fixtures"
@@ -63,8 +71,8 @@ FIXTURES_DIR = pathlib.Path(__file__).resolve().parent / "similarity-fixtures"
 # Reference locations that are checked for the audit metadata but cannot be
 # used for matching.  They are reported under ``unavailable_references``.
 KNOWN_REFERENCE_LOCATIONS = (
-    (pathlib.Path("/home/loach/opt/5do"), "binary distribution; no source code available"),
-    (pathlib.Path("/home/loach/src/4do"), "4DO source mirror not present"),
+    (pathlib.Path("$HOME/opt/5do"), "binary distribution; no source code available"),
+    (pathlib.Path("$HOME/src/4do"), "4DO source mirror not present"),
 )
 
 LANG_SUFFIX = {
@@ -1239,7 +1247,11 @@ def main(argv: list[str] | None = None) -> int:
         json_out = pathlib.Path(args.json_out) if args.json_out else None
         return run_fixtures(fixtures_dir, settings, json_out)
 
-    reference_paths = [pathlib.Path(p) for p in (args.reference or [DEFAULT_REFERENCE])]
+    reference_args = args.reference or ([DEFAULT_REFERENCE] if DEFAULT_REFERENCE else [])
+    if not reference_args:
+        print("set OPERA_REFERENCE_DIR or pass --reference PATH", file=sys.stderr)
+        return 1
+    reference_paths = [pathlib.Path(p) for p in reference_args]
     target_paths = [pathlib.Path(p) for p in (args.target or [DEFAULT_TARGET])]
     reference_files = collect_files(reference_paths)
     target_files = collect_files(target_paths)

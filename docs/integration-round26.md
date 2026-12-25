@@ -1,7 +1,7 @@
 # Round 26: A/B/C/D integration
 
 Branch: `mao2009/r26-abcd-integration`
-Integration worktree: `/home/loach/orca/workspaces/RePlay3DO/r26-integration`
+Integration worktree: `$HOME/orca/workspaces/RePlay3DO/r26-integration`
 
 ## 1. Starting state (Phase 0)
 
@@ -77,10 +77,10 @@ annotated tests; this paragraph is the correction.
 
 Previous lane results (e.g. 527 PASS) were not reused.
 
-## 5. Real-game boot evidence (Psychic Detective Disc 1)
+## 5. Real-game boot evidence (MEDIA-A-D1)
 
-Environment: oss-3do-bios 1 MiB (`/home/loach/work/bios-artifacts/oss-3do-bios.bin`),
-Psychic Detective (USA) Disc 1, no audio changes.
+Environment: oss-3do-bios 1 MiB (`$HOME/work/bios-artifacts/oss-3do-bios.bin`),
+MEDIA-A-D1, no audio changes.
 
 ### 5.1 5DO 1.27.0 reference
 
@@ -142,19 +142,19 @@ as evidence, not as a fix.
 ## 7. Resume
 
 ```sh
-cd /home/loach/orca/workspaces/RePlay3DO/r26-integration
+cd $HOME/orca/workspaces/RePlay3DO/r26-integration
 cargo test --workspace
 ./target/release/replay3do run \
-  --bios /home/loach/work/bios-artifacts/oss-3do-bios.bin \
-  --disc "/home/loach/rom/3do/Psychic Detective/Psychic Detective (USA) (Disc 1).cue" \
+  --bios $HOME/work/bios-artifacts/oss-3do-bios.bin \
+  --disc "$HOME/rom/3do/MEDIA-A/MEDIA-A-D1.cue" \
   --frames 1000 --json
 ```
 
 5DO reference:
 
 ```sh
-/home/loach/opt/5do/FiveDo.Cli run \
-  "/home/loach/rom/3do/Psychic Detective/Psychic Detective (USA) (Disc 1).cue" \
-  --bios /home/loach/work/bios-artifacts/oss-3do-bios.bin \
+$HOME/opt/5do/FiveDo.Cli run \
+  "$HOME/rom/3do/MEDIA-A/MEDIA-A-D1.cue" \
+  --bios $HOME/work/bios-artifacts/oss-3do-bios.bin \
   --frames 250 --kprint /tmp/5do-kprint.txt
 ```

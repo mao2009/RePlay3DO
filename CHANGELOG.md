@@ -275,7 +275,7 @@ emulator.
 * Restored ZMD media selection before replacing machine state; sandbox tests
   for symlink escapes.
 * CD-ROM MODE SENSE(6).
-* Established with the reference emulator that the OS on the Psychic Detective
+* Established with the reference emulator that the OS on the MEDIA-A
   disc loads by frame 600 in Opera; RePlay3DO does not reach it yet.
 
 ### Round 4 (boot differential and license audit)

@@ -42,7 +42,7 @@ replay3do mcp --bios panafz10.bin --disc game.cue
 BIOS・ROM・ゲームデータは同梱していません。各自で用意してください。
 
 ディスク交換ポリシーは `--swap-policy auto-reset|no-reset|manual-reset` で
-選択できます。既定値 `auto-reset` は Opera による Psychic Detective 検証結果
+選択できます。既定値 `auto-reset` は Opera による MEDIA-A 検証結果
 （交換後に自動リセットし NVRAM から継続）を根拠にしています。全タイトルで
 正しいとは断定していません。詳細は `COMPATIBILITY.md` を参照してください。
 

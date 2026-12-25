@@ -38,7 +38,7 @@ record review, and independent review.
 | Opera / opera-libretro (`libretro` and Owner fork) | local `ff40046` worktree | FreeDO modified LGPL with non-commercial notes (see its `LICENSE`): non-commercial use must give full credit; commercial use needs owner approval | Behavioural specification reference (memory map, register offsets, boot observations). No code copied. |
 | Opera Boot (`trapexit/opera-boot`) | 131072-byte ROM, sha256 `6cbd0664...` | GPL-2.0-only | External Boot ROM used only as a local test ROM. Never bundled. |
 | FreeDO / 4DO | as cited by Opera | FreeDO modified LGPL / GPL-2.0 for 4DO parts | Historical reference through Opera's documentation. No local copy used in this round. |
-| 5DO | `/home/loach/opt/5do` | FreeDO modified LGPL (+ GPL-2.0 game database) | Comparison reference only. No code copied. |
+| 5DO | `$HOME/opt/5do` | FreeDO modified LGPL (+ GPL-2.0 game database) | Comparison reference only. No code copied. |
 | 3DO hardware documentation / patents | public | facts are not copyrightable | Hardware facts (memory map, devices). |
 | ARM architecture | public architecture descriptions | - | CPU semantics. No ARM code copied. |
 | libretro API | public ABI documentation | - | Re-declared in Rust; `libretro.h` was not copied into the tree. |
@@ -51,7 +51,7 @@ record review, and independent review.
 |---|---|---|
 | All `crates/**/*.rs` | authored in this project (AI-assisted, supervised), no vendored code | `MIT_COMPATIBLE` (code) / `PROVENANCE_REVIEW_REQUIRED` (legal) |
 | Hardware constants, register offsets, memory map | public 3DO documentation, cross-checked by observing Opera | `MIT_COMPATIBLE` (facts); `NOTICE_REQUIRED` for the Opera/FreeDO credit |
-| Boot/disc-swap evidence (Psychic Detective, NVRAM) | Opera verification artifacts under `~/opera-verify` | `NOTICE_REQUIRED` |
+| Boot/disc-swap evidence (MEDIA-A, NVRAM) | Opera verification artifacts under `~/opera-verify` | `NOTICE_REQUIRED` |
 | `Cargo.lock` dependencies | crates.io | `NOTICE_REQUIRED` (kept under their own licenses) |
 | Opera Boot ROM | external `/tmp` file | `NOT_APPLICABLE` to the distributed code |
 | BIOS / game / NVRAM / save-state data | user supplied, never committed | `NOT_APPLICABLE` |
@@ -239,7 +239,7 @@ That says nothing about model training data; the limitation is recorded in
 
 Summary of the FreeDO/Opera `LICENSE`, followed by the verbatim excerpt (the
 LICENSE file lives in the opera-libretro worktree, outside this repository, at
-`/home/loach/src/opera-libretro/LICENSE`; it starts with
+`$HOME/src/opera-libretro/LICENSE`; it starts with
 "Opera / FreeDO licensing"):
 
 * owners may develop closed-source derivative work,
@@ -512,7 +512,7 @@ module declaration plus a `pub use` list; in structure mode a long identifier
 list normalizes to `ID, ID, ...` and matches a similar token run in
 `opera_arm.c`. It is a normalization false positive, not translated logic.
 
-Unavailable references: `/home/loach/opt/5do` (binary distribution, no source),
+Unavailable references: `$HOME/opt/5do` (binary distribution, no source),
 4DO source mirror (not present). Not compared, not assumed independent.
 
 The v2 scan still cannot detect reordered or heavily rewritten logic; low
@@ -588,7 +588,7 @@ only. It is not hardware-confirmed and does not resolve the legal question;
 
 | Project | Local availability | Recorded license information | Comparison |
 |---|---|---|---|
-| 5DO | `/home/loach/opt/5do`, binary bundle v1.27.0 (`c25fab8`) | `LICENSE`: FreeDO modified LGPL with the verbatim FreeDO notice; `THIRD-PARTY-NOTICES.md` and `docs/Licensing.md`: 4DO game database GPL-2.0, Opera inherits the same modified LGPL, donationware non-commercial, no written rights-holder permission and no clean-room replacement | No C# source in the bundle: code **uncompared**, not assumed independent |
+| 5DO | `$HOME/opt/5do`, binary bundle v1.27.0 (`c25fab8`) | `LICENSE`: FreeDO modified LGPL with the verbatim FreeDO notice; `THIRD-PARTY-NOTICES.md` and `docs/Licensing.md`: 4DO game database GPL-2.0, Opera inherits the same modified LGPL, donationware non-commercial, no written rights-holder permission and no clean-room replacement | No C# source in the bundle: code **uncompared**, not assumed independent |
 | 4DO | not present locally (no checkout under `~/src`) | Public source is cited as `github.com/4do/4do`; per 5DO's notices the project is GPL-2.0 with a FreeDO modified-LGPL core. The official text is not verified locally | **Uncompared**, not assumed independent |
 
 ### 16.3 Newly derived vs reference-observed
@@ -604,7 +604,7 @@ only. It is not hardware-confirmed and does not resolve the legal question;
 
 ### 16.4 license-analyzer-rs
 
-`/home/loach/src/license-analyzer-rs` at `1924118` still contains only
+`$HOME/src/license-analyzer-rs` at `1924118` still contains only
 `LICENSE` (MIT) and `.gitignore`. It has no implementation and is **not
 usable**, so it was not used. No Issue was opened and nothing was posted.
 
@@ -826,9 +826,9 @@ not a legal decision.
 |---|---|---|
 | Target file / function | `crates/replay3do-core/src/cdrom.rs`, `Cdrom::execute_packet`, arm `0x8B` | same, arm `0x8C` |
 | Old implementation origin | Fixed byte array captured from observed drive behaviour in round 6; no specification in this repository | same |
-| Suspicion | The payload was a constant `[0,1,1,0x47,0x0C,0x34]`; `0x47:0x0C:0x34` is exactly the absolute MSF of Psychic Detective Disc 1's physical lead-out, so it was disc-specific data, not a drive property | The payload was the constant track-1 TOC entry; it described one disc's geometry |
+| Suspicion | The payload was a constant `[0,1,1,0x47,0x0C,0x34]`; `0x47:0x0C:0x34` is exactly the absolute MSF of MEDIA-A-D1's physical lead-out, so it was disc-specific data, not a drive property | The payload was the constant track-1 TOC entry; it described one disc's geometry |
 | New specification basis | CD absolute addressing: LBA 0 is the first sector after the two-second (150-frame) lead-in, so absolute frame = LBA + 150. MSF is that absolute frame count in binary (not BCD). The drive's `disc_data` holds `msf_total` = lead-out in absolute MSF, `msf_current` = current sector in absolute MSF, and the first/last track numbers | The same `disc_data` holds the TOC entry array; entry 1 is `res0, CDCTL, track, res1, MSF, res2`, with `CDCTL = 0x14` for a data track (ADR 1 plus the data-track bit) and the track start in absolute MSF |
-| Evidence | Runtime save states written by the reference core (`~/opera-verify/**/*.state`, measured in this round): Psychic Detective Disc 1 `msf_total = 71:12:52` -> lead-out LBA 320302; Disc 2 `68:22:02` -> 307502; Disc 3 `70:38:42` -> 317742; another disc `59:15:65` -> 266540. In every state `msf_current = current_sector + 150`, which fixes the absolute-MSF convention. Disc 1's `0x8B` value is exactly the old constant, which confirms the old constant's meaning | The track-1 entry in the same states is `[0,0x14,1,0,0,2,0,0]`, i.e. start MSF 00:02:00 = LBA 0 + 150, exactly the old `0x8C` payload |
+| Evidence | Runtime save states written by the reference core (`~/opera-verify/**/*.state`, measured in this round): MEDIA-A-D1 `msf_total = 71:12:52` -> lead-out LBA 320302; Disc 2 `68:22:02` -> 307502; Disc 3 `70:38:42` -> 317742; another disc `59:15:65` -> 266540. In every state `msf_current = current_sector + 150`, which fixes the absolute-MSF convention. Disc 1's `0x8B` value is exactly the old constant, which confirms the old constant's meaning | The track-1 entry in the same states is `[0,0x14,1,0,0,2,0,0]`, i.e. start MSF 00:02:00 = LBA 0 + 150, exactly the old `0x8C` payload |
 | New implementation | `lba_to_msf` (inverse of `msf_to_lba`, saturating at 99:59:74) and the `0x8B` arm built from `MediaManager`'s TOC: `[0x8B, disc_id, first_track, last_track, total MSF, status]` | The `0x8C` arm built from the first TOC entry: `[0x8C, 0, CDCTL, track, 0, start MSF, 0, status]` |
 | Reference material | No external document was needed. CD MSF/LBA addressing and the Q-subchannel control/ADR byte are standard CD conventions (ECMA-130 / MMC); the media TOC is the repository's own `replay3do_media::DiscToc` | same |
 | Specification investigation | This session's agent, from the reference save states (SubQ Savant 1.4 Free, `opencode-go/subq-savant-1.4-free`) | same |
@@ -913,7 +913,7 @@ fact from the reference, not an independent measurement.
 
 ### 16.11.5 Operator folio startup: reproduced, not yet resolved
 
-With oss-3do-bios (`22a16ce7...`) and Psychic Detective Disc 1, RePlay3DO still
+With oss-3do-bios (`22a16ce7...`) and MEDIA-A-D1, RePlay3DO still
 prints `oper: couldn't open 'Operamath' folio, err -784527340` and the same
 for graphics/audio, then `no shell task`. 5DO with the same inputs starts
 operamath, graphics, audio and eventbroker and reaches the shell.
