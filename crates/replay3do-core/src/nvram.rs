@@ -24,7 +24,9 @@ fn write_be_u32(buf: &mut [u8], offset: usize, value: u32) {
 }
 
 fn write_bytes(buf: &mut [u8], offset: usize, bytes: &[u8]) {
-    let Some(dst) = buf.get_mut(offset..) else { return; };
+    let Some(dst) = buf.get_mut(offset..) else {
+        return;
+    };
     let n = bytes.len().min(dst.len());
     dst[..n].copy_from_slice(&bytes[..n]);
 }
