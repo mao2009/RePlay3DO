@@ -1,0 +1,403 @@
+# Phase 2 Round 21 — Lane B ledger (RePlay3DO vtable call tracing 0x33c60->0x343a4)
+
+Model: `iceman-contributor-free` (worker B). Base: `2a61e36d8f2c10d8bfdaf07d036429849b223807`,
+worktree `/tmp/r19s19/b21-boot`, branch `phase2/r21-b-boot`. No other worktree touched.
+
+Scope: evidence prep only (no product fix). Goal: precise RePlay3DO-side input-state snapshot
+for Opera comparison on the failing 0x33c60 -> 0x343a4 vtable dispatch path.
+
+## Inputs and provenance
+
+| Item | Identity |
+|---|---|
+| Pinned BIOS | `oss-3do-bios` (`22a16ce7...`), local path `/home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin` (not copied into repo) |
+| Disc (local reproduction) | MEDIA-B-D1 (owner-managed local pairing; real name/path withheld from repo artifacts; discovered via local r26-run artifact metadata) |
+| RePlay3DO | release `replay3do` built from this worktree (`cargo build -p replay3do-cli --release`) |
+| Kernel/module RAM reference | `$HOME/r20-artifacts/ram-340.bin` (BE, 3 MiB), disassembled with `scripts/arm-disasm.py` |
+
+R20A §1.3-2,4 and R19A §1 were read as context. No 5DO GPR-side capture was run in this round
+(5DO comparison is pending supervisor direction).
+
+## 1. Snapshot table (failing invocation)
+
+All values are FACTS from RePlay3DO trace/dump on the pinned BIOS + MEDIA-B-D1 pairing.
+
+| Field | Value | Evidence |
+|---|---:|---|
+| Call site | `0x33c60` (`BL 0x343a4`) in module code | disasm + breakpoint |
+| Call-site frame / cpu_instr | frame 332 / 5,764,923 | `--break-pc 0x33c60` |
+| Call-site registers | `r0=0x001f2548 r1=0x000364f0 r2=0x0 r3=0x0 r4=0x001f1d50 r5=0x0000004b r6=0x000364f0 r7=0x00034d74 r8=0x00034d74 r9=0x001f1d94 r10=0x000377f0 r11=0x00037f20 r12=0x0 sp=0x00037efc lr=0x00000000 cpsr=0x20000010 usr` | `--break-pc 0x33c60` dump |
+| `r0` origin at call site | `[r9 + #0xc] = [0x001f1da0]` loaded by `0x33c5c LDR r0,[r9,#0xc]`; `r1` came from `r6` (`0x33c58 MOV r1,r6`) | disasm |
+| 0x343a4 entry (same invocation) | frame 332 / 5,764,924, `lr=0x33c64`, `r0=0x001f2548`, `r1=0x000364f0`, `r9=0x001f1d94` | `--break-pc 0x343a4` |
+| `[0x35740]` at 0x33c60 / 0x343a4 entry | `0x00000000` (uninitialized) | dump at break |
+| Vtable ptr global | `0x00035740` (loaded by `0x343d8` literal at `0x34404`) | disasm |
+| Vtable ptr writer | `pc=0x0003443c` (`STR r0,[r4,#0x4]!` in initializer `0x34408`) writes `0x001fbb90` (old `0x00000000`, width 4), frame 332 / instr 5,765,651 | `--write-trace 0x35740-0x35743` event |
+| Vtable ptr init chain | `0x34424 BL 0x344c4` -> SWI `0x10004` (r0=0x104 r1=name "File" r2=1 r3=0) returns 3; `0x3442c SWI 0x10005` (r0=3 r1=0) returns 3; `0x34434 STR r0,[0x3573c]`; `0x34438 BL 0x34a4c` returns `0x001fbb90`; `0x3443c STR r0,[0x35740]` | events + disasm |
+| `[0x35740]` after init (at 0x343d4) | `0x001fbb90` | `--break-pc 0x343d4` dump |
+| 0x343d4 tail-call state | frame 332 / 5,765,658, `pc=0x343d4`, `r0=0x001f2548 r1=0x000364f0 r2=0x001fbb90 r3=0x3 r4=0x001f1d50 r5=0x4b r9=0x001f1d94 r10=0x377f0 r11=0x37f20 sp=0x37efc lr=0x33c64 cpsr=0x60000010 usr` | `--break-pc 0x343d4` |
+| Tail-call target slot | `[r2 + (-0x2c)] = [0x001fbb90 - 0x2c] = [0x001fbb64]` | `0x343d4 LDR pc,[r2,#-0x2c]` |
+| `vtable[-0x2c]` target | `0x0003fc38` (value at `0x1fbb64`) | memory dump at `0x1fbb40` |
+| Target thunk | `0x3fc38: MOV r3,r1; MOV r2,#0; MVN r1,#0; B 0x3f758` (passes orig r0, r1=-1, r2=0, r3=orig r1) | disasm |
+| Real target function | `0x3f758` (large stack frame, file/device IO path) | disasm |
+| Failing nested SWI call | `SWI 0x10025` at `pc=0x3fa24`, frame 337 / instr 6,912,044, `r0=0x00030053 r1=0x00037e90 r2=0x0 r3=0xeb00074a r4=0x00040f00 r5=0x0 r6=0x00002c18 r7=0x00000800 r8=0x00001f00 r9=0x00036500 r10=0x000377f0 r11=0x00037ef8 sp=0x00037d40 lr=0x00000003 cpsr=0x20000010 usr` | `--break-pc 0x3fa24` + SWI event |
+| Failing nested SWI return | `SWI 0x10025` returns `r0=0xD13D1014` at `pc=0x3fa28`, frame 929 / instr 130,268,175 | SWI return event |
+| Failing branch/return path | `0x3fa24 SWI 0x10025` -> `0x3fa28 MOV r5,r0` (r5=D13D1014) -> `0x3fa44 TEQ r5,#0` / `0x3fa48 BNE 0x3fa88` -> `0x3fa88 TEQ r5,#0` / `0x3fa8c BNE 0x3fab4` -> cleanup `0x3facc BL 0x403e8` -> `0x3fadc LDR r0,[sp,#0x174]; 0x3fae0 SWI 0x10003` -> `0x3faec CMP r5,#0; 0x3faf0 BLT 0x3fbb0` -> ... -> `0x3fc10 LDR r0,[sp,#0x17c]; 0x3fc14 SWI 0x30001` -> `0x3fc20-0x3fc34` epilogue returns `r0=r5=D13D1014` to `0x33c64` | instruction trace |
+| Caller-observed failure | `0x33c64 MOVS r5,r0` with `r0=D13D1014` (N set), `0x33c68 BMI 0x33df0` taken; later `0x33e24 SWI 0x10012` replies `r0=0x4b r1=D13D1014` | instruction trace |
+| Earlier nested SWI 0x10025 (same IO req) | call `pc=0x3f878` frame 337 / instr 6,890,255 args `[0x30053,0x37e90,0,0]` -> return `pc=0x3f87c` frame 337 / instr 6,910,764 value `0x0` | SWI events |
+
+## 2. Vtable object / [0x35740] evidence
+
+### 2.1 [0x35740] writes (full observed range)
+
+`--write-trace 0x35740-0x35743` (frame 0..929, stop at 0x25a38):
+
+| Frame | CPU instr | PC | Addr | Value | Old | Width | Note |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 319 | 3,910,718 | `0x03004240` (svc) | `0x35740` | `0x00000000` | `0x00000000` | 1 | zero byte write (unrelated early init) |
+| 327 | 4,850,111 | `0x00035ec8` (usr) | `0x35740` | `0x55555555` | `0x00000000` | 4 | pattern write (allocator/debug pattern; not final ptr) |
+| 329 | 5,239,145 | `0x00035fd4` (usr) | `0x35740` | `0x00000000` | `0x55555555` | 4 | cleared |
+| 332 | 5,765,651 | `0x0003443c` (usr) | `0x35740` | `0x001fbb90` | `0x00000000` | 4 | initializer stores vtable object ptr (failing invocation) |
+
+The failing invocation's 0x343a4 entry saw `0x35740==0`; 0x343d8 called 0x34408, which
+initialized and stored `0x001fbb90`.
+
+### 2.2 Vtable object contents (live dump at frame 929, stop 0x25a38)
+
+Dump `0x1fbb40..0x1fbbbf` (128 bytes):
+
+```
+001fbb40: 00 03 c8 a0 00 03 ad 10 00 03 8d 30 00 03 d1 c0
+001fbb50: 00 03 c9 ac 00 03 c8 58 00 03 fc c0 00 03 fc a4
+001fbb60: 00 03 fc 48 00 03 fc 38 00 03 f6 f0 00 03 f5 04
+001fbb70: 00 03 f4 f0 00 03 f2 e8 00 03 fc 88 00 03 fc 94
+001fbb80: 00 03 ec f4 00 03 f2 64 00 03 ed 70 00 03 ea ac
+001fbb90: 00 02 68 18 00 02 6e 30 01 04 00 90 00 00 01 9c
+001fbba0: 00 1f c7 b1 18 e1 00 10 00 00 00 03 00 00 00 38
+001fbbb0: 00 00 00 00 00 00 00 01 00 0f 0e 03 00 03 8d 54
+```
+
+Key slots (object pointer = `0x1fbb90`):
+
+| Slot | Address | Value | Note |
+|---|---:|---:|---|
+| `vtable[-0x30]` | `0x1fbb60` | `0x0003fc48` | used by `0x343a0` (`LDR pc,[r1,#-0x30]`) |
+| `vtable[-0x2c]` | `0x1fbb64` | `0x0003fc38` | used by `0x343a4` (`LDR pc,[r2,#-0x2c]`) — failing path |
+| `vtable[-0x28]` | `0x1fbb68` | `0x0003f6f0` | adjacent slot |
+| object+0x00 | `0x1fbb90` | `0x00026818` | object header word |
+| object+0x04 | `0x1fbb94` | `0x00026e30` | object header word |
+
+### 2.3 Vtable object write trace (0x1fbb40-0x1fbbff)
+
+`--write-trace 0x1fbb40-0x1fbbff` observed 164 writes total (0 dropped), all at frame 327/331/332:
+- frame 327 `pc=0x18a80/0x18a84`: zero-fill (allocator clear)
+- frame 331 `pc=0x14ad8/0x14adc`: zero-fill
+- frame 331 `pc=0x14898/0x148a0/0x148b4/0x148e8`: vtable function-pointer install
+  including `addr=0x1fbb64 val=0x0003fc38 pc=0x148b4` (the `-0x2c` target slot)
+- frame 331 `pc=0x20634/.../0x201xx/0x141a4/0x141ac/0x38788/0x38790/0x1a0d0/0x1a0d8/0x1a914/0x1a940`: object header/body init
+- frame 332 `pc=0x20c0c`: `addr=0x1fbbb4 val=0x00000001`
+
+No writes to `0x1fbb40-0x1fbbff` after frame 332 were observed before the 0x25a38 stop (frame 929).
+This means the vtable/object was constructed before the failing call and not mutated during the
+failing 0x3f758 execution (FACT for this observed window).
+
+## 3. 0x33c60 / 0x343a4 disassembly (pinned RAM image)
+
+```
+00033c58: e1a01006  MOV     r1, r6
+00033c5c: e599000c  LDR     r0, [r9, #0xc]
+00033c60: eb0001cf  BL      0x343a4
+00033c64: e1b05000  MOVS    r5, r0
+00033c68: 4a000060  BMI     0x33df0
+
+000343a4: e1a0c00d  MOV     r12, sp
+000343a8: e92dd830  STMDB   sp!, {r4-r5, r11-r12, lr, pc}
+000343ac: e24cb004  SUB     r11, r12, #0x4
+000343b0: e15d000a  CMP     sp, r10
+000343b4: bbffcf63  BLLT    0x28148           ; stack check
+000343b8: e1a05000  MOV     r5, r0             ; save arg0
+000343bc: e1a04001  MOV     r4, r1             ; save arg1
+000343c0: eb000004  BL      0x343d8           ; resolve vtable object ptr
+000343c4: e1a02000  MOV     r2, r0             ; r2 = object ptr
+000343c8: e1a01004  MOV     r1, r4             ; restore arg1
+000343cc: e1a00005  MOV     r0, r5             ; restore arg0
+000343d0: e91b6830  LDMDB   r11, {r4-r5, r11, sp, lr}
+000343d4: e512f02c  LDR     pc, [r2, #-0x2c]   ; tail-call vtable[-0x2c]
+
+000343d8: e1a0c00d  MOV     r12, sp
+000343dc: e92dd810  STMDB   sp!, {r4, r11-r12, lr, pc}
+000343e0: e24cb004  SUB     r11, r12, #0x4
+000343e4: e15d000a  CMP     sp, r10
+000343e8: bbffcf56  BLLT    0x28148
+000343ec: e59f4010  LDR     r4, [pc, #0x10]    ; r4 = &0x35740
+000343f0: e5940000  LDR     r0, [r4]            ; r0 = [0x35740]
+000343f4: e3300000  TEQ     r0, #0
+000343f8: 0b000002  BLEQ    0x34408           ; lazy init if NULL
+000343fc: e5940000  LDR     r0, [r4]
+00034400: e91ba810  LDMDB   r11, {r4, r11, sp, pc}
+00034404: 00035740  ; literal (&global vtable ptr)
+```
+
+## 4. Failing target path (why D13D1014)
+
+### 4.1 Target
+
+- `0x343a4` tail-calls `[0x1fbb90 - 0x2c] = [0x1fbb64] = 0x0003fc38`.
+- `0x3fc38` thunks to `0x3f758` with `(r0=arg0=0x1f2548, r1=0xFFFFFFFF, r2=0, r3=arg1=0x364f0)`.
+- `0x3f758` is a large function (stack frame `0x1d8+`, SWIs `0x30000`, `0x10025`, `0x10003`, `0x30001`).
+
+### 4.2 Nested SWI calls (observed)
+
+| SWI | PC | Frame / instr | Args (r0-r3) | Return PC | Frame / instr | Return r0 |
+|---|---:|---:|---|---:|---:|---:|
+| `0x10025` | `0x3f878` | 337 / 6,890,255 | `0x00030053, 0x00037e90, 0x00000000, 0x00000000` | `0x3f87c` | 337 / 6,910,764 | `0x00000000` |
+| `0x10025` | `0x3fa24` | 337 / 6,912,044 | `0x00030053, 0x00037e90, 0x00000000, 0xeb00074a` | `0x3fa28` | 929 / 130,268,175 | `0xD13D1014` |
+
+The failing call is the second `0x10025` (same handle `0x30053`, same IO req pointer `0x37e90`).
+It blocks from frame 337 until frame 929 and returns `D13D1014`.
+
+### 4.3 Failing-branch / return path (instruction trace, pre-exec registers)
+
+At SWI return (frame 929):
+
+```
+0x3fa28: MOV r5, r0        ; r0=D13D1014 -> r5=D13D1014
+0x3fa2c: LDR r0, [sp,#0x15c]
+...
+0x3fa38: LDR r0, [sp,#0x140]
+0x3fa3c: TEQ r0, #0
+0x3fa40: BEQ 0x3fa88       ; (not taken in this trace slice)
+0x3fa44: TEQ r5, #0        ; compares saved SWI result
+0x3fa48: BNE 0x3fa88       ; TAKEN because r5=D13D1014 (non-zero)
+0x3fa88: TEQ r5, #0
+0x3fa8c: BNE 0x3fab4       ; TAKEN (error path)
+0x3fab4..0x3facc: cleanup/log path, BL 0x403e8
+0x3fadc: LDR r0,[sp,#0x174]
+0x3fae0: SWI 0x10003        ; close/cleanup handle
+0x3faec: CMP r5,#0
+0x3faf0: BLT 0x3fbb0       ; TAKEN (negative error)
+...
+0x3fc10: LDR r0,[sp,#0x17c]
+0x3fc14: SWI 0x30001        ; cleanup/yield SWI observed before epilogue
+0x3fc20: LDR r0,[r11,#-0x28]
+0x3fc24: TEQ r0,#0
+0x3fc28: LDRNE r0,[r11,#-0x28]
+0x3fc2c: STRNE r4,[r0]
+0x3fc30: MOV r0,r5          ; return r5 (D13D1014)
+0x3fc34: LDMDB r11,{r4-r9,r11,sp,pc} -> returns to 0x33c64
+```
+
+Caller path after return:
+
+```
+0x33c64: MOVS r5,r0         ; r0=D13D1014, N=1
+0x33c68: BMI 0x33df0        ; TAKEN
+...
+0x33e24: SWI 0x10012        ; ReplyMsg/CompleteMsg with r0=msg 0x4b, r1=D13D1014
+```
+
+Conclusion (FACT): the D13D1014 seen by 0x33c60 is the direct return value of SWI `0x10025` at
+`0x3fa24` inside `0x3f758` (vtable target `-0x2c`), propagated via `r5` to the caller and then
+replied as message status. It is not loaded as a `D13D1014` literal inside `0x3f758`.
+
+## 5. Relevant structs / memory snapshots
+
+### 5.1 IO request at `0x37e90` (SWI 0x10025 arg1, frame 337 at 0x3fa24)
+
+```
+00037e90: 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01
+00037ea0: 00 00 00 00 00 00 00 00 00 04 17 00 00 00 18 00
+00037eb0: 00 1f 1b 80 00 03 00 53 00 1f 1c b0 00 04 00 51
+00037ec0: 00 00 00 00 00 1f 25 48 ff ff ff ff 00 00 00 00
+00037ed0: 00 03 64 f0 00 1f 1d 50 00 00 00 4b 00 03 64 f0
+00037ee0: 00 03 4d 74 00 03 4d 74 00 1f 1d 94 00 03 7f 20
+00037ef0: 00 03 7e fc 00 03 3c 64 00 03 f7 64 00 00 00 1b
+00037f00: 00 00 00 4b 00 20 00 00 00 03 4d 74 00 03 4e 6c
+00037f10: 00 02 6e 30 00 03 7f 38 00 03 7f 24 00 03 41 9c
+00037f20: 00 03 3c 24 00 00 02 00 00 00 00 49 00 03 7f 5c
+00037f30: 00 03 7f 3c 00 02 8c 7c 00 03 41 30 00 00 00 0b
+00037f40: 00 03 4e 6c 00 03 4e 84 00 02 6e 30 00 02 80 10
+00037f50: 00 03 7f 78 00 03 7f 60 00 02 8e 54 00 02 8b c4
+00037f60: 00 02 b9 8c 00 00 00 02 00 01 73 c0 00 02 80 00
+00037f70: 00 03 7f 7c 00 02 81 28 00 02 8d d8 00 00 00 00
+00037f80: 00 00 00 00 00 00 00 00 01 02 00 80 00 00 00 20
+```
+
+Notable fields (FACT by value match): `+0x24=0x001f1b80` (item whose status becomes D13D1014
+during SWI handling), `+0x28=0x00030053` (handle, matches r0), `+0x34=0x001f2548` (arg0 name
+buffer), `+0x40=0x000364f0` (arg1), `+0x44=0x001f1d50`, `+0x48=0x4b`.
+
+### 5.2 Item at `0x1f1b80` (frame 337, at SWI 0x10025 call)
+
+```
+001f1b80: 00 00 00 00 00 1f 13 ac 01 0e 00 b0 00 00 00 8c
+001f1b90: 00 00 00 00 00 00 00 00 00 03 00 53 00 00 00 1a
+001f1ba0: 00 00 00 00 00 1f 1d 08 00 1f 1d 04 00 1f 1c b0
+001f1bb0: 00 00 00 00 01 02 00 00 00 00 00 00 00 00 00 00
+001f1bc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 03 65 00
+001f1bd0: 00 00 08 00 00 00 08 00 00 00 00 01 00 00 00 00
+001f1be0: 00 00 00 00 00 00 00 00 00 00 00 1a 00 00 00 00
+001f1bf0: 00 00 00 00 00 00 00 01 00 00 00 01 00 00 00 01
+```
+
+At SWI call time `+0x5c` (`0x1f1bdc`) is `0x00000001`. During SWI 0x10025 handling (kernel side),
+`0x32384` stores `D13D1014` into `[item+0x5c]` (R19A mechanism; observed by return/load path:
+`0x1ba98 LDR r0,[r4,#0x5c]!` loaded `D13D1014` from `0x1f1bdc` before returning to 0x3fa28).
+
+### 5.3 Arg0 name buffer at `0x1f2548` (frame 337)
+
+```
+001f2548: 24 66 6f 6c 69 6f 73 2f 4f 70 65 72 61 6d 61 74  "$folios/Operamat"
+001f2558: 68 2e 70 72 69 76 66 6f 6c 69 6f 00 00 1f 26 04  "h.privfolio..."
+...
+```
+
+Contains `"$folios/Operamath.privfolio"` (NUL-terminated). This matches the OpenFolio/privserver
+name context from R20A.
+
+### 5.4 Arg1 at `0x364f0` (frame 337)
+
+```
+000364f0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00036500: eb 00 07 4a eb 00 09 6b e1 a0 00 00 eb 00 00 3b
+00036510: ef 00 00 11 00 00 13 90 00 00 12 28 00 00 00 00
+00036520: 00 00 06 60 00 00 00 00 00 00 00 00 40 00 00 00
+```
+
+Arg1 points at module data/code area (`0x36500` is executable ARM code).
+
+## 6. What Opera must provide to compare (same semantic point)
+
+To decide whether RePlay3DO diverges before or inside this vtable/SWI path, Opera/5DO should
+provide for the same pinned BIOS + MEDIA-B-D1 pairing (same semantic invocation, not frame-matched):
+
+1. **Call-site state at `0x33c60` (first failing-or-corresponding invocation)**: r0-r15, CPSR, mode.
+   Key expected compare: `r0` (arg0 ptr), `r1` (arg1 ptr), `r9` context, `lr`.
+2. **0x343a4/0x343d4 dispatch state**: `[0x35740]` value at entry; after init value; resolved
+   target at `[[0x35740]-0x2c]`; r0-r3 at `0x343d4`.
+3. **Vtable object snapshot** around `obj = [0x35740]` (at least `obj-0x50 .. obj+0x40`) and
+   writer PC/value history for `0x35740` and `obj-0x2c`.
+4. **SWI 0x10025 calls inside 0x3f758**: for each call at `0x3f878` and `0x3fa24` capture
+   r0-r3, IO req struct at r1 (`0x100` bytes), and return r0 + return PC/frame-equivalent.
+5. **IO request struct at r1 of failing 0x10025** (our `0x37e90` snapshot above): compare all
+   pointers/IDs, especially `+0x24` item pointer, `+0x28` handle, `+0x34` name ptr, `+0x40` arg1.
+6. **Item status at IO-req `+0x24` (`0x1f1b80` in ours)** before SWI, and whether kernel stores
+   `D13D1014` to `item+0x5c` during SWI handling (R19A 0x32384 path) or returns success.
+7. **Return-path decision**: whether 0x3fa28 receives `D13D1014` or `0`; if `D13D1014`, the
+   kernel-side reason/code path (same 0x32384 invalid-item-type check or different).
+
+Minimum discriminator: if Opera's SWI 0x10025 at the equivalent 0x3fa24 call returns `0`, the
+divergence is inside SWI 0x10025 kernel handling / item state, not in 0x343a4 dispatch. If Opera
+returns `D13D1014` too but later recovers, divergence is downstream.
+
+## 7. Exact commands (anonymized disc)
+
+Build (worktree):
+
+```sh
+cargo build -p replay3do-cli --release
+```
+
+Run 1 — failing return context + 0x35740 write trace + vtable dump:
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x25a38 \
+  --instructions /tmp/r21b-run1.inst.txt --instruction-limit 500000 --instruction-byte-limit 268435456 \
+  --events /tmp/r21b-run1.events.jsonl --event-limit 200000 \
+  --filter breakpoint,swi_call,swi_return,exception,exception_return,mode_change,fiq,timer,memory_write \
+  --write-trace 0x35740-0x35743 \
+  --dump-addr 0x35740 --dump-len 64 \
+  --json
+```
+
+Run 2 — vtable object dump at failure stop:
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x25a38 \
+  --dump-addr 0x1fbb40 --dump-len 128 \
+  --json
+```
+
+Run 3 — 0x33c60 call-site state + 0x35740 pre-init:
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x33c60 \
+  --dump-addr 0x35740 --dump-len 16 \
+  --events /tmp/r21b-run3.events.jsonl --event-limit 200000 \
+  --filter breakpoint,swi_call,swi_return,exception,exception_return,mode_change,fiq,timer,memory_write \
+  --write-trace 0x35740-0x35743 \
+  --json
+```
+
+Run 4 — 0x343d4 tail-call state (resolved vtable ptr / target args):
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x343d4 \
+  --dump-addr 0x35740 --dump-len 16 \
+  --json
+```
+
+Run 5 — vtable-object write trace:
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x25a38 \
+  --events /tmp/r21b-vtable-writes.jsonl --event-limit 200000 \
+  --filter breakpoint,swi_call,swi_return,exception,exception_return,mode_change,fiq,timer,memory_write \
+  --write-trace 0x1fbb40-0x1fbbff \
+  --json
+```
+
+Run 6 — failing SWI 0x10025 call-site state + IO req dump:
+
+```sh
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 1000 --no-audio \
+  --break-pc 0x3fa24 \
+  --dump-addr 0x37e90 --dump-len 256 \
+  --instructions /tmp/r21b-run-fa24.inst.txt --instruction-limit 20000 --instruction-byte-limit 268435456 \
+  --json
+```
+
+Run 7/8 — arg/item dumps at failing SWI call:
+
+```sh
+# dump 0x1f1b80 (item referenced by IO req +0x24)
+./target/release/replay3do trace ... --break-pc 0x3fa24 --dump-addr 0x1f1b80 --dump-len 128 --json
+# dump 0x1f2548 (arg0 name buffer)
+./target/release/replay3do trace ... --break-pc 0x3fa24 --dump-addr 0x1f2548 --dump-len 128 --json
+# dump 0x364f0 (arg1)
+./target/release/replay3do trace ... --break-pc 0x3fa24 --dump-addr 0x364f0 --dump-len 64 --json
+```
+
+## 8. Limitations / residual risks
+
+- No 5DO/Opera-side GPR/memory capture for this same invocation in this round; comparison is
+  blocked on supervisor-provided Opera evidence (see §6).
+- This round does not prove the emulator-side root cause of SWI 0x10025 returning `D13D1014`.
+  It localizes the RePlay3DO-side propagation path only.
+- The 0x3f758 full control/data flow was not exhaustively traced (function is large and the
+  500k-instruction tail did not include its entry). The evidence is sufficient for the
+  failing-return path and nested SWI return values, but not for every internal branch.
+- No product code changed. No BIOS/disc image or real disc name/path copied into repo artifacts.
+- Existing `cargo test -p replay3do-cli` was not re-run in this round (no code change; build only).
