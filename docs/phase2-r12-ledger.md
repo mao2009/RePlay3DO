@@ -14,8 +14,10 @@ Gate base = `725b3c9`; full range from `0e46cc9` is CI/review scope.
 ## R11 experiment preservation (CR-R11-06)
 
 Verified present at round start: `/tmp/r11-exp-sin` (arm.rs +112/-5),
-`/tmp/r11-laneA-results.txt`. Preserved as branch `exp/r11-sin` @
-`1fb88b9d2db2f6d1925322dd8ce201712ecfca46` (committed + pushed, NOT merged);
+`/tmp/r11-laneA-results.txt`. Preserved as branch `exp/r11-sin` (round-start preservation commit
+`1fb88b9d2db2f6d1925322dd8ce201712ecfca46`; current branch head
+`a6cf5742ee188ec5e2cdbeacdcd0bc9ab9082c5b` after Lane B timing tests/variants,
+committed + pushed, NOT merged);
 patch sha256 `67ff89920121699abd84dd624c60b67425c07dd8c2b7fb072e8edf29578794f9`,
 results sha256 `ea7ad0ef393838a38edebfcfba412093ee5868f50adfc7a95ed81007b2534a29`.
 Lane B built on this branch in the same worktree (uncommitted on top).
@@ -63,7 +65,7 @@ traced: AIF header parse / load-complete signal).
 
 ## Lane B (CR-R11-01/02/03/06/12/18/19/20): timing refinement experiments
 
-In exp worktree on top of `exp/r11-sin` (uncommitted):
+In exp worktree on branch `exp/r11-sin`:
 - Timing unit tests added (57 cpu tests pass): ALU=1, reg-shift=2, LDR=6,
   STR=8, LDM n=3=8, STM n=3=10, B/SWI=6, MUL bounds, cond-fail=1, PC-write=6 (N=4 table).
 - Variants at 400f (cycles/instr, SWI, PC): fetch-only 1.94 (42,918,728 instr),
@@ -127,8 +129,8 @@ UNKNOWN. Lane C iceman stalled (output-limit loop) → substituted.
 
 - `15364d7` (R11, carried): diagnostic byte-limit CLI.
 - This round: `1813cd1` ring restart/eviction assertions (tests only).
-- No HW/boot product change; S/I/N experiments remain uncommitted in the
-  isolated worktree on branch `exp/r11-sin` (preserved, not merged).
+- No HW/boot product change; S/I/N experiments remain isolated on branch
+  `exp/r11-sin` (current head `a6cf574`, preserved, not merged).
 
 ## Quality gates
 
