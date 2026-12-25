@@ -269,6 +269,12 @@ impl Default for Arm60 {
     }
 }
 
+/// Isolated experiment knobs: N=4 (FiveDo default) or 2 (datasheet), and
+/// DATA_ACCESS_ONLY to price only single load/store classes on top of the
+/// fetch-equivalent S=1 baseline.
+const N_CYCLES: u32 = 4;
+const DATA_ACCESS_ONLY: bool = false;
+
 impl Arm60 {
     pub fn new() -> Self {
         Self::default()
@@ -657,7 +663,12 @@ impl Arm60 {
     fn instruction_cycles(&self, insn: u32) -> u32 {
         const S: u32 = 1;
         const I: u32 = 1;
-        const N: u32 = 4;
+        const N: u32 = N_CYCLES;
+        if DATA_ACCESS_ONLY
+            && !((insn >> 26) & 0x3 == 0b01 || insn & 0x0FB0_0FF0 == 0x0100_0090)
+        {
+            return S;
+        }
         if !Self::cond(insn >> 28, self.cpsr) {
             return S;
         }
@@ -2331,5 +2342,57 @@ mod tests {
         cpu.r[0] = 0x800;
         cpu.step(&mut bus);
         assert_eq!(bus.read_word(0x800), 0x2000);
+    }
+
+    // S/I/N timing experiment (N=4): instruction_cycles() costs, excluding
+    // extra fetch wait from the bus.
+    #[test]
+    fn instruction_cycles_alu_and_reg_shift() {
+        let cpu = Arm60::new();
+        assert_eq!(cpu.instruction_cycles(0xE1A0_0000), 1); // mov r0, r0
+        assert_eq!(cpu.instruction_cycles(0xE081_1002), 1); // add r1, r1, r2
+        assert_eq!(cpu.instruction_cycles(0xE1A0_0210), 2); // mov r0, r0, lsl r2
+    }
+
+    #[test]
+    fn instruction_cycles_single_load_store() {
+        let cpu = Arm60::new();
+        assert_eq!(cpu.instruction_cycles(0xE590_1000), 6); // ldr r1, [r0]
+        assert_eq!(cpu.instruction_cycles(0xE5D0_1000), 6); // ldrb r1, [r0]
+        assert_eq!(cpu.instruction_cycles(0xE580_1000), 8); // str r1, [r0]
+        assert_eq!(cpu.instruction_cycles(0xE5C0_1000), 8); // strb r1, [r0]
+    }
+
+    #[test]
+    fn instruction_cycles_block_transfer() {
+        let cpu = Arm60::new();
+        assert_eq!(cpu.instruction_cycles(0xE890_0007), 8); // ldmia r0, {r0-r2}
+        assert_eq!(cpu.instruction_cycles(0xE880_0007), 10); // stmia r0, {r0-r2}
+    }
+
+    #[test]
+    fn instruction_cycles_branch_and_swi() {
+        let cpu = Arm60::new();
+        assert_eq!(cpu.instruction_cycles(0xEA00_0000), 6); // b .
+        assert_eq!(cpu.instruction_cycles(0xEB00_0000), 6); // bl .
+        assert_eq!(cpu.instruction_cycles(0xEF00_0000), 6); // swi
+    }
+
+    #[test]
+    fn instruction_cycles_mul_bounds() {
+        let mut cpu = Arm60::new();
+        // mul r0, r2, r0; extra = min(16, ((CalcBits(r2)+5)>>1)-1), plus S=1.
+        let mul = 0xE000_0290;
+        for (rs, expected) in [(0u32, 2), (1, 3), (0xFF, 6), (0x8000_0000, 17)] {
+            cpu.r[2] = rs;
+            assert_eq!(cpu.instruction_cycles(mul), expected, "rs={rs:#x}");
+        }
+    }
+
+    #[test]
+    fn instruction_cycles_condition_fail_and_pc_write() {
+        let cpu = Arm60::new();
+        assert_eq!(cpu.instruction_cycles(0x03A0_0000), 1); // moveq r0, #0 with Z=0
+        assert_eq!(cpu.instruction_cycles(0xE1A0_F000), 6); // mov pc, r0
     }
 }
