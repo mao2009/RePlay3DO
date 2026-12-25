@@ -4,7 +4,7 @@
 # Verified on 2025-12-22 against HEAD 9a450e9:
 #   - RetroArch loads target/debug/libreplay3do_libretro.so
 #   - the core initialises (320x240, 60 fps, 44100 Hz), runs 600 frames of
-#     "D no Shokutaku (Japan) (Disc 1).cue", writes a 960x720 screenshot and
+#     "MEDIA-B (Disc 1).cue", writes a 960x720 screenshot and
 #     exits 0.
 # Re-checked against HEAD 87b7673: the core still loads and runs, but the
 # 960x720 screenshot only shows the boot/OS screen. Both available titles stop
@@ -20,7 +20,7 @@
 #   /tmp/opera-boot-1m.bin                       valid 1 MiB 3DO BIOS
 #                                               (/tmp/opera-boot.bin is only
 #                                               128 KiB and is rejected)
-#   /home/loach/rom/3do/...                     content
+#   $HOME/rom/3do/...                     content
 #
 # Usage: scripts/retroarch-run.sh [content.cue]
 #   Override any of the variables below through the environment, e.g.
@@ -41,7 +41,7 @@ JACK_LIB_DIR="${JACK_LIB_DIR:-/tmp/ra-dgame/jackroot/usr/lib/x86_64-linux-gnu}"
 CORE="${CORE:-$ROOT/target/debug/libreplay3do_libretro.so}"
 
 # --- Content -------------------------------------------------------------
-CONTENT="${1:-${CONTENT:-/home/loach/rom/3do/D no Shokutaku (Japan)/D no Shokutaku (Japan) (Disc 1).cue}}"
+CONTENT="${1:-${CONTENT:-$HOME/rom/3do/MEDIA-B/MEDIA-B (Disc 1).cue}}"
 
 # --- BIOS and RetroArch directories --------------------------------------
 # The core searches the frontend system directory for a BIOS file whose name

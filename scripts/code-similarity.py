@@ -25,7 +25,7 @@ rewritten.
 CLI (v2)
 --------
 No arguments keeps the historical repository audit: ``crates/**/*.rs`` against
-``/home/loach/src/opera-libretro/libopera``.  The JSON schema of the default
+``$HOME/src/opera-libretro/libopera``.  The JSON schema of the default
 ``docs/code-similarity.json`` output changed in v2: it is now an object with
 reproducibility metadata instead of a bare list of rows.
 
@@ -55,7 +55,7 @@ import sys
 from typing import NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_REFERENCE = pathlib.Path("/home/loach/src/opera-libretro/libopera")
+DEFAULT_REFERENCE = pathlib.Path("$HOME/src/opera-libretro/libopera")
 DEFAULT_TARGET = ROOT / "crates"
 DEFAULT_JSON = ROOT / "docs" / "code-similarity.json"
 FIXTURES_DIR = pathlib.Path(__file__).resolve().parent / "similarity-fixtures"
@@ -63,8 +63,8 @@ FIXTURES_DIR = pathlib.Path(__file__).resolve().parent / "similarity-fixtures"
 # Reference locations that are checked for the audit metadata but cannot be
 # used for matching.  They are reported under ``unavailable_references``.
 KNOWN_REFERENCE_LOCATIONS = (
-    (pathlib.Path("/home/loach/opt/5do"), "binary distribution; no source code available"),
-    (pathlib.Path("/home/loach/src/4do"), "4DO source mirror not present"),
+    (pathlib.Path("$HOME/opt/5do"), "binary distribution; no source code available"),
+    (pathlib.Path("$HOME/src/4do"), "4DO source mirror not present"),
 )
 
 LANG_SUFFIX = {

@@ -6,7 +6,7 @@ Branch: `mao2009/r29-operator`.
 ## Evaluation basis
 
 - `agent-evaluator-rs` remote `main`: `6d0e73d` (unchanged this round).
-- Built CLI used from `/home/loach/work/agent-evaluator-r28/target/release/agent-evaluator`.
+- Built CLI used from `$HOME/work/agent-evaluator-r28/target/release/agent-evaluator`.
 - RePlay3DO policy `agent-evaluation.toml` was **not modified** this round:
   file sha256 `d3becd6c1b7cd769…`, engine-canonical policy digest
   `sha256:0bf9b3d4022f903e8577ca87f1d233d6d02aa8bbdfa4c640387040685d11fc00`.

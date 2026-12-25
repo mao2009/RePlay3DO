@@ -6,7 +6,7 @@ Branch: `mao2009/r27-operator`, based on the round-26 integration HEAD
 ## 1. Reproduction
 
 Same BIOS (the locally built oss-3do-bios image, not committed) and disc
-(Psychic Detective USA Disc 1). RePlay3DO still prints:
+(MEDIA-A USA Disc 1). RePlay3DO still prints:
 
 ```
 Filesystem startup completed.

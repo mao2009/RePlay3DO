@@ -162,7 +162,7 @@ startup failure.
 | MCP | `debugger_*` tools; controls are debug-mode only, observation is always available; queries are bounded to 1000 events and 256 instructions. |
 | Safety | Tracing is off by default; every buffer is bounded; a traced and watchpointed machine is bit-identical to an untraced one after the same run (tested). |
 | Tests | `cargo test --workspace`: 437 passed, 0 failed (384 baseline + 53 new). |
-| Real ROM use | oss-3do-bios (`72caebf`, sha256 `22a16ce7...`) with Psychic Detective Disc 1, compared against 5DO 1.27.0. See `docs/debugging.md` for the aggregate results: 61,274 instructions matched by PC over ten frames, first control-flow divergence in the CD wait path (`cmp r3,#0x108`), operamath loaded at `0x36500` but never entered, and one SWI return of `0xD13D1019` from PC `0x2c588` at frame 330. |
+| Real ROM use | oss-3do-bios (`72caebf`, sha256 `22a16ce7...`) with MEDIA-A-D1, compared against 5DO 1.27.0. See `docs/debugging.md` for the aggregate results: 61,274 instructions matched by PC over ten frames, first control-flow divergence in the CD wait path (`cmp r3,#0x108`), operamath loaded at `0x36500` but never entered, and one SWI return of `0xD13D1019` from PC `0x2c588` at frame 330. |
 | Session A handoff | P0 committed and pushed on `mao2009/r19-b-debugger`; see the final report for the fixed SHA. |
 | Unfinished | Timing differences make frame boundaries differ from 5DO; 5DO instruction traces carry no per-instruction registers, so register comparison is limited to RePlay3DO-to-RePlay3DO traces. The root cause of the Operator failure is not claimed. |
 
@@ -182,7 +182,7 @@ reached.
 Round 20 A starts from `2057d27` (round 19 B integrated; common base
 `5ad981a`) on `mao2009/r20-a-privserver`. Baseline with the analysis platform:
 437 tests pass. The pinned BIOS is `oss-3do-bios` `72caebf`
-(sha256 `22a16ce7...`) with Psychic Detective Disc 1.
+(sha256 `22a16ce7...`) with MEDIA-A-D1.
 
 | Item | Result |
 |---|---|
@@ -222,7 +222,7 @@ first round since round 15 to replace product code for a provenance item.
 
 | Item | Result |
 |---|---|
-| CD `0x8B` disc info | The fixed `[0,1,1,0x47,0x0C,0x34]` payload is replaced by values from the inserted disc's TOC: first/last track and lead-out in absolute MSF (`lba_to_msf`, LBA + 150). The old MSF was exactly Psychic Detective Disc 1's lead-out, not a drive constant. |
+| CD `0x8B` disc info | The fixed `[0,1,1,0x47,0x0C,0x34]` payload is replaced by values from the inserted disc's TOC: first/last track and lead-out in absolute MSF (`lba_to_msf`, LBA + 150). The old MSF was exactly MEDIA-A-D1's lead-out, not a drive constant. |
 | CD `0x8C` TOC | The fixed track-1 entry is replaced by the first TOC entry from the media: `CDCTL` (0x14 data / 0x10 audio), track number and start MSF. |
 | Evidence | The reference core's runtime save states (`~/opera-verify/**/*.state`) store `disc_data`: Disc 1 `71:12:52` (lead-out 320302), Disc 2 `68:22:02`, Disc 3 `70:38:42`; `msf_current` is always `current_sector + 150`, and the track-1 TOC entry is `[0,0x14,1,0,0,2,0,0]`. |
 | Independence limit | Same agent did the investigation and implementation; the evidence is reference runtime data, not hardware documentation. Not a certified clean-room implementation. |
@@ -322,7 +322,7 @@ merge: 368 tests pass.
 | CD-ROM (R-05..R-07) | Controller responses now assert the interrupt line like the poll register; the controller reply queue is bounded; disc change clears drive state but preserves bus-level controller state (documented and tested); `0xE1` documented as the observed controller persona (`0xE3` minus double speed), not "READY only". |
 | XBUS per-device windows | The drive FIFOs/conditions are visible only through device 0, the controller through `0x0F`; other slots read an open bus (conditions high, status/data `0xFF`) and their writes are discarded. This removed a 15x response replay loop. |
 | Command framing | `ABORT (0x08)` executes on its opcode byte alone, and `ABORT`/`FLUSH` answer with the 31-byte padded status. Previously a one-byte ABORT swallowed the next six command bytes and desynchronised the stream. |
-| Boot milestones | With oss-3do-bios (pinned build of `72caebf`, sha256 `22a16ce7...`) and Psychic Detective Disc 1: BIOS_RUNNING, CD_ACCESS_REACHED, OS_LOADED, OS_KERNEL_RUNNING, XBUS_PROBE_COMPLETED, CD_DRIVER_INITIALIZED, DMA_TRANSFER_VERIFIED, FILESYSTEM_READY. 147 sectors read, 86 XBUS DMA transfers. The next blocker is Operator folio startup: `couldn't open 'Operamath' folio, err -784527340` and `no shell task`. LaunchMe is not loaded and no game code runs. |
+| Boot milestones | With oss-3do-bios (pinned build of `72caebf`, sha256 `22a16ce7...`) and MEDIA-A-D1: BIOS_RUNNING, CD_ACCESS_REACHED, OS_LOADED, OS_KERNEL_RUNNING, XBUS_PROBE_COMPLETED, CD_DRIVER_INITIALIZED, DMA_TRANSFER_VERIFIED, FILESYSTEM_READY. 147 sectors read, 86 XBUS DMA transfers. The next blocker is Operator folio startup: `couldn't open 'Operamath' folio, err -784527340` and `no shell task`. LaunchMe is not loaded and no game code runs. |
 | DMA evidence | A DMA target buffer was matched byte-for-byte against the disc image (LBA 306 user data at RAM `0x36500`), so the transfers move real sector data, not just a counter. |
 | 5DO reference | 5DO 1.27.0 with the same oss BIOS and disc reaches the game: single READ_ID, mode set, then continuous READs. Its command trace was used as the reference for the XBUS and framing fixes. |
 | license-analyzer-rs | v0.1.0 (`df9dc1b`) integrated as a development tool (see `docs/license-audit.md` 16.8). 7 MERGE_BLOCKER findings, all LIC024 on first-party crates without a license field (Owner decision); no third-party license finding. |
@@ -349,7 +349,7 @@ Round 15 runs from `c4c1e2b` on `mao2009/bullhead-r15` (Draft PR #1 target).
 | MADAM provenance | VDL modulo width decode documented and derived where possible; wide-mode widths remain interoperability data. |
 | Kernel diagnostics | Writes to MADAM `ID` are captured as the OS kernel debug stream and exposed in the CLI JSON (`diag`), which makes OS boot messages visible. |
 | PC trace | The trace ring now evicts, so `--trace-pc` is bounded by its limit instead of growing without bound. |
-| Frontend | RetroArch 1.22.2 loads the release core; Psychic Detective Disc 1 renders its boot splash at 2400 frames (960x720 screenshot, 98.27% non-black). D no Shokutaku Disc 1 stays on the boot/OS screen. |
+| Frontend | RetroArch 1.22.2 loads the release core; MEDIA-A-D1 renders its boot splash at 2400 frames (960x720 screenshot, 98.27% non-black). MEDIA-B Disc 1 stays on the boot/OS screen. |
 | Boot status | Before the round-15 CD fix the OS retried the shell launch 20 times and hung in `give up` (53 CD commands). The XBUS poll register is now one shared latch that powers on as `0x0F` (matching the FiveDo reference trace), the drive FIFO window is not gated by the selected device, and `0x02`/`0x85`/`0x09` are answered: the OS now passes the give-up loop, reaches the drive-init sequence and issues 78 CD commands. The next blocker is a wait after the `0x80` data-path-check sequence. Game boot is still not reached; FiveDo boots the same BIOS/disc further. |
 | License verdict | Unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`; see `docs/license-audit.md` 16.7. |
 
@@ -372,7 +372,7 @@ Round 14 ran large parallel development at HEAD `6e5ee23` on
 | Libretro | Clamped video dimensions, negotiated pixel format, joypad mapping, audio remainder, FFI guards. |
 | License | `CONTRIBUTING.md` + `DCO` added; provenance ledger updated. No LICENSE file and no `license` field remains an Owner decision; verdict unchanged `MIT_ADOPTION_PENDING_LEGAL_REVIEW`. |
 | Tests | `cargo test --workspace`: 351 passed, 0 failed. |
-| Frontend | RetroArch 1.22.2 loads the release core and runs 1200 frames of Psychic Detective Disc 1 (exit 0, non-black output). |
+| Frontend | RetroArch 1.22.2 loads the release core and runs 1200 frames of MEDIA-A-D1 (exit 0, non-black output). |
 | Independent review | 0 MERGE_BLOCKER; 3 MEDIUM and 5 MINOR findings, MEDIUMs fixed with tests. |
 
 Boot status: the OS boots, shows the disc banner, reads 137 sectors of the
