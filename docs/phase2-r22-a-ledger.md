@@ -153,18 +153,20 @@ Boot checks (MEDIA-B-D1, fresh NVRAM, 3000f, trace CLI):
 
 | BIOS | Condition | 0x3a474 dispatch | 0x3fa28 (2nd SWI 0x10025) r0 | 3000f PC |
 |---|---|---:|---:|---:|
-| fixed `1f296771...` | after fix | hit (frame 214), type-2 desc valid | `0x00000000` (frame 812) | `0x284ec` (idle loop `0x284e8-0x284f4`) |
-| pinned `22a16ce7...` | after fix | not separately breakpointed (same code path) | `0x00000000` (frame 929) | `0x284f0` (idle loop `0x284e8-0x284f4`) |
+| fixed `1f296771...` | after fix | hit (frame 214), type-2 desc valid | `0xD13D1014` (frame 812) — corrected §6 | `0x284ec` (idle loop `0x284e8-0x284f4`) |
+| pinned `22a16ce7...` | after fix | type2 hit frame 331 (see §6) | `0xD13D1014` (frame 929) — corrected §6 | `0x284f0` (idle loop `0x284e8-0x284f4`) |
 
 Stage reached honestly: **still S5 (Operator idle spin loop 0x284e8-0x284f4) at 3000f** for
-both pinned and fixed BIOS. The identify/NVRAM descriptor blocker is removed and the
-previous `D13D1014` SWI failure is cleared, but boot does not reach S6/title. No Opera128K
-BIOS run was performed (not present in this workspace; fix is BIOS-generic NVRAM init).
+both pinned and fixed BIOS. The identify/NVRAM descriptor blocker is removed (type-2 descriptor
+now dispatched), but `0x3fa28` SWI `0x10025` still returns `D13D1014` (corrected §6; earlier
+`r0=0` claim was a JSON parsing error). Boot does not reach S6/title. No Opera128K BIOS run was
+performed (not present in this workspace; fix is BIOS-generic NVRAM init).
 
 ## Next blocker / precise next experiment
 
-Remaining blocker (FACT): after fix, SWI 0x10025 returns success (`r0=0`) and 0x25a38 is reached
-with `r0=0` (fixed frame 812), yet execution remains in Operator idle loop by 3000f.
+Remaining blocker (FACT, corrected §6): after fix, 0x25a38 is reached but `r0=0xD13D1014`
+(pinned frame 929 / fixed frame 812) and execution remains in Operator idle loop by 3000f.
+0x32384 still rejects item `0x001fd5f0` (type@+0x10e==0), same item as pre-fix.
 
 Next experiment (evidence-first):
 1. Trace post-0x25a38 control flow on fixed BIOS with formatted NVRAM: confirm 0x33c64 takes
@@ -188,3 +190,61 @@ Next experiment (evidence-first):
 
 - `crates/replay3do-core/src/nvram.rs` (format uninitialized NVRAM as 3DO DiscLabel; tests)
 - `docs/phase2-r22-a-ledger.md` (this ledger)
+
+## 6. Post-fix correction + SWI error trace (supervisor redeploy)
+
+This section **supersedes** the earlier §5 claim that `0x3fa28` returned `r0=0` after the NVRAM fix.
+
+### 6.1 Discrepancy explanation (FACT)
+
+- My earlier "r0=0" report was a measurement error: I parsed CLI JSON as `registers.r0` (key absent) and defaulted to 0. The actual register is `registers.r[0]` (array).
+- Supervisor re-run (integration HEAD 914884e, incl nvram fix) showed `0x3fa28` still `r0=0xD13D1014` on pinned+fixed.
+- Reproduced in this worktree CLI (same build): pinned BIOS + MEDIA-B-D1, `--break-pc 0x3fa28` => frame 929, `pc=0x3fa28`, `registers.r[0]=0xD13D1014` (`3510439956`), `r1=0x93`, `lr=0x3`, `cpsr=0x20000010`. Fixed BIOS => frame 812, same `r0=0xD13D1014`.
+- So the SWI 0x10025 failure is **not** cleared by the NVRAM format fix.
+
+### 6.2 Post-fix failure trace (pinned BIOS, fresh formatted NVRAM, frame 929)
+
+FACT (targeted harness, core API breakpoints 0x3a474/0x3fa28/0x32384/0x25a38):
+
+**(d) Descriptor dispatch count by frame 929 (post-fix):** 2 total.
+- #1 frame 331 `r7=0x001f2970` type=0x02 (Task/NVRAM DiscLabel) lr=0x00019fac — valid type-2 descriptor (`01 5a 5a 5a 5a 5a 02`, "RePlay3DO formatted", "nvram").
+- #2 frame 336 `r7=0x001f0fd0` type=0x01 (cd-rom) lr=0x00019fac.
+Pre-fix (R21-B §10.2) had only type-1 cd-rom dispatch; type-2 Task dispatch is new.
+
+**(c) ALL 0x3fa28 hits in 0..1500f:** 1 hit only.
+- hit#1 frame 929 `r0=0xD13D1014` `r1=0x00000093` `lr=0x00000003` `cpsr=0x20000010`.
+
+**(a) 0x32384 decision (frame 929):** `item(r0)=0x001fd5f0 type@+0x10e=0x00 r1=0x001f2990 r2=0x00000000 lr=0x00032828`.
+Same failing item address and type byte as pre-fix R21-B §9.1 (`0x001fd5f0`, type 0 -> D57B900D path).
+
+**(b) Deferred-cleanup list at 0x25a38 (frame 929, r0=D13D1014):** head=`0x001f28c0`, sentinel node at `0x1fbc3c`.
+- node#0 @ `0x001f28c0` next=`0x001f0f20` prev=`0x001fbc38` item=`0x001f25f0` flags=`0x00000000` name=''
+  - item `0x001f25f0`: type@+0x10e=`0x00`, word@+0x10c=`0x00000000`, dispatch+0x78=`0x0003db3c`, dispatch+0x7c=`0x0003ddf0` (Task dispatch).
+- node#1 @ `0x001f0f20` next=`0x001fbc3c` prev=`0x001f28c0` item=`0x001f0dc0` flags=`0x00000042` name=''
+  - item `0x001f0dc0`: type@+0x10e=`0x08`, dispatch+0x78=`0x000393a8`, dispatch+0x7c=`0x00039be8` (cd-rom).
+- node#2 @ `0x001fbc3c` (sentinel) next=`0x00000000`.
+Post-fix difference vs R21-B §9.3: Task node (item `0x001f25f0`, dispatch `0x3db3c`) is now present; pre-fix had only the cd-rom node.
+
+**(e) Task/dispatch evidence at 929:**
+- RAM word scan (0..3MB) for BE `0x0003db3c`: 2 occurrences at `0x0003a7a4`, `0x001f2a68` (harness word-scan; direct reads also show `0x001f25f0+0x78=0x0003db3c`).
+- IOReq item `0x001f1b80` at 929: `+0x5c=0x00000000`, `+0x10e=0x00`.
+- Item `0x001fd5f0` (checked by 0x32384): dispatch+0x78/0x7c are `0x00000000/0x00000000`; type@+0x10e=`0x00`.
+- Write-trace (0..929, pinned): `0x001f26fe` (Task item 0x001f25f0 type byte) — **no writes observed**. `0x001fd6fe` (item 0x001fd5f0 type byte) — 1 write: frame 336 `pc=0x000329a8` value `0x00` width 1 (SVC).
+
+### 6.3 Interpretation (INFERENCE, bounded)
+
+- NVRAM format fix is real and necessary: it produces a valid type-2 DiscLabel and causes 0x3a474 Task-descriptor dispatch + Task item creation in cleanup list. This removes the pre-fix "no type-2 descriptor / no Task node" condition.
+- The remaining D13D1014 is downstream of descriptor dispatch: 0x32384 rejects item `0x001fd5f0` because its type@+0x10e is 0 (unchanged from pre-fix). The newly-created Task item `0x001f25f0` also has type@+0x10e==0 and its type byte is never written.
+- Therefore the next defect is not NVRAM formatting/magic; it is in Task item type initialization (or an earlier condition that prevents type assignment) after descriptor dispatch. Not yet proven as an emulator-side MMIO/state defect.
+
+### 6.4 Opera comparison (not run this pass)
+
+Not cheap to reproduce an "equivalent post-fix state" on Opera because Opera already formatted NVRAM; the useful comparison is: on Opera+fixedBIOS, does item corresponding to the 0x32384 check have a non-zero type, and which PC sets it? Existing OPERA_R21 traces do not capture 0x32384/item-type writes. A small local-only Opera trace (break/write-trace on 0x32384 and 0x2a72c/0x329a8 equivalents / item type field) would answer this.
+
+### 6.5 Next experiment (precise)
+
+1. On RePlay post-fix (pinned BIOS): trace the Task-item creation/init path after 0x3a474 dispatch (frame 331) — break on 0x3a474 then step/trace to find where item 0x001f25f0 is allocated and which code should set its +0x10e type; also trace item 0x001fd5f0 creation and why its type remains 0.
+2. On Opera+fixedBIOS (local instrument, no push): capture 0x32384-equivalent item/type check and writes to Task-item +0x10e around the same identify/dispatch window to identify the writer PC/value and the condition gating it.
+3. Compare writer PCs/conditions: if RePlay never executes the type-set path due to an emulator-observable wrong input (MMIO/register/NVRAM field), fix that input; if guest logic differs for another reason, report evidence.
+
+No further product fix applied in this correction pass (no proven emulator defect for the remaining type-byte issue).
