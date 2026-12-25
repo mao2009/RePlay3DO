@@ -588,3 +588,94 @@ No `0x100` bit is ever set in pending `0x1ff870` during 0..929. No 0x100 deliver
 ./target/release/replay3do trace ... --break-pc 0x25a38 --dump-addr 0x1f1440 --dump-len 96 --json
 ./target/release/replay3do trace ... --break-pc 0x25a38 --dump-addr 0x1f12e0 --dump-len 160 --json
 ```
+
+## 10. R21-B redeploy2: enumeration identify trace (device-type / Task-descriptor absence)
+
+Scope: evidence only (no product fix). Same pinned BIOS + MEDIA-B-D1 (anonymized). Existing trace features + one /tmp diagnostic harness (core API; no product code change).
+
+Goal: trace identify results per walker/gate invocation (R17 groups) and determine why no type-2 Task descriptor is produced.
+
+### 10.1 Gate calls (0x3ad10) — 29 calls, matching R17 groups
+
+Harness breakpoints: `0x3ad10` (gate), `0x3a34c` (after `BL 0x404a8` identify return in walker), `0x3a38c` (magic/type check), `0x3a474` (descriptor dispatch), `0x1bafc` (identify-chain entry). Frames 0..400.
+
+| Gate# | dev (r0) | idx (r1) | frame | walker identify reached? (0x3a34c/0x3a38c hit) | dispatch 0x3a474 |
+|---:|---:|---:|---:|---|---|
+| 1 | 0x20 | 0 | 331 | no | no |
+| 2 | 0x20 | 1 | 331 | yes (9 identify iterations) | no |
+| 3 | 0x20 | 2 | 331 | no | no |
+| 4 | 0x20 | 3 | 331 | yes (9 identify iterations) | no |
+| 5 | 0x20 | 4 | 331 | no | no |
+| 6 | 0x20 | 5 | 331 | yes (9 identify iterations) | no |
+| 7 | 0x20 | 6 | 332 | no | no |
+| 8 | 0x20 | 7 | 332 | no | no |
+| 9 | 0x2c | 0 | 332 | yes (1 identify iteration) | **yes** |
+| 10 | 0x25 | 0 | 337 | no | no |
+| 11 | 0x25 | 1 | 337 | no | no |
+| 12 | 0x27 | 0 | 337 | no | no |
+| 13 | 0x27 | 1 | 337 | no | no |
+| 14 | 0x27 | 2 | 337 | no | no |
+| 15 | 0x27 | 3 | 337 | no | no |
+| 16 | 0x27 | 4 | 337 | no | no |
+| 17 | 0x27 | 5 | 337 | no | no |
+| 18 | 0x27 | 6 | 337 | no | no |
+| 19 | 0x27 | 7 | 337 | no | no |
+| 20 | 0x27 | 8 | 337 | no | no |
+| 21 | 0x27 | 9 | 337 | no | no |
+| 22 | 0x27 | 10 | 337 | no | no |
+| 23 | 0x27 | 11 | 337 | no | no |
+| 24 | 0x27 | 12 | 337 | no | no |
+| 25 | 0x27 | 13 | 337 | no | no |
+| 26 | 0x27 | 14 | 337 | no | no |
+| 27 | 0x37 | 0 | 337 | no | no |
+| 28 | 0x34 | 0 | 337 | no | no |
+| 29 | 0x34 | 1 | 337 | no | no |
+
+Notes (FACT): "walker identify reached" means 0x3a34c/0x3a38c breakpoints hit for that gate window. 0x3ad10 tail-calls 0x3a194 only when gate conditions pass (`0x3ad10..0x3ad70` checks + `0x403c0` result); gates with no 0x3a34c/0x3a38c evidence were rejected before the identify loop or did not reach 0x3a34c.
+
+### 10.2 Identify results for walker-reached gates
+
+All walker-reached gates used ctx `r5=0x1f2a00`.
+
+| Gate# | dev/idx | desc (r7) | ident iters | ret (r0 after 0x404a8) | ctx+0x5c | desc word0 | desc bytes1-5 | desc byte6 (type) | desc+0x60 | magic check result | dispatch |
+|---:|---|---:|---:|---|---|---:|---:|---:|---:|---|---|
+| 2 | 0x20/1 | 0x1f2970 | 9 | 0x0 (all) | 0x00000000 (all) | 00 00 00 00 | 00 00 00 00 00 | 00 | 00000000 | fail (BNE at 0x3a38c) all 9 | no |
+| 4 | 0x20/3 | 0x1f2970 | 9 | 0x0,0x0, then 0xD57B900D x7 | 0 then D57B900D | 00 00 00 00 | 00 00 00 00 00 | 00 | 00000000 | fail for first 2; later iterations skipped magic (BLT at 0x3a358 due to negative ret) | no |
+| 6 | 0x20/5 | 0x1f2970 | 9 | 0x0 (all) | 0x00000000 (all) | 00 00 00 00 | 00 00 00 00 00 | 00 | 00000000 | fail (BNE at 0x3a38c) all 9 | no |
+| 9 | 0x2c/0 | 0x1f14f0 | 1 | 0x0 | 0x00000000 | 01 5a 5a 5a | 5a 5a 5a 5a 5a | 01 | 00000001 | pass | **yes** (0x3a474 reached) |
+
+Dispatch (gate 9): `0x3a474` hit with `r7_desc=0x1f14f0`, descriptor bytes0..6 = `01 5a 5a 5a 5a 5a 5a 01` (type=1), `desc+0x60=0x00000001`. This is the only dispatch. Consistent with R17 "only inv8 dev 0x2c passes" (same dev/idx; numbering differs by counting convention).
+
+### 10.3 Descriptor write trace (0x1f2970 / 0x1f14f0, frames 0..400)
+
+`--write-trace 0x1f2970-0x1f29df --write-trace 0x1f14f0-0x1f155f --break-pc 0x25a38` (no 25a38 hit by frame 400).
+
+- `0x1f2970` (0x20 group descriptor): 2454 writes total. No write sets magic bytes 1-5 to `0x5a` and no write sets byte 6 to `0x02`. Byte 1-6 last observed writes were `0x00` (`pc=0x2937c`, frame 332). Buffer is later used for unrelated data (ASCII path bytes written by `0x3ffa4`/`0x3ff90`, e.g. "boot/System/Audio..." around off 0x08+), so absence of magic is not due to lack of writes to the buffer — it was never filled with a valid device-descriptor magic.
+- `0x1f14f0` (0x2c group descriptor): 124 writes total in 0..400 window; buffer is reused/overwritten after dispatch (e.g. off 0x0 written by `0x1cd48` frame 337). Breakpoint evidence at 0x3a34c/0x3a38c/0x3a474 (frame 332) proves it held valid magic/type=1 at dispatch time.
+
+### 10.4 0x1bafc observations (noisy attribution)
+
+`0x1bafc` was hit in every gate window (1-117 entries depending on gate), but `0x1bafc` is a general function (many lr values/contexts). This harness did not filter to the `0x404a8->0x381a4->0x1bce8->0x1bafc` chain per iteration, so per-gate 1bafc counts are not a clean identify-chain metric. The identify return value is instead captured directly at `0x3a34c` (post-`BL 0x404a8`) which answers the requested identify-result question.
+
+### 10.5 Task-candidate identification (FACT-limited)
+
+- **No observed group produced a type-2 descriptor.** The only successful descriptor was gate 9 (`0x2c`, idx 0) with type=1 (cd-rom). All other walker-reached groups (0x20/idx1,3,5) produced no magic and type byte remained 0; gate 4 also returned `D57B900D` on 7/9 iterations.
+- **No observed group wrote type=2 at `[r7+6]` or magic `0x5a` for non-0x2c groups** in the traced descriptor buffers.
+- Gates not reaching the walker (including 0x20/idx0,2,4,6,7, 0x25/*, 0x27/*, 0x37/*, 0x34/*) were rejected before 0x3a34c; this trace does not show their identify result because identify was not executed.
+- Therefore a specific "Task candidate group X is type-2 but fails at PC..." cannot be identified from this run: type-2 is absent entirely (not present-but-failing). This is consistent with R16 ("device enumeration at frame 219 lacks the Task descriptor; type-2 Task path never invoked").
+
+### 10.6 Commands (anonymized disc)
+
+/tmp diagnostic harness (outside worktree): Rust harness using `replay3do-core` API with breakpoints `0x3ad10,0x3a34c,0x3a38c,0x3a474,0x1bafc`, frames 0..400.
+
+```sh
+# CLI write-trace for descriptor buffers
+./target/release/replay3do trace \
+  --bios /home/loach/src/oss-3do-bios-r19/build/oss-3do-bios.bin \
+  --disc "<MEDIA-B-D1>.cue" \
+  --frames 400 --no-audio --break-pc 0x25a38 \
+  --events /tmp/r21b_desc_writes.jsonl --event-limit 200000 \
+  --filter breakpoint,memory_write \
+  --write-trace 0x1f2970-0x1f29df --write-trace 0x1f14f0-0x1f155f \
+  --json
+```
