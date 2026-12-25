@@ -679,3 +679,76 @@ Dispatch (gate 9): `0x3a474` hit with `r7_desc=0x1f14f0`, descriptor bytes0..6 =
   --write-trace 0x1f2970-0x1f29df --write-trace 0x1f14f0-0x1f155f \
   --json
 ```
+
+## 11. R21-B redeploy3: 0x20/idx3 identify failure trace (0x1bafc chain / 0x291ac)
+
+Scope: evidence only (no product fix). Same pinned BIOS + MEDIA-B-D1 (anonymized). Focus: gate4 (0x3ad10 r0=0x20,r1=3, frame 331) vs gate9 (0x2c,r1=0, frame 332).
+Methods: static disasm of $HOME/r20-artifacts/ram-340.bin (D57B900D literal/branch), /tmp harness (core API) confirming 0x29480 hit during gate4, CLI descriptor write-trace (§10).
+
+### 11.1 D57B900D origin (literal + failing branch)
+
+D57B900D literal occurrences in ram-340.bin: 0x1bc34, 0x29490, 0x29cb8, 0x2b8b8, 0x2c1bc, 0x33774.
+
+Runtime hit (gate4, harness): `pc=0x29480` hit 7 times (gate4 identify iterations 3-9), `r4=ctx=0x1f2a00`, `lr=0x1bf68`, `cpsr=0x20000093`.
+
+Function 0x291ac (prologue 0x291ac..0x291c4, epilogue 0x29474/0x29480):
+- 0x291c8: `r1 = [ctx+0x40]` (accumulated offset)
+- 0x291cc: `r5 = [ctx+0x50]`
+- 0x291d0: `r6 = [ctx+0x4c]`
+- 0x291d4: `r8 = [ctx+0x36]` (index/type selector)
+- 0x291d8..0x291dc: `r9 = [literal@0x28fd0] + r8*16` (table base; literal = 0x35744)
+- 0x291e0: `CMP r1,#0` ; 0x291e4: `BLT 0x29480` (error)
+- 0x291e8: `CMP r5,#0` ; 0x291ec: `MOVEQ r0,#1; LDMDBEQ` (success if zero)
+- 0x291f4: `BLT 0x29480` (error if r5<0)
+- 0x291f8: `r0 = [r9+0x0c]` ; 0x291fc: `r7 = r0*r1`
+- 0x29200: `r0 = r7 + r5`
+- 0x29204: `r1 = [r9+0x4]` (limit)
+- 0x29208: `CMP r0, r1` ; 0x2920c: `BGT 0x29480` (**failing bounds check**)
+- 0x29480: `LDR r0,[pc,#8]` => loads D57B900D from 0x29490
+- 0x29484: `STR r0,[r4,#0x5c]!` stores D57B900D to ctx+0x5c
+- 0x29488: `MOV r0,#1` ; 0x2948c: return
+
+Table (literal 0x35744): r8=3 entry @0x35774 => +0x4(limit)=0x8000, +0xc(mult)=0x1. r8=2 @0x35764 => +0x4=0x100000,+0xc=1.
+
+### 11.2 Gate4 (0x20 idx3) per-iteration state (after_ident, 0x3a34c)
+
+| iter | ret | ctx+0x36 (r8) | ctx+0x40 (r1/offset) | ctx+0x50 (r5) | ctx+0x5c | bounds sum r0=r1*r9c+r5 | limit r9+4 | branch |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 0x0 | 0x03 | 0x0 | 0x84 | 0 | 0x84 | 0x8000 | pass |
+| 2 | 0x0 | 0x03 | 0xe1 | 0x84 | 0 | 0x165 | 0x8000 | pass |
+| 3 | 0xD57B900D | 0x03 | 0x80f3 | 0x84 | D57B900D | 0x8177 | 0x8000 | **BGT taken (0x2920c)** |
+| 4 | 0xD57B900D | 0x03 | 0x10105 | 0x84 | D57B900D | 0x10189 | 0x8000 | BGT taken |
+| 5 | 0xD57B900D | 0x03 | 0x18117 | 0x84 | D57B900D | 0x1819b | 0x8000 | BGT taken |
+| 6 | 0xD57B900D | 0x03 | 0x20129 | 0x84 | D57B900D | 0x201ad | 0x8000 | BGT taken |
+| 7 | 0xD57B900D | 0x03 | 0x2813b | 0x84 | D57B900D | 0x281bf | 0x8000 | BGT taken |
+| 8 | 0xD57B900D | 0x03 | 0x3014d | 0x84 | D57B900D | 0x301d1 | 0x8000 | BGT taken |
+| 9 | 0xD57B900D | 0x03 | 0x3815f | 0x84 | D57B900D | 0x381e3 | 0x8000 | BGT taken |
+
+Runtime-confirmed 0x29480 hits: ident_n 2-8 (corresponding to after_ident 3-9). Descriptor 0x1f2970 remained all-zero; no magic/type2 writes (§10.3).
+
+### 11.3 Gate9 (0x2c idx0, success) comparison (after_ident)
+
+| field | gate4 entry | gate4 iter3 (fail) | gate9 ident (success) |
+|---|---:|---:|---:|
+| ctx+0x18 | 0x00020041 | 0x00030041 | 0x00070041 |
+| ctx+0x34/35/36/37 | 02 02 02 00 | 01 02 03 00 | 02 02 00 00 |
+| ctx+0x36 (r8 selector) | 0x02 | 0x03 | 0x00 |
+| ctx+0x40 (offset) | 0x0 | 0x80f3 | 0x96 |
+| ctx+0x50 | 0x24 | 0x84 | 0x800 |
+| ctx+0x4c | 0x001fc420 | 0x001f2970 | 0x001f2970 |
+| ctx+0x5c | 0 | D57B900D | 0 |
+| desc magic/type | - | zero / b6=00 | 01 5a5a5a5a5a 01 / type=1 |
+| desc+0x60 | - | 0 | 1 |
+
+### 11.4 Conclusion (FACT-limited)
+
+- **Failing branch PC:** `0x2920c BGT 0x29480` in `0x291ac`. Condition: `( [r9+0xc]*[ctx+0x40] + [ctx+0x50] ) > [r9+0x4]` where `r9 = *(0x28fd0) + [ctx+0x36]*16 = 0x35744 + r8*16`.
+- **D57B900D literal load PC:** `0x29480 LDR r0,[pc,#8]` (literal @0x29490), then `0x29484 STR r0,[r4,#0x5c]` returns error.
+- **Why gate4 fails:** ctx+0x36 is 0x03 (table entry limit 0x8000). ctx+0x40 grows across iterations (0xe1 -> 0x3815f) until sum exceeds 0x8000 at iter3 (0x8177 > 0x8000). Identify returns D57B900D and never fills descriptor magic/type.
+- **Difference vs successful gate9 (0x2c idx0):** gate9 uses ctx+0x36=0x00 / ctx+0x50=0x800 / ctx+0x40=0x96 and produces valid type=1 descriptor. Gate4 uses ctx+0x36=0x03 / ctx+0x50=0x84 / growing ctx+0x40 and hits bounds error.
+- **Descriptor writes:** none (no magic/type2) for gate4/0x1f2970 (§10.3 write-trace).
+- **Not explained by this trace:** why ctx+0x36 becomes 0x03 (and ctx+0x40 grows past 0x8000) for 0x20/idx3 in RePlay while Opera identifies successfully (inv4 type2 "opera formatted"/"nvram"). Upstream producer of ctx+0x36/0x40/0x50 for this device/index remains unresolved.
+
+### 11.5 Commands (anonymized disc)
+
+/tmp diagnostic harness (core API breakpoints 0x3ad10,0x3a34c,0x291e4,0x291f4,0x2920c,0x29480; frames 0..400). Static disasm: `python3 scripts/arm-disasm.py --bin $HOME/r20-artifacts/ram-340.bin --base 0 --start 0x291a0 --length 0x120 --endian big`.
