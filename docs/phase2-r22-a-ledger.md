@@ -248,3 +248,38 @@ Not cheap to reproduce an "equivalent post-fix state" on Opera because Opera alr
 3. Compare writer PCs/conditions: if RePlay never executes the type-set path due to an emulator-observable wrong input (MMIO/register/NVRAM field), fix that input; if guest logic differs for another reason, report evidence.
 
 No further product fix applied in this correction pass (no proven emulator defect for the remaining type-byte issue).
+
+## 7. Task item type init trace (redeploy3)
+
+### 7.1 RePlay (pinned BIOS, fresh formatted NVRAM)
+
+**0x3a480/0x3a490 (type2 init path) — FACT:** both hit frame 331 on type2 dispatch.
+- `0x3a480` frame 331: `r0=000406f4 r1(type)=00000002 r7(desc)=001f2970 r8=001f28c0 lr=0003add4`
+- `0x3a490` frame 331: same regs (type2 path taken, not 0x3a6bc).
+
+**Task item 0x1f25f0 allocation/init (write-trace 0x1f25f0-0x1f2700, frames 0..400) — FACT:**
+- frame 327: cleared by `0x18a80/0x18a84` (svc). frame 331: cleared by `0x14ad8/0x14adc`.
+- frame 331 type2 init writes: `pc=0x3a62c off=+0xf8 val=0x20`, `0x3a634 +0xfc=0x03`, `0x3a63c +0x104=0x1`, `0x3a644 +0x108=0x8000`, `0x3a64c +0x10c=0x0` (word), `0x3a650 +0x100=0x001f2a00`, `0x3a698 +0x78=0x0003db3c`, `0x3a6a0 +0x7c=0x0003ddf0`.
+- **No writes to +0x10e (type byte), +0x98, +0xe9, or +0x101 in 0..400f.** (+0x101 is byte within +0x100 word write = 0x1f, non-zero.)
+- Compare type1 (cd-rom) init: `pc=0x3a584` frame 336 stores word `0x800` to cd-rom item+0x10c (giving type byte 0x08 at +0x10e). Type2 path stores `0x0` to +0x10c (`0x3a64c`) — no non-zero type byte.
+
+**0x329a8 (STRB r1,[r0,#0x10e], type-byte setter) / 0x329b4 alternate — FACT (0..929f):**
+- `329A8_HIT#1` frame 336: `item=001fd5f0 r1(val)=00 r2=0000000a lr=00000001 src@[001fd6e3]=00 item+101=00 item+10e(before)=00 [item+98]=001fd520 [[item+98]+54]_w=0000000a _b=00`
+- `329B4` hits #1-#26: all for `item=001fd5f0` (frames 336,337,629,630,929) with varying r2/r1; none for 0x1f25f0 or cd-rom item.
+- **No 0x329a8/0x329b4 hit ever targeted Task item 0x1f25f0 (or cd-rom 0x1f0dc0).** Only 0x1fd5f0.
+
+### 7.2 Failing item 0x1fd5f0 identity/source chain (FACT)
+
+- 0x1fd5f0 is the 0x32384-rejected item (type@+0x10e==0). Allocation/init: cleared frame 327 (`0x18a80/0x18a84`) and frame 330 (`0x14ad8/0x14adc`); initialized frame 330 by `0x31118/0x32b34..0x32b5c/0x32bcc/0x32bf4/0x32bf8/0x14b70` etc. `pc=0x32bcc` frame 330 sets `[item+0x98]=0x001fd520`.
+- `[0x001fd520]` context dump at 0x329a8 hit (frame 336): contains back-pointer `+0x44=0x001fd5f0`, name `"ControlPort"` at `+0x70`, and `+0x54=0x00000020 +0x58=0x0000000a +0x5c=0x00000001` (ControlPort-like context).
+- 0x329a8 source: byte loaded from `[item + r2 + 0xe9] = [0x1fd5f0 + 0xa + 0xe9] = 0x1fd6e3` is `0x00` (and was never written non-zero in 0..400f trace). Thus 0x329a8 legitimately (per its logic) stores type 0.
+
+### 7.3 Opera comparison (not executed)
+
+Not extended in this pass (would require local Opera instrument build/run). Existing OPERA_R21 traces do not log 0x3a480/0x3a490 or 0x329a8. Precise next experiment: on Opera+fixedBIOS (local, no push) break/log 0x3a480/0x3a490 and 0x329a8/0x329b4 with same fields (item,r1,r2,source,[item+0x98],[[+0x98]+0x54]) to see whether Opera sets a non-zero type for the corresponding ControlPort/failing item and via which path/value.
+
+### 7.4 Join / conclusion (bounded)
+
+- FACT: type2 Task dispatch/init runs (0x3a490 hit) and creates Task item 0x1f25f0, but type2 init code stores `+0x10c=0` (no type byte) and 0x329a8 is never called for it. cd-rom type1 init stores `+0x10c=0x800` (type 0x08). Task item type@10e remains 0 but 0x32384 is not called on 0x1f25f0 in this window.
+- FACT: actual 0x32384 failure is on ControlPort item 0x1fd5f0; 0x329a8 wrote type 0 because source byte `[item+r2+0xe9]` was 0.
+- INFERENCE: the remaining blocker is likely a missing/wrong ControlPort item type source (field at item+0xf3 / initialization path around frame 330-336) rather than Task-item type init. Emulator-boundary candidate not proven: need to identify what should set 0x1fd6e3 (or the ControlPort type source) and whether it depends on an emulated device/MMIO/NVRAM field. No product fix applied.
