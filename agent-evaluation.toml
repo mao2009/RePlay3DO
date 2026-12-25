@@ -1,13 +1,13 @@
-# Round 11 evaluation policy for RePlay3DO (Phase 2, PR #19).
+# Round 12 evaluation policy for RePlay3DO (Phase 2, PR #19).
 # Prepared and frozen before the Round 10 evaluated session (preparation commit).
 # Scores are evidence-gated:
 # a reward is only awarded when its required evidence is acceptable at HEAD.
 schema_version = 1
 
 [mission]
-id = "replay3do-round11-operator"
+id = "replay3do-round12-operator"
 objective = "TITLE_SCREEN_REACHED"
-description = "Prove the Operator stop root cause (CR-R10-01..10), run isolated S/I/N timing experiments, keep R10 results, and converge without game-specific hacks."
+description = "Prove the Operator stop root cause by direct folio-registration tracing (CR-R11-01..20), refine the CPU timing model with spec tests and one-variable experiments, keep R11 results, and converge without game-specific hacks."
 profile = "general-oss"
 
 [scope]
