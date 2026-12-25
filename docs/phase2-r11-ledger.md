@@ -28,7 +28,7 @@ line 29, N=4 default line 87; per-class charges cited in
 ROM fetch wait (fetch_cycles-1, DRAM counted in base S). Exception entry:
 1 + vector fetch wait (Arm60.cs charges S only; datasheet 2N+I not used).
 
-A/B (Psychic Detective Disc 1, oss BIOS, --no-audio):
+A/B (MEDIA-A-D1, oss BIOS, --no-audio):
 | run | cycles | instructions | SWI | FIQ | CD cmds | final PC |
 |---|---|---|---|---|---|---|
 | baseline 400f | 83,333,217 | 42,917,273 | 158 | 486 | 99 | 0x28518 |

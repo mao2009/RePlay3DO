@@ -12,7 +12,7 @@ concepts: []
 ---
 
 Observed against the Opera reference while it ran the external Opera Boot ROM
-and Psychic Detective Disc 1:
+and MEDIA-A-D1:
 
 * Commands are 7 bytes written to CLIO `0x580`.
 * Responses are read from `0x580`, terminated by `0xE3`.

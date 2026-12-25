@@ -5,7 +5,7 @@ Workers: `opencode-go/iceman-contributor-free` via Pi (fleet-confirmed).
 Free-tier billing: UNKNOWN.
 
 Base: PR #19 `phase2/r3-supervisor` R9 end `94687f5` (local == remote at start).
-Same local BIOS + Psychic Detective Disc 1, read-only.
+Same local BIOS + MEDIA-A-D1, read-only.
 
 ## Evaluator policy preparation (CR-R9-05)
 

@@ -6,8 +6,7 @@ in `pi --list-models` and in each run's fleet status; OpenCode CLI not used).
 Free-tier billing state could not be independently confirmed: UNKNOWN.
 
 Base: PR #19 `phase2/r3-supervisor` R7 end `43aa765` (== remote at round start;
-PR OPEN). Same local BIOS (oss-3do-bios, md5 `390f5e75…`) + Psychic Detective
-Disc 1 as R6/R7, read-only; no BIOS/disc bytes copied into the repo or artifacts.
+PR OPEN). Same local BIOS (oss-3do-bios, md5 `390f5e75…`) + MEDIA-A-D1 as R6/R7, read-only; no BIOS/disc bytes copied into the repo or artifacts.
 
 Note: the `toadfish` worktree directory was externally deleted mid-round and
 recreated by the Supervisor at the same path/branch/HEAD (verified clean);

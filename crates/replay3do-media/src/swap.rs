@@ -3,7 +3,7 @@
 //! The swap policy is a first-class, selectable part of the public API:
 //!
 //! * [`SwapPolicy::AutoReset`] - reset the machine after a disc change. This is
-//!   the default because Opera's Psychic Detective verification succeeded with
+//!   the default because Opera's MEDIA-A verification succeeded with
 //!   an automatic reset after each disc change (Disc 1->2, 2->3, 3->1) and
 //!   progress continued from NVRAM.
 //! * [`SwapPolicy::NoReset`] - keep running after the change (5DO-style).

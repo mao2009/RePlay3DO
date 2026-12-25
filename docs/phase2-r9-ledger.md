@@ -5,7 +5,7 @@ Workers: `opencode-go/iceman-contributor-free` via Pi subagents (confirmed in
 fleet status). Free-tier billing: UNKNOWN.
 
 Base: PR #19 `phase2/r3-supervisor` R8 end `5020382` (local == remote at start).
-Same local BIOS (md5 `390f5e75…`) + Psychic Detective Disc 1, read-only.
+Same local BIOS (md5 `390f5e75…`) + MEDIA-A-D1, read-only.
 
 ## Evaluator policy freeze (CR-R8-03)
 
