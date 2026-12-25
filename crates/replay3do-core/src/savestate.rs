@@ -1110,6 +1110,62 @@ mod tests {
     }
 
     #[test]
+    fn migrated_legacy_state_reencodes_as_valid_native_v9() {
+        // A legacy v8 state (no pbus_fifo field) decodes as a migration
+        // candidate (pbus_fifo == None). Re-encoding must emit a valid native
+        // v9 payload with an explicit rebuilt FIFO, and that payload must
+        // decode again without the v8-layout rejection.
+        let state = sample_state();
+        let legacy = SaveStateV8 {
+            version: 8,
+            cpu: state.cpu.clone(),
+            ram: state.ram.clone(),
+            rom_crc32: state.rom_crc32,
+            nvram: state.nvram.clone(),
+            madam: state.madam.clone(),
+            clio: state.clio.clone(),
+            cdrom: state.cdrom.clone(),
+            reset_request: state.reset_request,
+            rom_overlay: state.rom_overlay,
+            media_paths: state.media_paths.clone(),
+            media_index: state.media_index,
+            media_ejected: state.media_ejected,
+            media_selection: state.media_selection,
+            swap_policy: state.swap_policy.clone(),
+            frames: state.frames,
+            input_buttons: state.input_buttons,
+            input_connected: state.input_connected,
+            input_selected: state.input_selected,
+            frame_progress: state.frame_progress,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(STATE_MAGIC);
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&legacy).unwrap());
+
+        let decoded = SaveState::decode(&bytes).unwrap();
+        assert_eq!(decoded.pbus_fifo, None);
+
+        let bytes2 = decoded.encode();
+        let decoded2 = SaveState::decode(&bytes2).unwrap();
+        assert_eq!(decoded2.version, STATE_VERSION);
+
+        let expected_fifo = rebuild_pbus_fifo_bytes(decoded.input_buttons, decoded.input_connected);
+        assert_eq!(
+            decoded2.pbus_fifo.as_deref(),
+            Some(expected_fifo.as_slice())
+        );
+        assert!(expected_fifo.len() <= PBUS_FIFO_MAX_BYTES);
+
+        // Re-encoded native v9 must remain stable across a further round trip.
+        let bytes3 = decoded2.encode();
+        let decoded3 = SaveState::decode(&bytes3).unwrap();
+        assert_eq!(decoded3.version, STATE_VERSION);
+        assert_eq!(decoded3.pbus_fifo, decoded2.pbus_fifo);
+        assert_eq!(bytes3, bytes2);
+    }
+
+    #[test]
     fn oversized_pbus_fifo_is_rejected() {
         // CR-R6-01 (review R7-02): the v9 FIFO remainder is bounded;
         // a crafted oversized remainder must be rejected on decode.

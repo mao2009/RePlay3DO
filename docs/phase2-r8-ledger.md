@@ -89,7 +89,10 @@ return (next round: capture that return's context on both sides).
   measured (item 4); no clock constants changed (no causal proof).
 - CR-R7-09 RESOLVED as downstream bookkeeping (item 1): first missing write is
   allocation #7 (`0x26ed0 -> 0x3f00`, ref f100), not a flag-value bug.
-- CR-R7-10 PENDING at ledger commit: independent review of final HEAD follows.
+- CR-R7-10 DONE: independent review at `357e417` (read-only, separate session):
+  APPROVE_WITH_FOLLOWUPS, 0 MERGE_BLOCKER, 1 MINOR (R8-F1: missing
+  migrated-then-reencoded round-trip test) — addressed by
+  `migrated_legacy_state_reencodes_as_valid_native_v9`; final HEAD re-reviewed.
 - CR-R7-11 OPEN (Owner): `cargo deny check licenses` still FAILs — all 12
   first-party crates lack license metadata; no metadata fabricated, no deny
   exceptions added. MIT adoption still needs Owner decision.
@@ -116,13 +119,16 @@ in fleet status, Pi route, cwd = this worktree.
 | W2 | CR-R7-09 flag scout | FAILED first attempt (no output); retry produced trace files but wrong summary parse; Supervisor reran and produced transitions |
 | W3 | CR-R7-08 CD scout | FAILED: degenerated/stalled, stopped; Supervisor ran CD experiment |
 | W4/W5/W7 | timing/DSP/license scouts | Supervisor-executed (code reading + local runs) |
+| W8 | Independent reviewer (CR-R7-10) | SUCCESS: APPROVE_WITH_FOLLOWUPS at `357e417`, 0 blockers (no-shell limitation recorded) |
+| W8b | Narrow re-review attempt | Interrupted by Supervisor after W8 completed; not counted |
+| W9 | R8-F1 round-trip test | SUCCESS: test added, 35 savestate tests pass |
 
 Supervisor substitution is recorded, not hidden. No paid-model worker
 substitution was used.
 
 ## Quality gates at ledger HEAD (local)
 
-- Workspace tests: 589 passed (586 baseline + 3 new), 0 failed.
+- Workspace tests: 590 passed (586 baseline + 4 new), 0 failed.
 - `cargo fmt --all -- --check`: PASS.
 - Clippy: PASS (pre-existing warnings only).
 - Release libretro build: PASS; libretro ABI 25/25.
