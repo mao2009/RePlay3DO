@@ -893,7 +893,14 @@ impl DeviceBus {
                         let shift = (3 - (addr & 3)) * 8;
                         let old = self.cdrom.rmw_base(off & !3);
                         let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
-                        self.cdrom.write(off & !3, new, &mut self.media);
+                        let is_poll = (off & !3) >= 0x540 && (off & !3) < 0x580;
+                        let written_sets_reset =
+                            (((value & 0xFF) as u32) << shift) & crate::cdrom::POLL_RESET != 0;
+                        if is_poll && (new & crate::cdrom::POLL_RESET) != 0 && !written_sets_reset {
+                            self.cdrom.write_poll_merged_upper(new);
+                        } else {
+                            self.cdrom.write(off & !3, new, &mut self.media);
+                        }
                     }
                     _ => {
                         let shift = (3 - (addr & 3)) * 8;
@@ -1004,7 +1011,14 @@ impl DeviceBus {
                         let shift = if addr & 2 == 0 { 16 } else { 0 };
                         let old = self.cdrom.rmw_base(off & !3);
                         let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
-                        self.cdrom.write(off & !3, new, &mut self.media);
+                        let is_poll = (off & !3) >= 0x540 && (off & !3) < 0x580;
+                        let written_sets_reset =
+                            (((value & 0xFFFF) as u32) << shift) & crate::cdrom::POLL_RESET != 0;
+                        if is_poll && (new & crate::cdrom::POLL_RESET) != 0 && !written_sets_reset {
+                            self.cdrom.write_poll_merged_upper(new);
+                        } else {
+                            self.cdrom.write(off & !3, new, &mut self.media);
+                        }
                     }
                     _ => {
                         let shift = if addr & 2 == 0 { 16 } else { 0 };
@@ -1313,6 +1327,64 @@ mod tests {
             b.cdrom.queued_status(),
             status_before,
             "upper-halfword RMW must not re-trigger poll reset"
+        );
+    }
+
+    #[test]
+    fn xbus_poll_upper_lane_rmw_preserves_reset_latch_without_retrigger() {
+        let mut b = bus();
+        let select = CLIO_BASE + 0x500;
+        let poll = CLIO_BASE + 0x540;
+        b.write32(select, 0);
+
+        // Latch reset bit (triggers reset) so bit 3 is stored in poll latch.
+        b.write32(poll, crate::cdrom::POLL_RESET);
+        assert_eq!(
+            b.read32(poll) & 0x0F,
+            crate::cdrom::POLL_RESET,
+            "setup: reset bit3 latched/readable"
+        );
+
+        // Queue a response so we can detect spurious reset.
+        for byte in [0x83u32, 0, 0, 0, 0, 0, 0] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        let status_before = b.cdrom.queued_status();
+        assert!(status_before > 0, "setup: READ_ID response queued");
+
+        // Upper-lane byte RMW must preserve bit3 latch readback and must NOT
+        // re-trigger reset.
+        b.write8(poll, 0x00); // MSB
+        assert_eq!(
+            b.read32(poll) & 0x0F,
+            crate::cdrom::POLL_RESET,
+            "MSB RMW must preserve reset bit3 latch readback"
+        );
+        assert_eq!(
+            b.cdrom.queued_status(),
+            status_before,
+            "MSB RMW must not re-trigger poll reset"
+        );
+
+        // Upper-lane halfword RMW likewise.
+        b.write16(poll, 0x0000);
+        assert_eq!(
+            b.read32(poll) & 0x0F,
+            crate::cdrom::POLL_RESET,
+            "upper-halfword RMW must preserve reset bit3 latch readback"
+        );
+        assert_eq!(
+            b.cdrom.queued_status(),
+            status_before,
+            "upper-halfword RMW must not re-trigger poll reset"
+        );
+
+        // Explicit bit3 write still triggers reset.
+        b.write32(poll, crate::cdrom::POLL_RESET);
+        assert_eq!(
+            b.cdrom.queued_status(),
+            0,
+            "explicit bit3 write must still trigger reset"
         );
     }
 
