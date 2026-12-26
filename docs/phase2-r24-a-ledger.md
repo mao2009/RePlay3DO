@@ -380,3 +380,24 @@ Fixed BIOS + MEDIA-B-D1, `debug --frames 1500 --break-pc 0x3fa28`: frame 812, `r
 - OBSERVED: true non-tracing baseline takes READ path (03004d08 frame 31), not init path (03004990).
 - NOT PROVEN: hardware-observed input causing 0x5000-struct path selection.
 - NOT PROVEN: trace-observer effect mechanism (timing/interrupt difference) — only effect observed.
+
+## Iteration 9 (0x5000 writer / pre-queued response read)
+
+### 0x5000 struct writer chain (OBSERVED, non-tracing debug + ROM code trace for understanding)
+- Frame 30 pc 0x03003a60: [0x5000]=0x00000000 [0x5004]=0x0004e3c4 [0x5008]=0x00000000 [0x500c]=0x00000000 (partial init).
+- Frame 31 pc 0x03004dcc: [0x5000]=0x00000001 [0x5004]=0x0004e3c4 [0x5008]=0x00000096 [0x500c]=0x015a5a5a [0x5010]=0x5a5a0100 ...
+- Frame 33 pc 0x03003a58: [0x500c]=0x0f0d0205 [0x5010]=0x00000000 [0x5014]=0x00000001 [0x5018]=0x0000176c.
+
+Gate at 0x03002734 reads [0x5000]==1, [0x5004]==0x4e3c4, [0x5008]==0x96 and takes READ path (03004c04).
+
+### ROM reads pre-queued response (OBSERVED)
+- Around the frame-31 decision, ROM code reads a response/status sequence yielding bytes 0x10 and 0xe3 (status byte) and tests status bit 0x10 (DRIVE_STATUS_ERROR). 0xe3 has no error bit -> treated as success/non-error response.
+- This is consistent with the pre-queued 2-byte response (`10 e3`) observed at frame 48 drain. The ROM consumes it earlier (frame ~31 window) and sets 0x5000 struct accordingly.
+
+### Still unknown
+- Source of the pre-queued `10 e3` response (no MMIO command write before frame 48). Needs instrumented push_response/write_command/reset/disc-load path with non-perturbing logging.
+- Why poll readback was 0x10 (not 0x1F) at frame 48 despite init poll=0x0F.
+- Opera 0x5000 struct values/gate outcome not captured this iteration.
+
+### Verdict
+NOT PROVEN. Evidence points to a spurious pre-queued READ response present at boot being consumed by ROM, steering 0x5000 struct to READ path.
