@@ -1,6 +1,6 @@
 //! NVRAM (32 KiB battery-backed save memory).
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,11 @@ pub struct Nvram {
     #[serde(skip)]
     pub path: Option<PathBuf>,
     pub dirty: bool,
+    /// Source file was larger than the 32 KiB device window when loaded
+    /// (CR23-01). Only a save back to this same oversized source path preserves
+    /// trailing bytes by writing in place without truncation.
+    #[serde(skip, default)]
+    source_oversized: bool,
 }
 
 impl Default for Nvram {
@@ -63,19 +68,26 @@ impl Nvram {
             data: vec![0; NVRAM_SIZE],
             path: None,
             dirty: false,
+            source_oversized: false,
         };
         nvram.format();
         nvram
     }
 
     /// Load NVRAM from a file (32 KiB). A missing or short file is zero padded
-    /// and an oversized file is truncated. At most [`NVRAM_SIZE`] bytes are
-    /// read so a corrupt file cannot force an unbounded allocation.
+    /// and an oversized file is truncated to the 32 KiB device window. At most
+    /// [`NVRAM_SIZE`] bytes are read so a corrupt file cannot force an
+    /// unbounded allocation; bytes beyond the device window are not mapped
+    /// into `data` (and are preserved on save by [`Self::save`]).
     ///
     /// Auto-formatting is limited to clearly-uninitialized images (CR22-01):
     /// (a) missing file, (b) empty file, (c) regular-size (32 KiB) all-zero
-    /// image. Any image with content that fails identification is preserved
-    /// byte-for-byte so a corrupt/partial save is never destroyed by load.
+    /// image. Size anomalies are treated conservatively: short all-zero files
+    /// and oversized all-zero files are *not* auto-formatted because their size
+    /// is not a canonical blank 32 KiB image (they may be truncated/corrupt).
+    /// Any image with content that fails identification is preserved
+    /// byte-for-byte in the 32 KiB device window so a corrupt/partial save is
+    /// never destroyed by load.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut data = Vec::with_capacity(NVRAM_SIZE);
@@ -96,12 +108,14 @@ impl Nvram {
         let was_missing = source_len.is_none();
         let was_empty = source_len == Some(0);
         let was_regular_size = source_len == Some(NVRAM_SIZE as u64);
+        let was_oversized = source_len.map_or(false, |n| n > NVRAM_SIZE as u64);
         data.resize(NVRAM_SIZE, 0);
 
         let mut nvram = Self {
             data,
             path: Some(path),
             dirty: false,
+            source_oversized: was_oversized,
         };
         if !nvram.is_initialized() {
             let is_all_zero = nvram.data.iter().all(|&b| b == 0);
@@ -226,6 +240,15 @@ impl Nvram {
         }
     }
 
+    /// Persist the 32 KiB NVRAM device image.
+    ///
+    /// For a normal (non-oversized-source) save this writes a canonical 32 KiB
+    /// file. When saving back to the same path that was loaded as an oversized
+    /// source image, the 32 KiB device window is written in place without
+    /// truncation so bytes beyond the device window are preserved (CR23-01):
+    /// those tail bytes are outside the 3DO NVRAM device model and are never
+    /// mapped into `data`, but truncating them on a guest-write save would
+    /// silently destroy unrelated file content.
     pub fn save(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -233,14 +256,33 @@ impl Nvram {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        // Persist exactly one 32 KiB image even if `data` was replaced or
-        // deserialized with a different length.
+        // Persist exactly one 32 KiB device image even if `data` was replaced
+        // or deserialized with a different length.
         if self.data.len() != NVRAM_SIZE {
             self.data.resize(NVRAM_SIZE, 0);
         }
-        std::fs::write(path, &self.data)?;
+        let same_oversized_source = self.source_oversized && self.path.as_deref() == Some(path);
+        if same_oversized_source {
+            // Write the device window in place; keep any trailing bytes.
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(path)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&self.data)?;
+            file.flush()?;
+        } else {
+            // Canonical 32 KiB image.
+            std::fs::write(path, &self.data)?;
+        }
         self.path = Some(path.to_path_buf());
         self.dirty = false;
+        // A save to a different path materializes a canonical 32 KiB image at
+        // that path; the old oversized-source tail association no longer applies.
+        if !same_oversized_source {
+            self.source_oversized = false;
+        }
         Ok(())
     }
 
@@ -389,6 +431,113 @@ mod tests {
         assert!(!nvram.dirty);
     }
 
+    // CR23-01: oversized tail bytes are outside the 32KiB device window and are
+    // not mapped into `data`, but a guest-write save must not silently destroy
+    // them. The in-place save preserves trailing bytes.
+    #[test]
+    fn oversized_content_save_preserves_tail_bytes() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge-tail.nvram");
+        let tail: Vec<u8> = (0..4096)
+            .map(|i| (0xA0u8).wrapping_add((i % 31) as u8))
+            .collect();
+        let mut image: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        image.extend_from_slice(&tail);
+        assert_eq!(image.len(), NVRAM_SIZE + tail.len());
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        assert_eq!(
+            nvram.data.as_slice(),
+            &image[..NVRAM_SIZE],
+            "device window preserved on load"
+        );
+        assert!(!nvram.dirty);
+
+        // Guest-style write makes the image dirty, then save through the real
+        // auto-persist path (save_if_dirty), as machine/libretro/cli use.
+        nvram.write(20, 0x5C);
+        assert!(nvram.dirty);
+        nvram.save_if_dirty().unwrap();
+        assert!(!nvram.dirty);
+
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(
+            raw.len(),
+            NVRAM_SIZE + tail.len(),
+            "tail bytes must survive a guest-write save"
+        );
+        assert_eq!(&raw[..20], &image[..20], "untouched device bytes preserved");
+        assert_eq!(raw[20], 0x5C, "guest write persisted");
+        assert_eq!(
+            &raw[21..NVRAM_SIZE],
+            &image[21..NVRAM_SIZE],
+            "untouched device bytes preserved"
+        );
+        assert_eq!(
+            &raw[NVRAM_SIZE..],
+            tail.as_slice(),
+            "tail bytes beyond device window preserved exactly"
+        );
+
+        // Reload: the 32KiB device window reflects the saved state.
+        let reloaded = Nvram::load(&path).unwrap();
+        assert_eq!(reloaded.data[20], 0x5C);
+        assert_eq!(&reloaded.data[..20], &image[..20]);
+        assert!(!reloaded.dirty);
+    }
+
+    // CR23-02 matrix: short all-zero is a size anomaly (not a canonical blank
+    // 32KiB image). Preserve conservatively; do not auto-format.
+    #[test]
+    fn one_byte_zero_is_preserved_not_formatted() {
+        let dir = TempDir::new();
+        let path = dir.path().join("one-zero.nvram");
+        std::fs::write(&path, [0u8]).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert_eq!(nvram.data.len(), NVRAM_SIZE);
+        assert!(
+            !nvram.is_initialized(),
+            "1-byte zero image must not be auto-formatted (size anomaly)"
+        );
+        assert!(nvram.data.iter().all(|&b| b == 0));
+        assert!(!nvram.dirty);
+    }
+
+    // CR23-02 matrix: short all-zero (non-empty, non-regular-size) is preserved.
+    #[test]
+    fn short_all_zero_image_is_preserved_not_formatted() {
+        let dir = TempDir::new();
+        let path = dir.path().join("short-zero.nvram");
+        std::fs::write(&path, vec![0u8; 128]).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert_eq!(nvram.data.len(), NVRAM_SIZE);
+        assert!(
+            !nvram.is_initialized(),
+            "short all-zero image must not be auto-formatted (size anomaly)"
+        );
+        assert!(nvram.data.iter().all(|&b| b == 0));
+        assert!(!nvram.dirty);
+    }
+
+    // CR23-02 matrix: oversized all-zero is preserved (size anomaly; the
+    // device-window bytes are zero but the source is not a canonical 32KiB
+    // blank image).
+    #[test]
+    fn oversized_all_zero_image_is_preserved_not_formatted() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge-zero.nvram");
+        std::fs::write(&path, vec![0u8; NVRAM_SIZE + 512]).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert_eq!(nvram.data.len(), NVRAM_SIZE);
+        assert!(
+            !nvram.is_initialized(),
+            "oversized all-zero image must not be auto-formatted (size anomaly)"
+        );
+        assert!(nvram.data.iter().all(|&b| b == 0));
+        assert!(!nvram.dirty);
+    }
+
     #[test]
     fn partial_header_corruption_is_preserved() {
         let dir = TempDir::new();
@@ -490,6 +639,7 @@ mod tests {
             data: vec![1, 2],
             path: None,
             dirty: false,
+            source_oversized: false,
         };
         assert_eq!(nvram.read(0), 1);
         assert_eq!(nvram.read(7), 0);
