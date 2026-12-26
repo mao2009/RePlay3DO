@@ -1101,6 +1101,26 @@ impl Cdrom {
         leadout != 0 && lba < leadout && count <= leadout - lba
     }
 
+    /// Read-side base for a bus subword RMW merge.
+    ///
+    /// Unlike [`read`], this returns only the latched write-state for registers
+    /// whose read value includes dynamic status or write-1-to-act command bits.
+    /// Using the full read value as an RMW base would re-trigger command bits
+    /// (poll reset bit 3, power-on clear bit 7) or fold read-only status bits
+    /// into a merged write.
+    pub fn rmw_base(&self, offset: u32) -> u32 {
+        match offset {
+            0x500..=0x53F => self.selected,
+            // Enable latch only (bits 0-2). Exclude reset bit 3 and the
+            // power-on bit 7: both are write commands, so preserving them from
+            // a read-back would re-trigger reset / clear power on an unrelated
+            // subword write. Condition bits are read-only and must not be
+            // merged into a write either.
+            0x540..=0x57F => self.poll & 0x07,
+            _ => 0,
+        }
+    }
+
     /// Write a CD-ROM register.
     pub fn write(&mut self, offset: u32, value: u32, media: &mut MediaManager) {
         match offset {

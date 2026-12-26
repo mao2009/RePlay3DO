@@ -891,7 +891,7 @@ impl DeviceBus {
                         // the byte into its big-endian lane (same RMW contract as
                         // other MMIO, see docs/verification.md CR-07).
                         let shift = (3 - (addr & 3)) * 8;
-                        let old = self.cdrom.read(off & !3, &mut self.media);
+                        let old = self.cdrom.rmw_base(off & !3);
                         let new = (old & !(0xFF << shift)) | ((value & 0xFF) << shift);
                         self.cdrom.write(off & !3, new, &mut self.media);
                     }
@@ -1002,7 +1002,7 @@ impl DeviceBus {
                         // the halfword into its big-endian lane (same RMW contract
                         // as other MMIO, see docs/verification.md CR-07).
                         let shift = if addr & 2 == 0 { 16 } else { 0 };
-                        let old = self.cdrom.read(off & !3, &mut self.media);
+                        let old = self.cdrom.rmw_base(off & !3);
                         let new = (old & !(0xFFFF << shift)) | ((value & 0xFFFF) << shift);
                         self.cdrom.write(off & !3, new, &mut self.media);
                     }
@@ -1187,6 +1187,37 @@ mod tests {
     }
 
     #[test]
+    fn preserved_nvram_content_survives_guest_write_and_save_via_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.nvram");
+        // Content-bearing invalid image (must NOT be auto-formatted on load).
+        let mut image = vec![0u8; NVRAM_SIZE];
+        image[10] = 0xAA;
+        image[11] = 0xBB;
+        image[200] = 0xCC;
+        std::fs::write(&path, &image).unwrap();
+
+        let nvram = Nvram::load(&path).unwrap();
+        assert!(!nvram.is_initialized(), "setup: preserved, not formatted");
+        let mut b = DeviceBus::new(
+            BiosImage::absent(),
+            MediaManager::new(replay3do_media::SwapPolicy::AutoReset),
+            nvram,
+        );
+
+        // Guest write to one NVRAM word-slot via bus API.
+        b.write8(NVRAM_BASE + 20 * 4, 0x5C); // cell 20
+        b.nvram.save_if_dirty().unwrap();
+
+        let reloaded = Nvram::load(&path).unwrap();
+        assert_eq!(reloaded.data[10], 0xAA, "pre-existing byte preserved");
+        assert_eq!(reloaded.data[11], 0xBB, "pre-existing byte preserved");
+        assert_eq!(reloaded.data[200], 0xCC, "pre-existing byte preserved");
+        assert_eq!(reloaded.data[20], 0x5C, "guest-written cell persisted");
+        assert!(!reloaded.dirty);
+    }
+
+    #[test]
     fn diag_port_subword_accesses_match_word_contract() {
         let mut b = bus();
         // Word write pushes the low byte (existing contract).
@@ -1246,6 +1277,153 @@ mod tests {
             after & 0x0F,
             0x03,
             "high-byte poll write must not be interpreted as a raw poll value"
+        );
+    }
+
+    #[test]
+    fn xbus_poll_rmw_does_not_retrigger_reset_from_latched_bit() {
+        let mut b = bus();
+        let select = CLIO_BASE + 0x500;
+        let poll = CLIO_BASE + 0x540;
+        b.write32(select, 0); // drive selected
+
+        // Latch reset bit (clears FIFOs) so bit 3 is stored in the poll latch.
+        b.write32(poll, crate::cdrom::POLL_RESET);
+        assert_eq!(b.read32(poll) & 0x0F, crate::cdrom::POLL_RESET);
+
+        // Produce an active response while reset bit remains latched.
+        for byte in [0x83u32, 0, 0, 0, 0, 0, 0] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        let status_before = b.cdrom.queued_status();
+        assert!(status_before > 0, "setup: READ_ID response queued");
+
+        // Upper-lane byte RMW must not re-trigger reset (bit 3 was latched in
+        // the read-back) and must not destroy the queued response.
+        b.write8(poll, 0x00); // MSB
+        assert_eq!(
+            b.cdrom.queued_status(),
+            status_before,
+            "MSB RMW must not re-trigger poll reset and destroy queued response"
+        );
+
+        // Upper-lane halfword RMW likewise.
+        b.write16(poll, 0x0000);
+        assert_eq!(
+            b.cdrom.queued_status(),
+            status_before,
+            "upper-halfword RMW must not re-trigger poll reset"
+        );
+    }
+
+    #[test]
+    fn xbus_poll_rmw_does_not_clear_power_on_from_readback_bit() {
+        let mut b = bus();
+        let select = CLIO_BASE + 0x500;
+        let poll = CLIO_BASE + 0x540;
+        b.write32(select, 0);
+
+        // Simulate power-on state (write-1-to-clear command bit is latched as on).
+        b.cdrom.poll |= crate::cdrom::POLL_POWER_ON;
+        assert_ne!(
+            b.read32(poll) & crate::cdrom::POLL_POWER_ON,
+            0,
+            "setup: power-on set"
+        );
+
+        // Unrelated upper-lane RMW must not clear power-on.
+        b.write8(poll, 0x00); // MSB
+        assert_ne!(
+            b.cdrom.poll & crate::cdrom::POLL_POWER_ON,
+            0,
+            "MSB RMW must not clear power-on"
+        );
+        b.write16(poll, 0x0000); // upper half
+        assert_ne!(
+            b.cdrom.poll & crate::cdrom::POLL_POWER_ON,
+            0,
+            "upper-halfword RMW must not clear power-on"
+        );
+
+        // An explicit low-byte write containing bit 7 still clears power-on.
+        b.write8(poll + 3, crate::cdrom::POLL_POWER_ON as u32);
+        assert_eq!(
+            b.cdrom.poll & crate::cdrom::POLL_POWER_ON,
+            0,
+            "explicit LSB write with bit 7 must clear power-on"
+        );
+    }
+
+    #[test]
+    fn xbus_select_latch_preserved_across_poll_rmw_and_fifo_survives() {
+        let mut b = bus();
+        let select = CLIO_BASE + 0x500;
+        let poll = CLIO_BASE + 0x540;
+
+        // Select a non-default device id and confirm subword RMW preserves it.
+        b.write32(select, 0x0000_0005);
+        b.write8(poll, 0x00); // unrelated poll RMW
+        b.write16(poll, 0x0000);
+        assert_eq!(
+            b.read32(select) & 0x0F,
+            0x5,
+            "select latch must survive unrelated poll RMW writes"
+        );
+
+        // Subword writes to select preserve other lanes and read back consistently.
+        b.write32(select, 0x1122_3344);
+        b.write8(select + 1, 0xAA); // byte lane 1 (big-endian)
+        assert_eq!(b.read32(select), 0x11AA_3344);
+        b.write16(select + 2, 0xBEEF); // lower half
+        assert_eq!(b.read32(select), 0x11AA_BEEF);
+        assert_eq!(b.cdrom.selected, 0x11AA_BEEF);
+
+        // FIFO content survives RMW ops on non-FIFO XBUS registers.
+        b.write32(select, 0); // drive
+        for byte in [0x83u32, 0, 0, 0, 0, 0, 0] {
+            b.write8(CLIO_BASE + 0x580, byte);
+        }
+        let queued = b.cdrom.queued_status();
+        assert!(queued > 0);
+        b.write8(select, 0x00); // RMW on select
+        b.write16(poll, 0x0000); // RMW on poll
+        assert_eq!(
+            b.cdrom.queued_status(),
+            queued,
+            "response FIFO must survive unrelated non-FIFO RMW writes"
+        );
+        // Response bytes are still readable.
+        let first = b.read8(CLIO_BASE + 0x580);
+        assert_eq!(first, 0x83, "READ_ID opcode byte preserved after RMW ops");
+    }
+
+    #[test]
+    fn xbus_data_fifo_survives_non_fifo_rmw_ops() {
+        let (mut b, _dir, image) = iso_bus();
+        let select = CLIO_BASE + 0x500;
+        let poll = CLIO_BASE + 0x540;
+        b.write32(select, 0);
+        request_one_sector(&mut b);
+        // Force a sector fetch into the FIFO by reading one byte.
+        let first = b.read8(CLIO_BASE + 0x5C0);
+        assert_eq!(first, image[0] as u32);
+        let queued_before = b.cdrom.queued_bytes();
+        assert!(queued_before > 0, "setup: data bytes queued");
+
+        // RMW on non-FIFO registers must not disturb the data FIFO.
+        b.write8(select, 0x00);
+        b.write16(select, 0x0000);
+        b.write8(poll, 0x00);
+        b.write16(poll, 0x0000);
+        assert_eq!(
+            b.cdrom.queued_bytes(),
+            queued_before,
+            "data FIFO size preserved"
+        );
+        let second = b.read8(CLIO_BASE + 0x5C0);
+        assert_eq!(
+            second, image[1] as u32,
+            "data FIFO content preserved after RMW"
         );
     }
 

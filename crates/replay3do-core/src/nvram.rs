@@ -72,33 +72,55 @@ impl Nvram {
     /// and an oversized file is truncated. At most [`NVRAM_SIZE`] bytes are
     /// read so a corrupt file cannot force an unbounded allocation.
     ///
-    /// If the resulting image is not a valid 3DO NVRAM filesystem (e.g. missing
-    /// or unformatted), it is formatted with a fresh DiscLabel so the OS can
-    /// recognize the NVRAM device descriptor.
+    /// Auto-formatting is limited to clearly-uninitialized images (CR22-01):
+    /// (a) missing file, (b) empty file, (c) regular-size (32 KiB) all-zero
+    /// image. Any image with content that fails identification is preserved
+    /// byte-for-byte so a corrupt/partial save is never destroyed by load.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut data = Vec::with_capacity(NVRAM_SIZE);
+        let mut source_len: Option<u64> = None;
         match std::fs::File::open(&path) {
             Ok(file) => {
+                source_len = file.metadata().ok().map(|m| m.len());
                 file.take(NVRAM_SIZE as u64).read_to_end(&mut data)?;
+                if source_len.is_none() {
+                    // Metadata unavailable: fall back to bytes read so an
+                    // empty read is still treated as "empty file".
+                    source_len = Some(data.len() as u64);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        let was_missing = source_len.is_none();
+        let was_empty = source_len == Some(0);
+        let was_regular_size = source_len == Some(NVRAM_SIZE as u64);
         data.resize(NVRAM_SIZE, 0);
+
         let mut nvram = Self {
             data,
             path: Some(path),
             dirty: false,
         };
-        nvram.format_if_uninitialized();
+        if !nvram.is_initialized() {
+            let is_all_zero = nvram.data.iter().all(|&b| b == 0);
+            let clearly_uninitialized =
+                was_missing || was_empty || (was_regular_size && is_all_zero);
+            if clearly_uninitialized {
+                nvram.format();
+            }
+            // else: content image with invalid/partial header — preserve bytes
+            // exactly (CR22-01/04). Do not destroy potentially real save data.
+        }
         Ok(nvram)
     }
 
     /// Returns true when the NVRAM begins with a valid 3DO DiscLabel.
     ///
-    /// This matches the 3DO "format" tool's volume header check: record type 1,
-    /// five 'Z' (0x5A) sync bytes, and linked-memory volume structure version 2.
+    /// This is the identification check (CR22-02): record type 1, five 'Z'
+    /// (0x5A) sync bytes, and linked-memory volume structure version 2. It
+    /// does not prove full structural integrity; see [`is_structurally_sane`].
     pub fn is_initialized(&self) -> bool {
         if self.data.len() < 132 {
             return false;
@@ -112,6 +134,38 @@ impl Nvram {
         self.data[1..1 + VOLUME_SYNC_BYTE_LEN]
             .iter()
             .all(|&b| b == VOLUME_SYNC_BYTE)
+    }
+
+    /// Light structural sanity check beyond DiscLabel identification (CR22-02).
+    ///
+    /// A false result means the image is suspicious (header may be valid but
+    /// anchor/free block fingerprints or counts are inconsistent). Callers must
+    /// preserve content rather than auto-formatting it.
+    pub fn is_structurally_sane(&self) -> bool {
+        if !self.is_initialized() || self.data.len() != NVRAM_SIZE {
+            return false;
+        }
+        let anchor = 132usize;
+        let read_u32 = |off: usize| -> u32 {
+            let s = &self.data[off..off + 4];
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        };
+        if read_u32(anchor) != FINGERPRINT_ANCHORBLOCK {
+            return false;
+        }
+        // anchor blockcount/headerblockcount are 20 in the canonical layout.
+        if read_u32(anchor + 12) != 20 || read_u32(anchor + 16) != 20 {
+            return false;
+        }
+        let free = anchor + 20;
+        if read_u32(free) != FINGERPRINT_FREEBLOCK {
+            return false;
+        }
+        // free block's forward/back links point at the label/anchor.
+        if read_u32(free + 4) != anchor as u32 || read_u32(free + 8) != anchor as u32 {
+            return false;
+        }
+        true
     }
 
     /// Format the NVRAM as an empty 3DO linked-memory filesystem.
@@ -163,9 +217,11 @@ impl Nvram {
         // Do not mark dirty: formatting is initialization, not a guest save.
     }
 
-    /// Format only when the current contents are not a valid 3DO NVRAM image.
+    /// Format only when the current contents are a clearly-uninitialized blank
+    /// image (no DiscLabel identification and all-zero content). Content-bearing
+    /// images that fail identification are preserved (CR22-01).
     pub fn format_if_uninitialized(&mut self) {
-        if !self.is_initialized() {
+        if !self.is_initialized() && self.data.iter().all(|&b| b == 0) {
             self.format();
         }
     }
@@ -274,11 +330,10 @@ mod tests {
     }
 
     #[test]
-    fn uninitialized_file_is_formatted() {
+    fn empty_file_loads_as_formatted_image() {
         let dir = TempDir::new();
-        let path = dir.path().join("short.nvram");
-        // A short/garbage file is not a valid 3DO NVRAM label.
-        std::fs::write(&path, [1u8, 2, 3]).unwrap();
+        let path = dir.path().join("empty.nvram");
+        std::fs::write(&path, []).unwrap();
         let nvram = Nvram::load(&path).unwrap();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
         assert!(nvram.is_initialized());
@@ -286,14 +341,121 @@ mod tests {
     }
 
     #[test]
-    fn oversized_uninitialized_file_is_truncated_then_formatted() {
+    fn regular_size_all_zero_loads_as_formatted_image() {
+        let dir = TempDir::new();
+        let path = dir.path().join("zero32k.nvram");
+        std::fs::write(&path, vec![0u8; NVRAM_SIZE]).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert!(nvram.is_initialized());
+        assert!(!nvram.dirty);
+        assert_eq!(nvram.data[0], 1);
+        assert_eq!(&nvram.data[1..6], &[b'Z'; 5]);
+    }
+
+    #[test]
+    fn short_content_image_is_preserved_not_formatted() {
+        let dir = TempDir::new();
+        let path = dir.path().join("short.nvram");
+        // A short/garbage file has content bytes; CR22-01 must not destroy it.
+        std::fs::write(&path, [1u8, 2, 3]).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert_eq!(nvram.data.len(), NVRAM_SIZE);
+        assert!(
+            !nvram.is_initialized(),
+            "content image must not be auto-formatted"
+        );
+        assert_eq!(&nvram.data[..3], &[1, 2, 3]);
+        assert!(
+            nvram.data[3..].iter().all(|&b| b == 0),
+            "tail is zero-padded"
+        );
+        assert!(!nvram.dirty);
+    }
+
+    #[test]
+    fn oversized_content_image_is_preserved_not_formatted() {
         let dir = TempDir::new();
         let path = dir.path().join("huge.nvram");
         let image: Vec<u8> = (0..NVRAM_SIZE + 4096).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &image).unwrap();
         let nvram = Nvram::load(&path).unwrap();
         assert_eq!(nvram.data.len(), NVRAM_SIZE);
-        assert!(nvram.is_initialized());
+        assert!(
+            !nvram.is_initialized(),
+            "oversized content image must not be auto-formatted"
+        );
+        // First 32KiB preserved exactly (truncation of read, not formatting).
+        assert_eq!(nvram.data.as_slice(), &image[..NVRAM_SIZE]);
+        assert!(!nvram.dirty);
+    }
+
+    #[test]
+    fn partial_header_corruption_is_preserved() {
+        let dir = TempDir::new();
+        let path = dir.path().join("partial.nvram");
+        let mut image = vec![0u8; NVRAM_SIZE];
+        // Some DiscLabel magic present but structure is invalid (wrong sync bytes).
+        image[0] = 1; // record type matches
+        image[1] = b'Z';
+        image[2] = b'X'; // broken sync byte
+        image[6] = 2; // volume structure matches
+        image[500] = 0xCC; // payload content
+        std::fs::write(&path, &image).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert!(!nvram.is_initialized());
+        assert_eq!(
+            nvram.data.as_slice(),
+            image.as_slice(),
+            "bytes preserved exactly"
+        );
+    }
+
+    #[test]
+    fn header_valid_but_structurally_dubious_is_preserved() {
+        let dir = TempDir::new();
+        let path = dir.path().join("dubious.nvram");
+        let mut image = vec![0u8; NVRAM_SIZE];
+        // Valid DiscLabel identification...
+        image[0] = 1;
+        for b in &mut image[1..6] {
+            *b = b'Z';
+        }
+        image[6] = 2;
+        // ...but anchor fingerprint/block counts are wrong (structurally dubious).
+        image[132] = 0xDE;
+        image[133] = 0xAD;
+        image[200] = 0x5A; // payload
+        std::fs::write(&path, &image).unwrap();
+        let nvram = Nvram::load(&path).unwrap();
+        assert!(nvram.is_initialized(), "identification passes");
+        assert!(!nvram.is_structurally_sane(), "structure is dubious");
+        assert_eq!(nvram.data[200], 0x5A, "content preserved");
+        assert_eq!(nvram.data[132], 0xDE);
+    }
+
+    #[test]
+    fn preserved_content_image_reload_persists_guest_write() {
+        let dir = TempDir::new();
+        let path = dir.path().join("persist.nvram");
+        // Start from a content-bearing invalid image (would have been destroyed before CR22-01).
+        let mut image = vec![0u8; NVRAM_SIZE];
+        image[10] = 0xAA;
+        image[11] = 0xBB;
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        assert!(!nvram.is_initialized());
+        assert_eq!(nvram.data[10], 0xAA);
+
+        // Guest-style write to one cell then save.
+        nvram.write(20, 0x5C);
+        nvram.save_if_dirty().unwrap();
+
+        let reloaded = Nvram::load(&path).unwrap();
+        assert_eq!(reloaded.data[10], 0xAA, "pre-existing byte preserved");
+        assert_eq!(reloaded.data[11], 0xBB, "pre-existing byte preserved");
+        assert_eq!(reloaded.data[20], 0x5C, "guest write persisted");
+        assert!(!reloaded.dirty);
     }
 
     #[test]
