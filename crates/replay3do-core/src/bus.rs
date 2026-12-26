@@ -1346,7 +1346,7 @@ mod tests {
         );
 
         // An explicit low-byte write containing bit 7 still clears power-on.
-        b.write8(poll + 3, crate::cdrom::POLL_POWER_ON as u32);
+        b.write8(poll + 3, crate::cdrom::POLL_POWER_ON);
         assert_eq!(
             b.cdrom.poll & crate::cdrom::POLL_POWER_ON,
             0,
