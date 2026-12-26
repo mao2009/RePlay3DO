@@ -199,3 +199,21 @@ UNKNOWN / NOT PROVEN (remaining root cause): why the guest issues command byte 0
 NOT PROVEN: no specific emulator-side wrong register/FIFO/poll/command-state behavior isolated for a safe minimal fix.
 
 No product fix applied. SWI 0x10025 still `r0=0xD13D1014` (fixed BIOS frame 812, pinned BIOS frame 929; raw JSON schema-inspected).
+
+## Iteration 4 (guest decision branch before ABORT)
+
+### RePlay+fixed BIOS (frame 512, same context 0x001fd520 / item 0x001fd5f0)
+
+FACT (watch 0x03400580:w=0x8 first hit was frame 41 ROM pc 0x03004d18; break at 0x2aa5c caught frame 512): ABORT byte write at `pc=0x2aa5c` (generic 0x2aa00 byte loop, count!=7 path), `r3=0x08 r0(src)=0x001fd6b8(item+0xc8) r1(remain)=0 r9(count)=1 lr=0x2aaf0 cpsr=0x200000d3`.
+FACT (instruction trace tail): 0x2aa70 (drain-then-send) called from 0x2b794 (`lr=0x2b798`), which is 0x2b738 handler case 3 (dispatch at 0x2bc1c `LDR pc,[r1,r5,lsl#2]` with r5=3). 0x2b738: loaded selector `ctx+0x36==0`, table[0]=`0x001fe830`, cleared `ctx+0x58` bit2, did SWI via 0x349e4/0x28170, then called 0x2aa70(ctx, table[0]).
+FACT (0x2aa70 behavior): selected device via 0x500/0x540, drained response FIFO while POLL_RESPONSE(0x10) set (loop: 0x2a288 check -> 0x2a948 read byte -> 0x2a288 check), then sent command from `ctx+0x44=0x001fd6b8` count `ctx+0x48=1`. Drain observed bytes read: `0x10` then `0xe3` (two bytes) before drain ended (POLL_RESPONSE cleared) and ABORT 0x08 was sent.
+FACT (context/command setup at send time): `ctx+0x44=0x001fd6b8` (item+0xc8), `ctx+0x48=1`, byte at item+0xc8 = `0x08`.
+
+### Interpretation
+
+OBSERVED: guest explicitly prepared and sent 1-byte ABORT (0x08) through the normal 0x2aa70 drain-then-send path; this is not an accidental FIFO desync in the send loop.
+OBSERVED: before ABORT, guest drained 2 response bytes (`0x10`, `0xe3`) from status FIFO. This matches a 2-byte response (e.g. SET_MODE/other tagged status ending `... 0xe3`) being consumed, after which guest chose to send ABORT.
+UNKNOWN / NOT PROVEN: the guest decision logic that selected handler case 3 / prepared ABORT after draining those bytes (upstream of 0x2b738) was not isolated; no differing emulator-produced poll/response value was proven as the cause (the drained bytes looked like a normal 2-byte response). Candidate remains timing/command-sequencing/state divergence causing guest to enter ABORT path.
+HYPOTHESIS: the drained 2-byte response content/meaning may differ from what guest expected (driving ABORT), but no Opera-side equivalent drain/branch capture was completed in this iteration.
+
+No product fix applied. SWI 0x10025 still fails (fixed 812 / pinned 929, D13D1014, raw schema-checked).
