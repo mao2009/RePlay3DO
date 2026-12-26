@@ -175,3 +175,27 @@ REFUTED: bad poll/FIFO pop semantics as an obvious cause (code matches observed 
 REFUTED: type-source-zero as cause (iteration 1).
 
 No product fix applied (defect not proven). SWI 0x10025 still `r0=0xD13D1014` (frame 929, pinned BIOS, raw JSON schema-checked) as in iteration 1.
+
+## Iteration 3 (same-BIOS control, command-stream comparison)
+
+### Same-BIOS control (methodology fix)
+
+FACT (RePlay + fixed BIOS `1f296771...`, same MEDIA-B-D1, fresh NVRAM):
+- `--watch 0x001fd574-0x001fd577:w=0x1f` => frame 512, `pc=0x2a9f8 r4=0x1f r3=0x001fd574 r7(end)=0x001fd6df ctx=0x001fd520` (same context/item/dest as pinned). 31-byte ABORT-sized copy confirmed.
+- `--break-pc 0x3fa28 --json` (schema-inspected `registers.r[0]`) => frame 812, `r0=0xD13D1014 r1=0x93 lr=0x3 pc=0x3fa28 cpsr=0x20000010` (FAIL, unchanged).
+- cd_trace (fixed BIOS): `command_byte` command=8 then `abort` event at frame 512 (pc 0x2aa2c, svc); `command 9 (SET_MODE)` full 7-byte packet follows at frame 513 (pc 0x2aa14 path). Same ABORT pattern as pinned (pinned was frame 629).
+
+FACT (Opera + fixed BIOS, same MEDIA-B-D1): 2-byte `09 e3` (SET_MODE) responses in equivalent window; no 31-byte copy observed; 0x3fa28 r0=0 on all observed hits (iteration 1/2).
+
+Conclusion (OBSERVED): divergence is NOT BIOS-version-specific. RePlay+fixed reproduces the same ABORT(31-byte) response / same SWI failure; same-BIOS comparison is valid.
+
+### ABORT source (code-level)
+
+FACT (RePlay cdrom.rs): `write_command()` executes ABORT immediately when first packet byte is 0x08 (`execute_immediate_abort()` -> `execute_abort()` builds 31-byte `[0x08, 0x00...0x00, drive_status]`, `ABORT_FLUSH_RESPONSE_LEN=31`) and clears response FIFO before pushing.
+FACT (Opera cdrom reference, read-only): `opera_cdrom_send_cmd()` also triggers on `(cd_->cmd_idx >= 7) || (cd_->cmd[0] == 0x08)` and `cdrom_cmd_abort()` builds padded tagged ABORT response (`CDROM_ABORT_FLUSH_STATUS_LEN`). Immediate-ABORT behavior is consistent.
+
+OBSERVED: the 31-byte response is therefore an expected ABORT response shape for command 0x08 (not a FIFO-pop/poll bit bug).
+UNKNOWN / NOT PROVEN (remaining root cause): why the guest issues command byte 0x08 at frame 512 (fixed) / 629 (pinned) on RePlay but follows the SET_MODE (0x09) path on Opera. Candidate hypotheses (not falsified/proven): (a) guest reads differing poll/status bit (transfer_active/response-pending/ready) and branches to ABORT; (b) guest reads differing response byte and retries with ABORT; (c) guest poll timeout due to response timing difference. The ABORT byte was observed at 0x2aa2c (XBUS 0x580 command write path), but the guest decision branch before it was not isolated.
+NOT PROVEN: no specific emulator-side wrong register/FIFO/poll/command-state behavior isolated for a safe minimal fix.
+
+No product fix applied. SWI 0x10025 still `r0=0xD13D1014` (fixed BIOS frame 812, pinned BIOS frame 929; raw JSON schema-inspected).
