@@ -16,7 +16,7 @@ use replay3do_trace::{
 };
 use serde::Serialize;
 
-use crate::bus::{BusEvent, DeviceBus, DRAM_SIZE};
+use crate::bus::{BusEvent, DeviceBus, DRAM_SIZE, ROM_BASE};
 
 /// Default number of retained structured events.
 pub const DEFAULT_EVENT_LIMIT: usize = 65_536;
@@ -930,9 +930,25 @@ impl Debugger {
         }
 
         let ignore = self.ignore_breakpoint_once.take();
+        // Under the boot ROM overlay the CPU executes at logical PCs below
+        // ROM_BASE, while after-step trace events (SWI calls, instructions)
+        // are reported at the ROM-aliased PC (logical + ROM_BASE; see
+        // Machine::step_hooked). Accept a breakpoint registered in either
+        // namespace so an address taken from a trace event matches the
+        // instruction it names. The emitted breakpoint PC stays logical.
+        // The alias is only meaningful inside the 1 MiB ROM window the
+        // overlay actually maps (bus ROM reads mask to 1 MiB); beyond it
+        // the aliased address would collide with MMIO space.
+        let aliased_pc = if bus.rom_overlay && pc < 0x0010_0000 {
+            pc.wrapping_add(ROM_BASE)
+        } else {
+            pc
+        };
         for index in 0..self.breakpoints.len() {
             let breakpoint = &self.breakpoints[index];
-            if !breakpoint.enabled || breakpoint.address != pc || ignore == Some(pc) {
+            let address_matches = breakpoint.address == pc || breakpoint.address == aliased_pc;
+            let ignored = ignore == Some(pc) || ignore == Some(aliased_pc);
+            if !breakpoint.enabled || !address_matches || ignored {
                 continue;
             }
             let matches = match &breakpoint.condition {

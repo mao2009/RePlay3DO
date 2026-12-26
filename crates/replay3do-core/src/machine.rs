@@ -1533,6 +1533,51 @@ mod tests {
     }
 
     #[test]
+    fn breakpoint_accepts_rom_aliased_pc_under_overlay() {
+        // After-step trace events report the ROM-aliased PC (logical +
+        // ROM_BASE) while breakpoints are matched against the logical CPU
+        // PC. A breakpoint registered with the aliased address taken from a
+        // trace event must still stop before the instruction executes.
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.cpu.r[0] = 8;
+        m.set_breakpoint(
+            crate::bus::ROM_BASE + 0x1000,
+            Some(crate::debugger::BreakCondition::RegisterEquals {
+                register: 0,
+                value: 8,
+            }),
+        );
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(m.cpu.pc(), 0x1000);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn rom_aliased_breakpoint_does_not_match_without_overlay() {
+        let mut m = machine();
+        m.bus.rom_overlay = false;
+        m.cpu.r[15] = 0x1000;
+        m.cpu.r[0] = 8;
+        m.set_breakpoint(
+            crate::bus::ROM_BASE + 0x1000,
+            Some(crate::debugger::BreakCondition::RegisterEquals {
+                register: 0,
+                value: 8,
+            }),
+        );
+        // Without the overlay there is no aliasing: the instruction at the
+        // logical PC executes and the aliased breakpoint does not fire.
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+    }
+
+    #[test]
     fn step_executes_exactly_the_requested_instructions() {
         let mut m = machine();
         m.debugger_step(3);
