@@ -401,3 +401,20 @@ Gate at 0x03002734 reads [0x5000]==1, [0x5004]==0x4e3c4, [0x5008]==0x96 and take
 
 ### Verdict
 NOT PROVEN. Evidence points to a spurious pre-queued READ response present at boot being consumed by ROM, steering 0x5000 struct to READ path.
+
+## Iteration 10 (origin trace / observer-effect confirmation)
+
+### Env-gated in-core trace (temporary, removed before commit)
+Instrumented push_response/write_command/reset/notify_disc_change/write_poll and first poll read (CDROM_TRACE env var). Validated non-perturbation by SWI outcome.
+
+### Results (OBSERVED)
+- **CDROM_TRACE=OFF (env unset), debug, fixed BIOS+MEDIA-B-D1:** SWI frame 812 `r0=0xD13D1014` (unchanged). Debug gate remains READ path (03004d08 frame 31).
+- **CDROM_TRACE=ON (env set), debug, same run:** ROM takes INIT path. Sequence: `new poll=0x0f` -> `write_poll 0x80` (poll_before 0x0f) -> `first_poll_read poll_latch=0x00 poll_value=0x00 resp=[] last_cmd=0x00` -> GET_STATUS(82) response pushed -> READ_DISC_INFO(8b) -> 8d -> 8c -> READs... No pre-queued response. No mystery 10 e3.
+
+### Conclusion (OBSERVED/INFERRED)
+- The pre-queued `10 e3` response seen in READ-path runs is a consequence of ROM taking READ path (ROM consumes/produces state differently), not an in-core spontaneous seeding. No push_response/reset/notify_disc_change occurred before the first poll read in either mode.
+- Observer effect confirmed: even env-gated eprintln instrumentation flips ROM gate (READ path -> INIT path) while leaving SWI failure unchanged in the tested case.
+- True root cause remains timing-dependent ROM gate (0x5000 struct / earlier poll-wait) under non-tracing execution. Exact waited-for event (CD interrupt, VBlank, timer, poll status timing) not identified.
+
+### Verdict
+NOT PROVEN for emulator defect. Timing-gate hypothesis strengthened (observer effect is direct evidence). No product fix.
