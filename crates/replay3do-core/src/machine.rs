@@ -1038,8 +1038,13 @@ impl Machine {
         self.cpu = state.cpu;
         self.bus.ram = state.ram;
         let nvram_path = self.bus.nvram.path.clone();
+        let nvram_oversized = self.bus.nvram.source_oversized();
         self.bus.nvram = state.nvram;
         self.bus.nvram.path = nvram_path;
+        // CR23-01: the oversized-source association is not carried in the
+        // savestate wire format; preserve it alongside the path so a
+        // same-path save after restore still protects bytes beyond 32 KiB.
+        self.bus.nvram.set_source_oversized(nvram_oversized);
         self.bus.madam = state.madam;
         self.bus.clio = state.clio;
         self.bus.cdrom = state.cdrom;
@@ -1248,6 +1253,31 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn oversized_nvram_tail_survives_savestate_restore_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.nvram");
+        let tail_start = crate::nvram::NVRAM_SIZE;
+        let mut image: Vec<u8> = (0..tail_start + 128).map(|i| (i % 251) as u8).collect();
+        image[10] = 0xAA;
+        std::fs::write(&path, &image).unwrap();
+        let config = || MachineConfig {
+            nvram_path: Some(path.clone()),
+            ..MachineConfig::default()
+        };
+        let mut m = Machine::new(config()).unwrap();
+        let state = m.state_bytes();
+        let mut restored = Machine::new(config()).unwrap();
+        restored.load_state_bytes(&state).unwrap();
+        restored.bus.nvram.write(20, 0x5C);
+        restored.save_nvram_if_dirty().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved.len(), image.len(), "tail must not be truncated");
+        assert_eq!(saved[10], 0xAA, "pre-existing byte preserved");
+        assert_eq!(saved[20], 0x5C, "guest write persisted");
+        assert_eq!(&saved[tail_start..], &image[tail_start..], "tail preserved");
     }
 
     #[test]

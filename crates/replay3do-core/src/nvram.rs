@@ -234,6 +234,18 @@ impl Nvram {
     /// Format only when the current contents are a clearly-uninitialized blank
     /// image (no DiscLabel identification and all-zero content). Content-bearing
     /// images that fail identification are preserved (CR22-01).
+    /// Whether this image was loaded from an oversized (>32 KiB) source file
+    /// (CR23-01). Used by machine savestate restore to carry the oversized
+    /// association across a restore that preserves the NVRAM path.
+    pub(crate) fn source_oversized(&self) -> bool {
+        self.source_oversized
+    }
+
+    /// Restore the oversized-source association (see [`source_oversized`]).
+    pub(crate) fn set_source_oversized(&mut self, oversized: bool) {
+        self.source_oversized = oversized;
+    }
+
     pub fn format_if_uninitialized(&mut self) {
         if !self.is_initialized() && self.data.iter().all(|&b| b == 0) {
             self.format();

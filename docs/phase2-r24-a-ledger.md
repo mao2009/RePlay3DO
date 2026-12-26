@@ -15,7 +15,7 @@ Goal: find the guest branch input that selects ABORT (case 3) on RePlay vs SET_M
 | Disc | MEDIA-B-D1 (owner-managed local pairing; real name/path withheld) |
 | NVRAM | fresh / none |
 | RePlay3DO | release `replay3do` built from this worktree (`59adfdd`) |
-| Opera ref | local compare workspace present (`~/work/5do-opera-compare` exists) but no runnable Opera `replay3do-trace` binary located there this round; Opera-side runtime capture NOT RUN (see limits). R23 Opera evidence reused as reference only where explicitly marked. |
+| Opera ref | local compare workspace present (path withheld) but no runnable Opera `replay3do-trace` binary located there this round; Opera-side runtime capture NOT RUN (see limits). R23 Opera evidence reused as reference only where explicitly marked. |
 
 MEDIA-B-D1 was pinned by matching both required anchors on RePlay+fixed BIOS, fresh NVRAM: watch `0x001fd574-0x001fd577:w=0x1f` => frame 512 (31-byte copy, context `0x001fd520`, dest `0x001fd6c0`), and `--break-pc 0x3fa28` => frame 812, `r0=0xD13D1014` (raw JSON `registers.r[0]`).
 
