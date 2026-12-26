@@ -128,3 +128,56 @@ None.
 - OBSERVED (reused from R23, not re-captured this round): Opera 2-byte `09 e3` SET_MODE responses in equivalent window; drained bytes `10 e3` before ABORT on same path.
 - NOT RUN: Opera runtime comparison this round (no runnable Opera trace binary located in compare workspace).
 - NOT PROVEN: emulator-side defect / first wrong hardware-observed value.
+
+## Iteration 2 (supervisor follow-up)
+
+### Task 3 (FOLLOW_UP defect, proven by code) — DONE
+- Fixed poll reset bit3 latch visibility on unrelated subword RMW:
+  - `cdrom.rs`: `rmw_base()` poll now returns `self.poll & 0x0F` (preserve bit3 latch) instead of `& 0x07`.
+  - `cdrom.rs`: added `write_poll_merged_upper()` to latch bits 0-3 / apply power-on clear but NOT trigger reset (upper-lane RMW cannot intentionally set bit3).
+  - `bus.rs`: byte/halfword XBUS RMW now routes poll-register merges to `write_poll_merged_upper()` when merged value has bit3 set but the written lane did not set bit3 (covers upper-lane and any preserved-bit3 case); explicit/direct writes still go through normal `write()` and trigger reset.
+- Regression test added: `bus::tests::xbus_poll_upper_lane_rmw_preserves_reset_latch_without_retrigger` (upper-lane byte+halfword RMW preserves bit3 readback and does not retrigger reset; explicit 32-bit bit3 write still triggers reset).
+- Existing `xbus_poll_rmw_does_not_retrigger_reset_from_latched_bit` still passes.
+
+Validation (this iteration):
+- `cargo test -p replay3do-core --lib cdrom -- --nocapture` => 73 passed, 0 failed.
+- `cargo test -p replay3do-core --lib bus -- --nocapture` => 67 passed, 0 failed.
+- `cargo test -p replay3do-core --lib nvram -- --nocapture` => 19 passed, 0 failed.
+- `cargo fmt --all --check` => PASS.
+
+SWI verdict unchanged (no ABORT-path fix attempted): RePlay fixed BIOS + MEDIA-B-D1 baseline remains `r0=0xD13D1014` frame 812 (not re-run this iteration; code change is poll-RMW only, unrelated to ABORT branch).
+
+### Task 1 (0xb->0xc unwind, RePlay fixed BIOS) — PARTIAL
+
+OBSERVED (write-trace `item+0xff` = `0x1fd6ef`, frame 512 ABORT window):
+- frame 512 `0x32828`: `item+0xff` = `0x0b` (old `0x0a`)
+- frame 512 `0x32260`: `item+0xff` = `0x0c` (old `0x0b`)
+- then `0x31748` switch dispatches case `0xc` (`0x317c4`) -> `0x3229c` -> `0x31438(cmd=8 ABORT)`.
+
+OBSERVED (state machine): `0x31748` reads `item+0xff` and dispatches cases 0..0x12. Case 0xb = `0x31e9c`. Case 0xc = `0x3229c` (sends ABORT).
+
+OBSERVED (case 0xb handler `0x31e9c`): loads `context = [item+0x94]` (r5), reads `context+0x34` selector, dispatches on `(selector-1)`:
+- selector 1 -> `0x31f48` (large path)
+- selector 2 -> `0x31eec`: calls `0x32cc8`, sets `item+0xff=0xb`, returns 1
+- selector 3 -> `0x31ee4`: returns 0 (no-op)
+- selector 4 -> `0x31f04`: calls `0x32d78`, sets `item+0xff=0xb`, returns 1
+- selector 5 -> `0x31f1c`: copies, sets `item+0xff=0xb`, returns 1
+- selector 9 -> `0x31ed8`: calls `0x31438(cmd=7)` then returns 0
+
+The 0xb->0xc transition writer is `0x3225c-0x32268` (`strb #0xc,[r4,#0xff]; return 1`), but the exact case-0xb subpath that reaches `0x32260` was not fully unwound this iteration (needs trace from 0x31e9c entry in the same frame-512 window).
+
+OBSERVED (READ result/command state): last logged command FIFO writes were READs at frames 219-220 (opcode 0x10, advancing MSF, last `10 00 06 07 00 00 03`). The 2-byte FIFO bytes drained before ABORT send were `0x10 0xe3` (R23 evidence; same shape as READ response / failed-READ response per cdrom.rs). I did not confirm READ side effects (success vs bad-range error, pending_sectors, last_read_error) at frame 512 in this iteration.
+
+HYPOTHESIS: case 0xb reaches 0x32260 after observing a READ completion/response condition that guest interprets as needing ABORT+retry; the differing READ-vs-SET_MODE command/response sequence (RePlay READs / R23-observed Opera SET_MODE responses) is the upstream divergence, but not proven.
+
+### Task 2 (Opera comparison) — NOT RUN
+
+- No runnable Opera `replay3do-trace` binary was located in the compare workspace referenced by R23. A different Opera codebase (`opera-r13`) exists locally but is a different repo/commit than the R23 reference and was not instrumented/built for this comparison (avoided risky source changes under timebox). No Opera source was modified.
+- Therefore no Opera command-stream/state-machine diff was captured this iteration.
+
+### Residual / next precise point
+
+1. Capture the frame-512 case-0xb (`0x31e9c`) execution on RePlay: which context+0x34 selector value and which subpath reaches `0x32260`? (break/trace 0x31e9c/0x32260, dump context fields and item state).
+2. Confirm READ side effect at the moment of ABORT: was the last READ successful (transfer started) or failed (bad range / read_range_valid false / last_read_error)? Correlate with `10 e3` response.
+3. On Opera fixed BIOS + MEDIA-B-D1, capture equivalent command stream and item+0xff/context+0x34 transitions (build local trace binary/instrumentation in the R23-referenced compare workspace; revert after).
+4. If command streams diverge, identify first differing command and the guest-visible input that selected it; trace to emulator-side wrong value only then.
