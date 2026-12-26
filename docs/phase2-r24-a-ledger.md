@@ -1,0 +1,130 @@
+# Phase 2 Round 24 — Lane A ledger (CR23-04 ABORT branch input / first divergence)
+
+Model: `iceman-contributor-free` (opencode-go), no model switch. Base: `59adfdd99c21749df292329198f4ed603fd950c7` (`phase2/r24-a-boot`, R23 integration). Cwd/worktree only: `/tmp/r24-a`. No other worktree/main/remote touched. Time-boxed.
+
+## Scope / constraint
+
+Goal: find the guest branch input that selects ABORT (case 3) on RePlay vs SET_MODE on Opera, trace it upstream to its generation source, and identify the first emulator-side wrong hardware-observed value or state transition. No BIOS-address hardcode, no type forcing, no SWI return faking, no guest-RAM forced writes, no media-specific hacks, no Opera code porting, no ABORT suppression, no SET_MODE forcing, no FIFO content invention. Diagnostic observation only; no product code changed.
+
+## Inputs (FACT)
+
+| Item | Value |
+|---|---|
+| Pinned BIOS | `oss-3do-bios` pinned (`22a16ce7...`), 1048576 bytes (local path outside repo) |
+| Fixed BIOS | `oss-3do-bios` fixed (`1f296771...`), 1048576 bytes (local path outside repo) |
+| Disc | MEDIA-B-D1 (owner-managed local pairing; real name/path withheld) |
+| NVRAM | fresh / none |
+| RePlay3DO | release `replay3do` built from this worktree (`59adfdd`) |
+| Opera ref | local compare workspace present (`~/work/5do-opera-compare` exists) but no runnable Opera `replay3do-trace` binary located there this round; Opera-side runtime capture NOT RUN (see limits). R23 Opera evidence reused as reference only where explicitly marked. |
+
+MEDIA-B-D1 was pinned by matching both required anchors on RePlay+fixed BIOS, fresh NVRAM: watch `0x001fd574-0x001fd577:w=0x1f` => frame 512 (31-byte copy, context `0x001fd520`, dest `0x001fd6c0`), and `--break-pc 0x3fa28` => frame 812, `r0=0xD13D1014` (raw JSON `registers.r[0]`).
+
+## Baseline (OBSERVED, RePlay, fixed BIOS, MEDIA-B-D1, no intervention)
+
+- `debug --frames 900 --break-pc 0x3fa28 --json`: stop breakpoint @ `0x3fa28`, frame 812, `r0=0xD13D1014 r1=0x93 r2=0x1fd3c0 r3=0x26838 r14=0x3 r15=0x3fa28 cpsr=0x20000010` (usr). SWI 0x10025 still fails (same as R23).
+- `trace --watch 0x001fd574:w=0x1f`: frame 512, watchpoint write address `0x1fd574` value `0x1f` (31-byte count). Confirms R23 fixed-BIOS anchor.
+- `trace --break-pc 0x2aa5c`: frame 512, breakpoint `0x2aa5c` (ABORT byte write in 0x2aa00 send loop, count!=7 path). Registers at break: `r0=0x1fd6b9 r1=0x0 r2=0x03400500 r3=0x08 r4=0x1fe830 r5=0x1fd520 r6=0x03400500 r8=0x1fd6b8 r9=0x1 r14=0x2aaf0 r15=0x2aa5c cpsr=0x200000d3` (svc). Matches R23: ABORT byte 0x08, source item+0xc8 (`0x1fd6b8`), count 1.
+
+## Upstream branch trace (OBSERVED, RePlay fixed BIOS)
+
+### 1) ABORT send path (confirms R23)
+- `0x2aa5c` is the 1-byte send loop store to `0x03400580` (disasm: `0x2aa00` builds XBUS base, `0x2aa08` branches to non-7-byte path when count!=7; loop stores `[r0++] -> [0x03400580]`).
+- Instruction trace tail: `0x2bc1c` dispatch (`LDR pc,[r1,r5,lsl#2]`, table `0x35154`, r5=3) -> case 3 handler `0x2b738` -> `0x2aa70` drain-then-send -> send loop `0x2aa5c`.
+- `0x2bc1c` dispatch (frame 512, r5=3): reads selector `r5 = [context+0x34] = 3`, `r0 = [context+0x30] = 0x32e9c`, dispatches case 3 (`0x2b738`). Previous dispatch for same context was r5=2 -> case 2 (`0x2b7a8`).
+
+### 2) Who set selector=3 (ABORT case) (OBSERVED)
+Write-trace on `context+0x34` (`0x1fd554`) shows the frame-512 deciding writes:
+- frame 512 pc `0x3146c`: `strb r0,[r8,#0x34]` value 2 (old 3) — context `0x1fd520`.
+- frame 512 pc `0x314f8`: `strb r0,[r8,#0x34]` value 3 (old 2) — context `0x1fd520`.
+
+Both are inside function `0x31438`.
+
+### 3) The actual branch input in 0x31438 (OBSERVED — key finding)
+
+Disassembly / trace of `0x31438` (send-command routine, item=r4, cmd=r1, param2=r2, param3=r3):
+- stores cmd to `item+0xc8` (`0x31460`), sets `context+0x34=2` (`0x3146c`), sets up 1-byte case-2 read with dest=`item+0xd0`, count=1 (`0x31480/0x31488`).
+- calls dispatch `0x34ad4` (`0x314b4`) which runs case 2.
+- case 2 (`0x2b7a8`, 1-byte path): reads one byte via `0x2a288` (select/poll-status read, `0x03400500/0x03400540` path per R23) and stores it to dest (`item+0xd0`), sets `context+0x54=1`.
+- after return: loads `byte [item+0xd0]` (`0x314e4`) and compares to `0xFF` (`0x314e8`).
+- **if == 0xFF**: returns error (does NOT send command).
+- **if != 0xFF**: sets `context+0x34=3` (`0x314f8`), sets command source=`item+0xc8`, command length = 1 when cmd==8 else 7 (`0x31500-0x31510`), sets dest/count for drain (`0x31560` count=0x20, dest=item+0xd0), then dispatches case 3 (`0x315f8`) which performs drain-then-send (ABORT).
+
+Frame-512 instruction-trace evidence (the ABORT-triggering call, entry at `0x31438` lr=`0x322ac`, call site `0x322a8`):
+- entry regs: `r0=item=0x1fd5f0 r1=0x08(cmd ABORT) r2=0x1f r3=0x0`.
+- at `0x314e4`: `ldrb r0,[r4,#0xd0]` loaded `r0=0x00000010` (poll/status byte = `0x10`).
+- at `0x314e8`: `teq r0,#0xff` -> not equal.
+- at `0x314f4/0x314f8`: set selector to 3 (ABORT path taken).
+
+So the guest branch input that gates ABORT send is: **poll/status byte == 0xFF ? bail : send ABORT**. The observed value was `0x10` (not 0xFF), so guest took ABORT path.
+
+### 4) Upstream caller (OBSERVED)
+- `0x31438` called from `0x322a8` (lr `0x322ac`) with cmd=8.
+- `0x3229c` block: `mov r3,#0; mov r2,#0x1f; mov r1,#8; bl 0x31438; return 0`.
+- `0x3229c` reached via `0x31748` switch (function prologue `0x31748`, dispatch on `item+0xff` at `0x31774/0x3178c`): case `0xc` (`0x317c4`) -> `b 0x3229c`.
+- State-machine writes to `item+0xff` (`0x1fd6ef`) around the event (write-trace): frame 512 `0x32828` set `0xb` (old 0xa), frame 512 `0x32260` set `0xc` (old 0xb); then case 0xc sent ABORT.
+- Case 0xb handler is `0x31e9c` (switches on `context+0x34` minus 1; selector-3 path returns 0; selector-1/2/4/5 paths perform actions and keep/adjust state). The 0xb->0xc transition source is `0x3225c-0x32268` (sets 0xc, returns 1) — reached from case 0xb handling (not fully unwound this round).
+
+### 5) Poll/status and FIFO semantics (OBSERVED)
+- The byte compared at `0x314e4` is the value returned by case-2/`0x2a288` (poll register read `0x03400540` path), not a FIFO data byte. Observed value `0x10` = POLL_RESPONSE bit set, other bits clear.
+- `0x2a288` read of `0x03400540` was not separately event-logged with value in this trace (MMIO log captured MMIO events; poll read value is visible only indirectly via the stored byte / instruction trace). The stored/compared byte is `0x10` (OBSERVED).
+- R23 iter 4 (same fixed-BIOS path) observed 0x2aa70 drained 2 FIFO bytes `0x10,0xe3` before sending ABORT. Those are FIFO data bytes (status FIFO), different from the poll-status byte. They correspond to a 2-byte READ response (`[CMD_READ=0x10, drive_status]` shape per `cdrom.rs`; note: this shape is also used by successful READ initial response and by failed READ, so bytes alone do not prove READ failure vs success — side effects do).
+
+### 6) Command stream before ABORT (OBSERVED, RePlay fixed BIOS)
+
+MMIO writes to `0x03400580` (command FIFO) captured from event trace (588 total byte writes). Last recorded commands (before 0x2aa5c ABORT write, which was not executed because breakpoint stopped before it):
+- frame 219: `SET_MODE 09 04 01 00 00 00 00` then READs `10 00 02 00 00 00 01`, `10 00 03 0c 00 00 01` ...
+- frame 220: repeated READs `10 00 06 03 00 00 01`, `10 00 06 04 00 00 01`, `10 00 06 05 00 00 01`, `10 00 06 06 00 00 01`, `10 00 06 07 00 00 03` (last logged; MSF advancing, count varies).
+- No command writes at frame >= 500 in log; ABORT (`0x08`) at frame 512 was about to be written when breakpoint hit.
+
+This shows the guest was issuing READ (0x10) commands in the window leading up to the ABORT decision. (OBSERVED)
+
+## Supervisor bit3-latch hypothesis (time-boxed check)
+
+Hypothesis: `rmw_base`/`write_poll` masks/clears latched poll bit3 on upper-lane subword poll write, losing latch visibility; guest may read bit3 before ABORT decision.
+
+- (1) Guest poll bit3 read before ABORT decision? **REFUTED for this blocker.** The ABORT-gating branch in `0x31438` compares the polled status byte to `0xFF` only (`0x314e8 teq r0,#0xff`); it does not test bit 3. Observed poll byte was `0x10`.
+- (2) Subword writes to poll before frame 512 on RePlay? **NOT OBSERVED.** Poll-register MMIO writes (`0x03400540..0x03400543`) total 58, all to address `0x03400540` exactly. Values: `0x01,0x02,0x03,0x10,0x20,0x21` (no `0x08` bit, no upper-lane addresses). Last writes frames 220-221.
+- (3) Opera bit3 latch behavior at equivalent poll reads? **NOT RUN** (no runnable Opera trace binary located this round).
+
+Verdict: bit3 latch visibility is a valid FOLLOW_UP defect per supervisor, but **not the ABORT-branch input for this blocker** (guest never reads/tests bit3 in the gating path; no poll bit3/subword-upper-lane writes observed before frame 512).
+
+## Hypotheses tested
+
+| Hypothesis | Result | Evidence |
+|---|---|---|
+| Poll bit3 latch loss feeds ABORT branch | REFUTED (this blocker) | 0x31438 tests ==0xFF only; no 0x08 poll writes; no upper-lane poll writes |
+| ABORT chosen because poll status was 0xFF (no device) | REFUTED | poll/status byte at 0x314e4 was 0x10 |
+| ABORT response/FIFO shape wrong | NOT INDICATED (reused R23) | R23: drain bytes 0x10,0xe3 then 31-byte ABORT response shape matched code; not re-proven here |
+| Guest ABORT is accidental send-loop corruption | REFUTED | ABORT sent intentionally via 0x31438->case3->0x2aa70 drain-then-send (same as R23 iter 4) |
+| Divergence is command-sequence level (READ vs SET_MODE) not poll-status byte | SUPPORTED / HYPOTHESIS | RePlay last commands are READs (0x10, frames 219-220) and drained FIFO bytes before ABORT are `10 e3` (READ response shape); R23 reports Opera saw SET_MODE `09 e3` responses repeatedly. Not proven as emulator defect (could be earlier guest-state divergence). |
+
+## Root-cause verdict
+
+**NOT PROVEN to an emulator-side fix point.** (No product fix.)
+
+Narrowed (OBSERVED): the guest ABORT decision is deterministic in `0x31438`: it reads poll status (0x03400540 via case 2/0x2a288), sees `0x10` (response pending, not 0xFF), and proceeds to send ABORT (cmd 0x08) through case 3. The call comes from state-machine case 0xc (`0x31748` switch on `item+0xff`, frame 512 transition 0xb->0xc). The pending FIFO response drained before ABORT was `0x10 0xe3` (READ response opcode 0x10), while R23 observed Opera draining/receiving `09 e3` (SET_MODE) responses in the equivalent window. RePlay command log shows READ commands issued at frames 219-220.
+
+This points the next investigation at **why RePlay is in a READ-response/READ-command sequence where Opera is in a SET_MODE-response sequence** (command/state divergence earlier than the ABORT send), not at the ABORT send itself or poll bit3. The first wrong emulator-side value/transition is still UNKNOWN.
+
+## What remains (next precise step)
+
+1. On Opera fixed BIOS + MEDIA-B-D1, capture the equivalent state-machine transition (`item+0xff`, context `+0x34`) and the 0x31438 poll/status byte + drained FIFO bytes at the equivalent point (if reached) to confirm whether Opera reaches case 0xc/ABORT at all or takes a different branch.
+2. Compare command streams (0x03400580 writes) on Opera vs RePlay from boot to the divergence: identify the first command that differs (READ issued vs SET_MODE issued) and the guest-visible input that selected it.
+3. If command streams diverge, trace that earlier decision to its hardware-observed input (poll/FIFO/status/sector/data-ready/timing).
+4. Only after (3) proves an emulator-side wrong value, apply minimal fix in cdrom.rs/bus.rs with a regression test.
+
+## Product changes
+
+None.
+
+## Validation
+
+- `cargo test -p replay3do-core --lib cdrom -- --nocapture` => 70 passed, 0 failed (no product code changed).
+- `cargo fmt --all --check` => PASS.
+
+## Evidence quality
+
+- OBSERVED: all RePlay register/trace/disasm/write-trace/command-log facts above (this round).
+- OBSERVED (reused from R23, not re-captured this round): Opera 2-byte `09 e3` SET_MODE responses in equivalent window; drained bytes `10 e3` before ABORT on same path.
+- NOT RUN: Opera runtime comparison this round (no runnable Opera trace binary located in compare workspace).
+- NOT PROVEN: emulator-side defect / first wrong hardware-observed value.
