@@ -312,3 +312,27 @@ So Opera ROM did sel/poll-init, observed poll==0x00 (3 reads), then issued GET_S
 
 ### Verdict
 **NOT PROVEN.** Strong evidence of wrong early CDROM state on RePlay (response pending before any command write; ROM skips init path). Exact source of pre-queued response and poll-latch mismatch not identified. No product fix.
+
+## Iteration 6 (bit3-fix negative control / packet-#0 outcome)
+
+### Before/after (OBSERVED)
+- BEFORE (pre-b592327 binary, iterations 1/3/4/5): fixed BIOS + MEDIA-B-D1, first XBUS command was READ `10 00 02 0d 00 00 01` (pc 0x3004d08), no sel/poll init, READ_ID retried 15x, then READs then ABORT.
+- AFTER (b592327 binary, clean rebuild, instrumentation removed): fixed BIOS + MEDIA-B-D1, first commands are `82 GET_STATUS (03004b3c), 8b, 8d, 8c, 10 READ 00:02:00...` (pc 03004d08 for READs) — matches Opera packet sequence/shape.
+
+This is a direct before/after on the same BIOS+media+worktree with only the bit3-fix delta.
+
+### Why bit3 fix affects early boot (INFERRED, supported)
+- Old `rmw_base()` masked poll to `& 0x07`, dropping latched bit3 on any poll subword RMW merge; bus then wrote merged value back via normal `write()` path, clearing bit3 in latch. 
+- New `rmw_base()` preserves bit3 (`& 0x0F`) and bus suppresses reset-trigger when written lane did not set bit3.
+- This prevents early poll-latch corruption by subword RMW, which changes ROM-visible CDROM/poll state and allows ROM to take Opera-like init path (GET_STATUS first). The exact corrupting RMW site was not isolated by PC in this iteration, but the behavioral before/after is observed.
+
+### SWI result after packet-#0 fix (OBSERVED)
+- Fixed BIOS + MEDIA-B-D1, `--break-pc 0x3fa28 --json`, 1500 frames:
+  - frame 812, `r[0]=0xD13D1014 r[1]=0x93 r[2]=0x1fd3c0 r[3]=0x26838 r[14]=0x3 r[15]=0x3fa28 cpsr=0x20000010` (usr)
+  - same SWI failure signature as before. Packet-#0/command-stream now matches Opera, but SWI 0x10025 blocker remains.
+
+### Verdict
+- OBSERVED: b592327 fixes packet-#0 divergence (GET_STATUS first) on fixed BIOS + MEDIA-B-D1.
+- OBSERVED: SWI 0x10025 still fails (`0xD13D1014`, frame 812) after that fix.
+- INFERRED: packet-#0 divergence was caused by poll bit3 latch loss on subword RMW (consistent with b592327 mechanism and before/after). Exact corrupting write not isolated.
+- NOT PROVEN: this was the only cause of early divergence (READ_ID retry / post-SET_MODE ABORT may remain); SWI blocker root cause remains downstream.
