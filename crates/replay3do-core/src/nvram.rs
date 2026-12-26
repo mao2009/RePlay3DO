@@ -273,7 +273,14 @@ impl Nvram {
         if self.data.len() != NVRAM_SIZE {
             self.data.resize(NVRAM_SIZE, 0);
         }
-        let same_oversized_source = self.source_oversized && self.path.as_deref() == Some(path);
+        // Compare oversized-source identity robustly: a save through a
+        // relative/normalized/symlink alias to the same existing file must be
+        // treated as the same destination (CR24-03). Lexical PathBuf equality
+        // alone misses aliases and would truncate the oversized tail. Hard
+        // links are not detected here (distinct directory entries with the
+        // same inode are not claimed to be the same source).
+        let same_oversized_source =
+            self.source_oversized && Self::same_file_identity(self.path.as_deref(), path);
         if same_oversized_source {
             // Write the device window in place; keep any trailing bytes.
             let mut file = std::fs::OpenOptions::new()
@@ -296,6 +303,22 @@ impl Nvram {
             self.source_oversized = false;
         }
         Ok(())
+    }
+
+    /// Returns true when two paths refer to the same existing file, accounting
+    /// for relative/normalized forms and symlink aliases. Falls back to lexical
+    /// equality only when canonicalization is unavailable (e.g. a path that
+    /// does not exist yet), so a genuinely new destination stays canonical.
+    fn same_file_identity(a: Option<&Path>, b: &Path) -> bool {
+        match a {
+            Some(a) => match (a.canonicalize(), b.canonicalize()) {
+                (Ok(ca), Ok(cb)) => ca == cb,
+                // Fall back to lexical equality for paths that cannot be
+                // canonicalized (typically because they do not exist yet).
+                _ => a == b,
+            },
+            None => false,
+        }
     }
 
     pub fn save_if_dirty(&mut self) -> std::io::Result<()> {
@@ -703,5 +726,131 @@ mod tests {
         nvram.save_if_dirty().unwrap();
         assert_eq!(std::fs::read(&path).unwrap()[0], 0x42);
         assert!(!nvram.dirty);
+    }
+
+    // CR24-03: saving through a relative/normalized alias to the same oversized
+    // source must preserve tail bytes (not truncate to canonical 32 KiB).
+    #[test]
+    fn oversized_save_through_normalized_alias_preserves_tail() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge.nvram");
+        let tail: Vec<u8> = (0..4096)
+            .map(|i| (0xA0u8).wrapping_add((i % 31) as u8))
+            .collect();
+        let mut image: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        image.extend_from_slice(&tail);
+        assert_eq!(image.len(), NVRAM_SIZE + tail.len());
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        assert!(nvram.source_oversized());
+        nvram.write(20, 0x5C);
+        assert!(nvram.dirty);
+
+        // A normalized alias that is lexically distinct but resolves to the
+        // same existing file.
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let alias = dir.path().join("sub").join("..").join("huge.nvram");
+        assert_ne!(alias, path);
+        nvram.save(&alias).unwrap();
+        assert!(!nvram.dirty);
+        assert!(nvram.source_oversized());
+
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len(), NVRAM_SIZE + tail.len());
+        assert_eq!(raw[20], 0x5C);
+        assert_eq!(&raw[NVRAM_SIZE..], tail.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_save_through_symlink_alias_preserves_tail() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge.nvram");
+        let tail: Vec<u8> = (0..4096)
+            .map(|i| (0xA0u8).wrapping_add((i % 31) as u8))
+            .collect();
+        let mut image: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        image.extend_from_slice(&tail);
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        nvram.write(20, 0x5C);
+
+        let link = dir.path().join("alias.nvram");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        nvram.save(&link).unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len(), NVRAM_SIZE + tail.len());
+        assert_eq!(raw[20], 0x5C);
+        assert_eq!(&raw[NVRAM_SIZE..], tail.as_slice());
+        assert!(nvram.source_oversized());
+    }
+
+    // CR24-03: a genuinely different destination must remain canonical 32 KiB.
+    #[test]
+    fn oversized_save_to_distinct_path_is_canonical() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge.nvram");
+        let tail: Vec<u8> = (0..4096)
+            .map(|i| (0xA0u8).wrapping_add((i % 31) as u8))
+            .collect();
+        let mut image: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        image.extend_from_slice(&tail);
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        nvram.write(20, 0x5C);
+
+        let other = dir.path().join("other.nvram");
+        nvram.save(&other).unwrap();
+        let raw = std::fs::read(&other).unwrap();
+        assert_eq!(
+            raw.len(),
+            NVRAM_SIZE,
+            "distinct destination stays canonical"
+        );
+        assert_eq!(raw[20], 0x5C);
+        assert!(!nvram.source_oversized());
+
+        // Original oversized source is untouched (still has tail).
+        let orig = std::fs::read(&path).unwrap();
+        assert_eq!(orig.len(), NVRAM_SIZE + tail.len());
+    }
+
+    // CR24-03: a failed save must leave dirty state set and the oversized
+    // association available for retry.
+    #[test]
+    fn failed_save_leaves_dirty_and_oversized_for_retry() {
+        let dir = TempDir::new();
+        let path = dir.path().join("huge.nvram");
+        let mut image: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        image.extend(vec![0xABu8; 128]);
+        std::fs::write(&path, &image).unwrap();
+
+        let mut nvram = Nvram::load(&path).unwrap();
+        assert!(nvram.source_oversized());
+        nvram.write(5, 0x99);
+        assert!(nvram.dirty);
+
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("child.nvram");
+        let res = nvram.save(&bad);
+        assert!(res.is_err(), "save to invalid parent must fail");
+        assert!(nvram.dirty, "dirty must remain set after failed save");
+        assert!(
+            nvram.source_oversized(),
+            "oversized association must remain available for retry"
+        );
+
+        // Retry through the original oversized source succeeds and preserves tail.
+        nvram.save(&path).unwrap();
+        assert!(!nvram.dirty);
+        assert!(nvram.source_oversized());
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len(), NVRAM_SIZE + 128);
+        assert_eq!(raw[5], 0x99);
     }
 }
