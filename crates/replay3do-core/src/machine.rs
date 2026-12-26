@@ -1559,6 +1559,94 @@ mod tests {
     }
 
     #[test]
+    fn logical_breakpoint_matches_under_rom_overlay() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(0x1000, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn ignore_once_crosses_logical_and_rom_alias_namespaces() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x1000, None);
+        m.debugger_step(1);
+        assert_eq!(m.step_instruction(), 1);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::StepLimit),
+            "the aliased breakpoint must be ignored for the initial logical PC"
+        );
+
+        m.clear_stop();
+        // Clear the completed one-instruction budget without ignoring the
+        // breakpoint again; the next step should hit the registered alias.
+        m.debugger.set_steps(1);
+        m.cpu.r[15] = 0x1000;
+        assert_eq!(m.step_instruction(), 0);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 }),
+            "ignore-once must leave the registered breakpoint active"
+        );
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_matches_last_word_in_one_mib_window() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x000f_fffc;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x000f_fffc, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint {
+                address: 0x000f_fffc
+            })
+        );
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_does_not_cross_one_mib_boundary() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x0010_0000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x0010_0000, None);
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_observes_overlay_state_at_each_stop() {
+        let mut m = machine();
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x1000, None);
+
+        m.bus.rom_overlay = false;
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+        assert_eq!(m.stop_reason(), None);
+
+        m.cpu.r[15] = 0x1000;
+        m.bus.rom_overlay = true;
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
     fn rom_aliased_breakpoint_does_not_match_without_overlay() {
         let mut m = machine();
         m.bus.rom_overlay = false;
@@ -1575,6 +1663,22 @@ mod tests {
         // logical PC executes and the aliased breakpoint does not fire.
         assert_eq!(m.step_instruction(), 1);
         assert!(!m.is_paused());
+    }
+
+    #[test]
+    fn normal_ram_breakpoint_still_hits_without_rom_overlay() {
+        let mut m = machine();
+        m.bus.rom_overlay = false;
+        m.cpu.r[15] = 0x0010_0000;
+        m.set_breakpoint(0x0010_0000, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint {
+                address: 0x0010_0000
+            })
+        );
     }
 
     #[test]
