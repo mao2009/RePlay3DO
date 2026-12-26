@@ -151,3 +151,27 @@ Operator idle exit/S6/title (blocked by same SWI 0x10025 failure).
 ## Files changed
 
 - `docs/phase2-r23-a-ledger.md` (this ledger)
+
+## Iteration 2 (follow-up): XBUS PIO 31-byte vs 2-byte source
+
+### RePlay (pinned BIOS, MEDIA-B-D1)
+
+FACT (watchpoint `0x001fd574:w=0x1f` / 0x2a9f4): frame 629, `r4=0x1f` bytes copied, `r3=ctx+0x54 (0x001fd574)`, `r7(dest_end)=0x001fd6df` => dest start `0x001fd6c0` (item+0xd0), ctx=`0x001fd520`, selector path same (drive selected, 0x580 status FIFO read, poll bit 0x10).
+FACT (item+0xd0 dump at that point): 31 bytes `08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 e3`.
+FACT (cdrom.rs): this is exactly `CMD_ABORT` (0x08) response layout from `execute_abort()` with `ABORT_FLUSH_RESPONSE_LEN=31` (`[0x08, 0...0, drive_status]`, last byte drive_status=0xe3).
+FACT (cd_trace, RePlay, around frame 629): `command_byte` command=8 then `abort` event at frame 629 (pc 0x2aa2c, svc); command 9 (`SET_MODE`) follows at frame 630. So the 31-byte payload is a real queued ABORT response.
+FACT (poll/read semantics): 0x2a288 reads 0x03400540 (poll); drive-selected `poll_value()` sets `POLL_RESPONSE` (bit 0x10) when `!response.is_empty() && !transfer_active()` (`cdrom.rs`). 0x2a948 reads 0x03400580 => `read_status_byte()` pops one response FIFO byte for drive-selected. Behavior is consistent with code: 31-byte response => 31 POLL_RESPONSE-gated byte reads.
+
+### Opera (fixed BIOS, same MEDIA-B-D1, local env-gated trace, source reverted)
+
+FACT (R23_TYPE trace, same 0x2a984 copy path): copy counts for equivalent context were `10,4,2,8,10,8,8,2,2,...,2` (no 31-byte copy observed in 1000f). The 2-byte copies in that tail were `09 e3` (SET_MODE response, opcode 0x09) repeated many times; the earlier 10-byte copy was identical (`82 00 00 00 00 00 00 00 00 e3`, READ_ID-style).
+
+### First divergence / root-cause status (updated)
+
+OBSERVED: RePlay drains a 31-byte ABORT response at frame 629; Opera drains 2-byte SET_MODE responses at the equivalent point. The ABORT response is genuine per RePlay CDROM code, but its presence/length creates a long POLL_RESPONSE window so 0x32e9c observes `context+0x54==0` and 0x33054 sets `item+0x109` bit 0x10.
+INFERRED: on Opera the 2-byte response closes the window before 0x32e9c reads r2==0 (not directly traced).
+UNKNOWN / NOT PROVEN (emulator defect): why RePlay receives/issues an ABORT at this point while Opera does not (command-sequencing/timing difference), or whether ABORT is expected but the transient `r2==0` handling/race exposure is the real incompatibility. No specific wrong CDROM/XBUS register/FIFO field isolated for a safe minimal fix.
+REFUTED: bad poll/FIFO pop semantics as an obvious cause (code matches observed 31-byte drain).
+REFUTED: type-source-zero as cause (iteration 1).
+
+No product fix applied (defect not proven). SWI 0x10025 still `r0=0xD13D1014` (frame 929, pinned BIOS, raw JSON schema-checked) as in iteration 1.
