@@ -1,5 +1,20 @@
 # SaveState v6 contract
 
+> **Addenda:** v7 added DMA8 idle-sentinel migration; v8 adds explicit
+> controller connection state; v9 records the unconsumed player-bus FIFO
+> remainder (`pbus_fifo: Option<Vec<u8>>`, CR-R6-01) so a mid-frame save
+> taken between DMA8 transfers restores the exact consumption position
+> instead of replaying already-consumed bytes. Migrated v6/v7/v8 states
+> carry `pbus_fifo: None` and rebuild the FIFO from the pad state on
+> restore (pre-v9 behaviour); frame-boundary saves are unaffected
+> because the FIFO is refilled every frame. `STATE_VERSION` is now 9.
+> v6/v7 payloads did
+> not persist whether a port was connected: migration keeps
+> port 0 connected and infers port 1 connected only when its saved button mask
+> is nonzero. A legacy connected port 1 with all buttons released is ambiguous
+> and migrates as disconnected. v6 states also receive the existing all-zero
+> DMA8 triple migration.
+
 Status: implemented in round 26 (`STATE_VERSION = 6`). v6 adds the CD pacing
 phase to the v5 payload; the rest of the contract is the v5 behaviour,
 restated here so the next round does not have to re-derive it.
@@ -20,7 +35,7 @@ immediate.
 | MADAM | registers and DMA state (source, destination, remaining length), framebuffer state |
 | CLIO | INT0/INT1 pending and mask, timer registers, DSP registers |
 | CD device | command/FIFO state, request/accepted/read/completion IDs, media and reset generations, status/poll, pacing `clock` and `next_sector_cycle` |
-| Platform | reset request, media paths, media index/selection, eject flag, swap policy, frame count, input buttons/selection |
+| Platform | reset request, media paths, media index/selection, eject flag, swap policy, frame count, input buttons/selection/connection state |
 | Frame | `frame_progress = (start cycle, target cycle, instructions)` for a mid-frame save |
 
 ## Not saved

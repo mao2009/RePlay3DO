@@ -702,6 +702,9 @@ impl Machine {
             let DeviceBus { madam, ram, .. } = &mut self.bus;
             madam.render_frame(&ram[..RAM_SIZE]);
         }
+        // Refill the player-bus FIFO for the next frame from the latest pad
+        // state (the reference rebuilds the pbus packet on every frame poll).
+        self.bus.input.refresh_pbus();
         self.frames += 1;
         if self.config.audio_enabled {
             let mut samples = Vec::new();
@@ -1035,8 +1038,13 @@ impl Machine {
         self.cpu = state.cpu;
         self.bus.ram = state.ram;
         let nvram_path = self.bus.nvram.path.clone();
+        let nvram_oversized = self.bus.nvram.source_oversized();
         self.bus.nvram = state.nvram;
         self.bus.nvram.path = nvram_path;
+        // CR23-01: the oversized-source association is not carried in the
+        // savestate wire format; preserve it alongside the path so a
+        // same-path save after restore still protects bytes beyond 32 KiB.
+        self.bus.nvram.set_source_oversized(nvram_oversized);
         self.bus.madam = state.madam;
         self.bus.clio = state.clio;
         self.bus.cdrom = state.cdrom;
@@ -1046,7 +1054,20 @@ impl Machine {
         self.frames = state.frames;
         self.bus.input.ports[0].buttons = state.input_buttons[0];
         self.bus.input.ports[1].buttons = state.input_buttons[1];
+        self.bus.input.ports[0].connected = state.input_connected[0];
+        self.bus.input.ports[1].connected = state.input_connected[1];
         self.bus.input.selected = state.input_selected;
+        // CR-R6-01: v9 states carry the exact unconsumed FIFO remainder
+        // (a mid-frame save may sit between DMA8 transfers); migrated
+        // v6/v7/v8 states have no remainder (`None`) and rebuild the
+        // FIFO from the pad state, as before v9.
+        match &state.pbus_fifo {
+            Some(bytes) => {
+                self.bus.input.pbus_fifo.clear();
+                self.bus.input.pbus_fifo.extend(bytes.iter().copied());
+            }
+            None => self.bus.input.refresh_pbus(),
+        }
         self.frame_progress = state.frame_progress;
         self.bus.media = media;
         let media_label = self.bus.media.current_label();
@@ -1232,6 +1253,31 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn oversized_nvram_tail_survives_savestate_restore_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.nvram");
+        let tail_start = crate::nvram::NVRAM_SIZE;
+        let mut image: Vec<u8> = (0..tail_start + 128).map(|i| (i % 251) as u8).collect();
+        image[10] = 0xAA;
+        std::fs::write(&path, &image).unwrap();
+        let config = || MachineConfig {
+            nvram_path: Some(path.clone()),
+            ..MachineConfig::default()
+        };
+        let mut m = Machine::new(config()).unwrap();
+        let state = m.state_bytes();
+        let mut restored = Machine::new(config()).unwrap();
+        restored.load_state_bytes(&state).unwrap();
+        restored.bus.nvram.write(20, 0x5C);
+        restored.save_nvram_if_dirty().unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved.len(), image.len(), "tail must not be truncated");
+        assert_eq!(saved[10], 0xAA, "pre-existing byte preserved");
+        assert_eq!(saved[20], 0x5C, "guest write persisted");
+        assert_eq!(&saved[tail_start..], &image[tail_start..], "tail preserved");
     }
 
     #[test]
@@ -1484,6 +1530,155 @@ mod tests {
         let result = m.run_frame().unwrap();
         assert!(result.paused);
         assert_eq!(m.cpu.stats.instructions, 0);
+    }
+
+    #[test]
+    fn breakpoint_accepts_rom_aliased_pc_under_overlay() {
+        // After-step trace events report the ROM-aliased PC (logical +
+        // ROM_BASE) while breakpoints are matched against the logical CPU
+        // PC. A breakpoint registered with the aliased address taken from a
+        // trace event must still stop before the instruction executes.
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.cpu.r[0] = 8;
+        m.set_breakpoint(
+            crate::bus::ROM_BASE + 0x1000,
+            Some(crate::debugger::BreakCondition::RegisterEquals {
+                register: 0,
+                value: 8,
+            }),
+        );
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(m.cpu.pc(), 0x1000);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn logical_breakpoint_matches_under_rom_overlay() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(0x1000, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn ignore_once_crosses_logical_and_rom_alias_namespaces() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x1000, None);
+        m.debugger_step(1);
+        assert_eq!(m.step_instruction(), 1);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::StepLimit),
+            "the aliased breakpoint must be ignored for the initial logical PC"
+        );
+
+        m.clear_stop();
+        // Clear the completed one-instruction budget without ignoring the
+        // breakpoint again; the next step should hit the registered alias.
+        m.debugger.set_steps(1);
+        m.cpu.r[15] = 0x1000;
+        assert_eq!(m.step_instruction(), 0);
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 }),
+            "ignore-once must leave the registered breakpoint active"
+        );
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_matches_last_word_in_one_mib_window() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x000f_fffc;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x000f_fffc, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint {
+                address: 0x000f_fffc
+            })
+        );
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_does_not_cross_one_mib_boundary() {
+        let mut m = machine();
+        assert!(m.bus.rom_overlay);
+        m.cpu.r[15] = 0x0010_0000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x0010_0000, None);
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+    }
+
+    #[test]
+    fn rom_alias_breakpoint_observes_overlay_state_at_each_stop() {
+        let mut m = machine();
+        m.cpu.r[15] = 0x1000;
+        m.set_breakpoint(crate::bus::ROM_BASE + 0x1000, None);
+
+        m.bus.rom_overlay = false;
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+        assert_eq!(m.stop_reason(), None);
+
+        m.cpu.r[15] = 0x1000;
+        m.bus.rom_overlay = true;
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint { address: 0x1000 })
+        );
+    }
+
+    #[test]
+    fn rom_aliased_breakpoint_does_not_match_without_overlay() {
+        let mut m = machine();
+        m.bus.rom_overlay = false;
+        m.cpu.r[15] = 0x1000;
+        m.cpu.r[0] = 8;
+        m.set_breakpoint(
+            crate::bus::ROM_BASE + 0x1000,
+            Some(crate::debugger::BreakCondition::RegisterEquals {
+                register: 0,
+                value: 8,
+            }),
+        );
+        // Without the overlay there is no aliasing: the instruction at the
+        // logical PC executes and the aliased breakpoint does not fire.
+        assert_eq!(m.step_instruction(), 1);
+        assert!(!m.is_paused());
+    }
+
+    #[test]
+    fn normal_ram_breakpoint_still_hits_without_rom_overlay() {
+        let mut m = machine();
+        m.bus.rom_overlay = false;
+        m.cpu.r[15] = 0x0010_0000;
+        m.set_breakpoint(0x0010_0000, None);
+        assert_eq!(m.step_instruction(), 0);
+        assert!(m.is_paused());
+        assert_eq!(
+            m.stop_reason(),
+            Some(&crate::debugger::StopReason::Breakpoint {
+                address: 0x0010_0000
+            })
+        );
     }
 
     #[test]

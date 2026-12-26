@@ -916,6 +916,26 @@ impl Cdrom {
         }
     }
 
+    /// Upper-lane poll RMW merge: preserve latched bits 0-3 (including reset
+    /// bit 3 readback) and apply the power-on write-1-to-clear command, but do
+    /// NOT trigger a reset. An upper-lane subword write cannot intentionally
+    /// set bit 3 (it lives in the poll LSB lane), so any bit 3 present in the
+    /// merged value came from rmw_base latch preservation.
+    pub fn write_poll_merged_upper(&mut self, value: u32) {
+        if value & POLL_POWER_ON != 0 {
+            self.poll &= !POLL_POWER_ON;
+        }
+        self.clear_media_changed();
+        let new_poll = (self.poll & POLL_POWER_ON) | (value & 0x0F);
+        if new_poll != self.poll {
+            self.poll = new_poll;
+            self.push_event(CdEvent::MaskChanged {
+                request: self.accepted_id,
+                poll: self.poll,
+            });
+        }
+    }
+
     fn controller_write_command(&mut self, byte: u8) {
         if self.ctrl_cmd_len < PACKET_LEN {
             self.ctrl_cmd[self.ctrl_cmd_len] = byte;
@@ -1099,6 +1119,27 @@ impl Cdrom {
     fn read_range_valid(&self, lba: u32, count: u32) -> bool {
         let leadout = self.disc_leadout;
         leadout != 0 && lba < leadout && count <= leadout - lba
+    }
+
+    /// Read-side base for a bus subword RMW merge.
+    ///
+    /// Unlike [`read`], this returns only the latched write-state for registers
+    /// whose read value includes dynamic status or write-1-to-act command bits.
+    /// Using the full read value as an RMW base would re-trigger command bits
+    /// (poll reset bit 3, power-on clear bit 7) or fold read-only status bits
+    /// into a merged write.
+    pub fn rmw_base(&self, offset: u32) -> u32 {
+        match offset {
+            0x500..=0x53F => self.selected,
+            // Enable latch bits 0-3. Bit 3 is the reset-mask latch (readable)
+            // but is also a reset trigger; the bus suppresses re-triggering it
+            // on upper-lane RMW merges (see write_poll_merged_upper). Exclude
+            // power-on bit 7: write-1-to-clear command, so preserving it from a
+            // read-back would clear power-on on an unrelated subword write.
+            // Condition bits are read-only and must not be merged into a write.
+            0x540..=0x57F => self.poll & 0x0F,
+            _ => 0,
+        }
     }
 
     /// Write a CD-ROM register.
