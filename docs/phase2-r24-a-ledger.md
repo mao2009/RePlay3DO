@@ -181,3 +181,61 @@ HYPOTHESIS: case 0xb reaches 0x32260 after observing a READ completion/response 
 2. Confirm READ side effect at the moment of ABORT: was the last READ successful (transfer started) or failed (bad range / read_range_valid false / last_read_error)? Correlate with `10 e3` response.
 3. On Opera fixed BIOS + MEDIA-B-D1, capture equivalent command stream and item+0xff/context+0x34 transitions (build local trace binary/instrumentation in the R23-referenced compare workspace; revert after).
 4. If command streams diverge, identify first differing command and the guest-visible input that selected it; trace to emulator-side wrong value only then.
+
+## Iteration 3 (supervisor follow-up: Opera command-stream diff)
+
+### Setup (OBSERVED)
+- Opera reference: local compare workspace `opera-libretro` at clean `dev/replay3do-trace@a2a5859` (verified clean before/after; no source changes). Existing run `runs/D_fix_3000` confirmed same fixed BIOS (`1f296771...`, "OSS 3DO BIOS") + MEDIA-B-D1 via metrics (paths not recorded here). A fresh 700-frame run was executed from a /tmp copy built from the clean source with `OPERA_XBUS_TRACE=1`; XBUS log captured from harness run log. No changes to original Opera workspace.
+- RePlay: same fixed BIOS + MEDIA-B-D1, frame-512 ABORT breakpoint run (iteration 1), full command stream extracted from MMIO 0x03400580 writes.
+
+### Command-stream diff (OBSERVED, same fixed BIOS + MEDIA-B-D1)
+
+Opera (700 frames, full captured stream, 126 packets):
+- #0 `82` GET_STATUS (pc 03004b40, ROM)
+- #1 `8b` READ_DISC_INFO
+- #2 `8d`
+- #3 `8c 00 01 ...` SET_SPEED
+- #4-#64 `10 00 02 00..3e 00 00 01` READ 61 sectors (00:02:00 -> 00:02:3e) (pc 03004d0c, ROM)
+- #65 `83` READ_ID (once) (pc 0002aa18, DRAM guest path)
+- #66 `82`, #67 `80`, #68 `02`, #69 `8b`, #70 `8c`, #71 `8d`, #72 `85`
+- #73-#77 `09 00..04 ...` SET_MODE sequence (5 packets)
+- #78-#125 `10 00 02 00 ...` READs (48 packets, continuing) — no ABORT
+
+RePlay (to frame-512 ABORT breakpoint, 84 packets):
+- #0-#49 `10 00 02 0d..3e 00 00 01` READ 50 sectors (00:02:0d -> 00:02:3e) (pc 0x3004d08, ROM) — **starts at 00:02:0d, skips first 0x0d sectors**
+- #50-#64 `83` READ_ID repeated 15 times (pc 0x2aa14, DRAM)
+- #65 `82`, #66 `80`, #67 `02`, #68 `8b`, #69 `8c`, #70 `8d`, #71 `85`
+- #72-#76 `09 00..04 ...` SET_MODE sequence (5 packets) — identical
+- #77-#83 `10 00 02 00 ... 00 06 07 00 00 03` READs (7 packets) — then guest enters ABORT path (0x08 not written; breakpoint before store)
+
+### First differing command (OBSERVED)
+
+**Packet #0 differs.**
+- Opera: `82 00 00 00 00 00 00` (GET_STATUS) from ROM pc `03004b40`.
+- RePlay: `10 00 02 0d 00 00 01` (READ MSF 00:02:0d count 1) from ROM pc `3004d08`.
+
+Same fixed BIOS, same media, fresh NVRAM, no intervention. The guest/BIOS ROM path selected a different first command.
+
+### Additional divergences (OBSERVED)
+- Opera initial ROM READ batch: 61 sectors starting at 00:02:00. RePlay: 50 sectors starting at 00:02:0d (offset differs).
+- RePlay issued READ_ID (`83`) 15 times; Opera issued READ_ID once.
+- Middle setup sequence (`82,80,02,8b,8c,8d,85,09x5`) is identical.
+- Post-SET_MODE READs: both start at 00:02:00. Opera continues (48+ packets through 700 frames). RePlay stops after 7 packets and enters ABORT (case 0xc) at frame 512.
+
+### Classification
+- OBSERVED: command streams differ from packet #0 (GET_STATUS vs READ) on same fixed BIOS + same media.
+- OBSERVED: READ_ID retried 15x on RePlay vs 1x on Opera.
+- OBSERVED: post-SET_MODE READ count diverges (7 then ABORT on RePlay; continues on Opera).
+- INFERRED: earliest divergence (packet #0) is likely driven by a guest-visible hardware/boot state difference (XBUS/CDROM status/poll/response/FIFO state seen by ROM code), causing different ROM dispatch path. Not yet traced to a specific register/value.
+- NOT PROVEN: which emulator-side wrong value/state causes the packet-#0 divergence (and whether the later READ_ID retry / ABORT are consequences of the same root cause).
+- UNKNOWN: the exact guest branch in ROM (03004b40/3004d08 area) that selects GET_STATUS vs READ and its hardware-observed input.
+
+### Root-cause verdict
+**NOT PROVEN.** Stronger narrowing: the first guest-visible command divergence is at packet #0 (ROM path), not at the ABORT send. ABORT is downstream. The likely single root cause is an early CDROM/XBUS hardware-observed state/value mismatch causing ROM to skip GET_STATUS/READ_DISC_INFO/READ_ID init and to start READ at a different MSF, then retry READ_ID 15x; but the specific wrong value is not yet identified.
+
+### Next precise point
+1. On RePlay fixed BIOS, break/trace the ROM path around `0x3004b40/0x3004d08` (first command dispatch) and capture the hardware-observed input (poll/status/response bytes/registers) that selects READ vs GET_STATUS.
+2. Capture same ROM decision point on Opera fixed BIOS (env-gated PC/register trace in /tmp build) and diff the input value.
+3. Map the first differing input to a specific CDROM/XBUS register/FIFO/state in cdrom.rs/bus.rs; only then patch minimally with regression test and RAW-JSON SWI verification.
+
+No product ABORT-path fix applied.
