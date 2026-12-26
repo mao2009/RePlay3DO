@@ -19,11 +19,10 @@ hacks, no Opera code porting. Time-boxed (~45 min work).
 | Disc | MEDIA-B-D1 (owner-managed local pairing; real name/path withheld from repo artifacts) |
 | NVRAM | no NVRAM file passed (fresh / zeroed image) |
 | RePlay3DO | release `replay3do` built from this worktree (`cargo build -p replay3do-cli --release`) |
-| Opera reference | `~/work/5do-opera-compare/src/opera-libretro` `dev/replay3do-trace` @ `a2a5859` (read-only reference; local trace instrumentation added then reverted; not pushed/committed) |
+| Opera reference | a local Opera compare workspace (path withheld) `dev/replay3do-trace` @ `a2a5859` (read-only reference; local trace instrumentation added then reverted; not pushed/committed) |
 
-Note: fixed BIOS (`1f296771`) was not found in `~/src/opera-libretro` or `~/opera-verify`; it was
-found in the ledger-referenced Opera compare workspace (`~/work/5do-opera-compare`, local path
-not committed). Pinned BIOS stalls pre-disc on Opera (R21 BLOCKED_BASELINE), so Opera normal
+Note: fixed BIOS (`1f296771`) was not found in the usual local Opera/libretro checkouts or the local verify workspace; it was
+found in the ledger-referenced Opera compare workspace (local compare workspace, path withheld, not committed). Pinned BIOS stalls pre-disc on Opera (R21 BLOCKED_BASELINE), so Opera normal
 comparison used fixed BIOS (same condition as R21/R22). RePlay failure was reproduced on pinned
 BIOS (same as R22 §6).
 

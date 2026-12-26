@@ -511,6 +511,25 @@ mod tests {
         assert!(saved[100..].iter().all(|&b| b == 0));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn load_io_failure_leaves_original_bytes_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.path().join("protected.nvram");
+        let original: Vec<u8> = (0..NVRAM_SIZE).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = Nvram::load(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(result.is_err(), "unreadable image must fail the load");
+        assert_eq!(
+            std::fs::read(&path).unwrap().as_slice(),
+            original.as_slice(),
+            "failed load must not overwrite/alter the original file"
+        );
+    }
+
     #[test]
     fn save_if_dirty_only_writes_when_dirty() {
         let dir = TempDir::new();
