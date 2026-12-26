@@ -284,3 +284,31 @@ So Opera ROM did sel/poll-init, observed poll==0x00 (3 reads), then issued GET_S
 1. Trace RePlay from reset to the ROM branch that decides "do init (03004990 path) vs skip to READ path" — identify the gating value (RAM struct or MMIO read).
 2. Capture same branch on Opera (/tmp harness build, PC/register trace) and diff the gating input.
 3. Map gating input to CDROM/XBUS initial state in cdrom.rs/bus.rs/clio.rs; fix only if proven.
+
+## Iteration 5 (supervisor follow-up: pre-queued response / ROM gate)
+
+### Code-verified initial state (OBSERVED)
+- `Cdrom::new()` / `reset()`: `poll=0x0F` (bits 0-2 + reset bit3), `response` empty, `selected=0`, `status=0`. Verified by source and by temp unit check (`poll=0x0f response_len=0 selected=0`).
+
+### RePlay early MMIO (OBSERVED, fixed BIOS, MEDIA-B-D1)
+- No MMIO writes of any kind before frame 48. No MMIO writes to 0x03400500-0x034005FF before frame 48.
+- Frame 48 first XBUS accesses: `r-poll 0x3400540 = 0x10` (pc 3004d80), then `r-status 0x580 = 0x10`, `r-status 0x580 = 0xe3`, then poll returns 0; then ROM writes READ `10 00 02 0d 00 00 01`.
+- So a 2-byte response (`10 e3`, READ-response shape) was already pending at frame 48 with no preceding guest command write and no preceding poll/sel writes.
+
+### Contradiction / unresolved (OBSERVED)
+- Pending response implies `poll_value()` should include POLL_RESPONSE (0x10). With init poll latch 0x0F that would read as 0x1F, but observed read was 0x10 (low nibble 0). No poll write occurred before frame 212. This means either poll latch was not 0x0F at frame 48 despite init/reset code, or another state change occurred via a path not visible as MMIO poll write. Not resolved.
+
+### ROM gate (OBSERVED, RePlay)
+- 0x5818 struct: cleared frame 1 (3005034), 0x5819 cleared frame 30 (3004a20), 0x5819 set to 1 frame 31 (3004d00) just before READ.
+- ROM 03004c04 (called from 030027a8) reads [0x5818]==0 and [0x5819]==0 and takes READ-build path (03004cd0). Init path (03004990 sel/poll/GET_STATUS) not taken.
+
+### Opera (OBSERVED)
+- Early sequence: w-sel 0, w-poll 0x80, r-poll 0,0,0 then GET_STATUS 0x82. No pre-queued response.
+
+### Candidates (not proven)
+- Spurious pre-queued READ response (10 e3) present without command write (HYPOTHESIS: queued during boot/disc mount/internal path not captured as MMIO command write; or initial-state artifact). Needs response-push instrumentation.
+- Poll latch initial/readback mismatch (0x10 observed vs expected 0x1F if 0x0F latched) — unexplained.
+- ROM init-path gate depends on earlier hardware-visible state that differs because of pre-queued response / poll state.
+
+### Verdict
+**NOT PROVEN.** Strong evidence of wrong early CDROM state on RePlay (response pending before any command write; ROM skips init path). Exact source of pre-queued response and poll-latch mismatch not identified. No product fix.
