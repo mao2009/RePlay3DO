@@ -239,3 +239,48 @@ Same fixed BIOS, same media, fresh NVRAM, no intervention. The guest/BIOS ROM pa
 3. Map the first differing input to a specific CDROM/XBUS register/FIFO/state in cdrom.rs/bus.rs; only then patch minimally with regression test and RAW-JSON SWI verification.
 
 No product ABORT-path fix applied.
+
+## Iteration 4 (supervisor follow-up: packet-#0 ROM-branch input)
+
+### RePlay (fixed BIOS, MEDIA-B-D1, fresh NVRAM)
+
+OBSERVED (instruction trace, break at 0x03004d08 first READ write):
+- First XBUS MMIO to 0x500/0x540/0x580 occurs at frame 48 (no w-sel, no w-poll, no r-poll before that). First observed sequence at frame 48: `r-poll(0x3400540)=0x10 pc=3004d80`, then reads status bytes `0x10,0xe3`, poll returns 0, then ROM writes READ command `10 00 02 0d 00 00 01` from pc 0x3004d08..0x3004d20.
+- ROM path to 0x03004d08: function 0x03004c04 (called from 0x030027a8) checks BIOS data struct at 0x5818 (r4=0x5818). At 0x03004c70 `ldrb r3,[r4]` => 0; at 0x03004c84 `ldrb r3,[r4,#1]` => 0; range checks lead to 0x03004cd0 which builds/sends READ. (Instruction trace captured.)
+- Write-trace on 0x5818..0x581f: frame 1 pc 0x3005034 clears 0x5818/0x581c; frame 30 pc 0x3004a20 clears 0x5819; frame 31 pc 0x3004d00 stores 1 to 0x5819 just before first READ byte write. No prior init writes matching Opera's GET_STATUS-prep path observed.
+
+### Opera (fixed BIOS, MEDIA-B-D1, fresh NVRAM, 700-frame harness run, OPERA_XBUS_TRACE)
+
+OBSERVED (harness XBUS log, first 30 XBUS lines):
+- `w-sel pc=03004990 addr=500 val=0x00`
+- `w-poll pc=03004994 addr=540 val=0x80` (power-on clear)
+- `r-poll pc=030049c0 addr=540 val=0x00`
+- `r-poll pc=030049d0 addr=540 val=0x00`
+- `r-poll pc=03004a00 addr=540 val=0x00`
+- then `w-cmd pc=03004b40 addr=580 val=0x82` (GET_STATUS) followed by 6 zero bytes
+- poll becomes `0x10`; status bytes read back `0x82, 0x00, 0x00, 0x00, ...`
+
+So Opera ROM did sel/poll-init, observed poll==0x00 (3 reads), then issued GET_STATUS. RePlay ROM never performed this init sequence and never read poll before first command; it went directly to READ.
+
+### Diff (first differing hardware-observed sequence)
+
+| Point | Opera (fixed BIOS) | RePlay (fixed BIOS) | Classification |
+|---|---|---|---|
+| First XBUS sel/poll init | w-sel=0, w-poll=0x80, r-poll=0,0,0 (pcs 03004990..03004a00) | none before first command | OBSERVED |
+| First command | GET_STATUS 0x82 (pc 03004b40) | READ 10 00:02:0d (pc 03004d08) | OBSERVED |
+| ROM data struct 0x5818/0x5819 at decision | not captured on Opera | 0x5818=0, 0x5819=0 (leads to READ path) | OBSERVED (RePlay) / NOT CAPTURED (Opera) |
+| Poll before first command | 0x00 observed 3x | no poll read before first READ; first poll seen is 0x10 at frame 48 (response pending) | OBSERVED |
+
+### READ_ID retry (partial)
+- RePlay: READ_ID (`83`) sent 15 times consecutively (packets #50-#64, frames 212-213). Opera: once (packet #65). Not further unwound this iteration (needs response-byte diff for first READ_ID exchange on both).
+
+### Verdict
+- OBSERVED: RePlay ROM skips the entire early sel/poll-init/GET_STATUS path that Opera takes and goes straight to READ. This is upstream of packet-#0 and explains packet-#0.
+- INFERRED: ROM chooses path based on BIOS state (0x5818 struct) / earlier hardware-visible condition; the missing init suggests RePlay presented a different initial CDROM/XBUS state so ROM bypassed init.
+- NOT PROVEN: the exact hardware-observed input that caused ROM to bypass init (candidate: initial poll/register state, device present/ready, reset/power-on behavior, or a BIOS variable set earlier from a different CDROM status). No emulator fix applied.
+- UNKNOWN: Opera-side 0x5818 struct values and the exact ROM branch that gates the init path.
+
+### Next precise point
+1. Trace RePlay from reset to the ROM branch that decides "do init (03004990 path) vs skip to READ path" — identify the gating value (RAM struct or MMIO read).
+2. Capture same branch on Opera (/tmp harness build, PC/register trace) and diff the gating input.
+3. Map gating input to CDROM/XBUS initial state in cdrom.rs/bus.rs/clio.rs; fix only if proven.
