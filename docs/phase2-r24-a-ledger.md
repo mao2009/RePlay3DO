@@ -336,3 +336,31 @@ This is a direct before/after on the same BIOS+media+worktree with only the bit3
 - OBSERVED: SWI 0x10025 still fails (`0xD13D1014`, frame 812) after that fix.
 - INFERRED: packet-#0 divergence was caused by poll bit3 latch loss on subword RMW (consistent with b592327 mechanism and before/after). Exact corrupting write not isolated.
 - NOT PROVEN: this was the only cause of early divergence (READ_ID retry / post-SET_MODE ABORT may remain); SWI blocker root cause remains downstream.
+
+## Iteration 7 (post-fix re-diff + trace-contamination correction)
+
+### CRITICAL CORRECTION (OBSERVED)
+Iteration 6 claimed b592327 fixed packet-#0 because a 60-frame `trace` run showed GET_STATUS first. This was **not reproducible** and appears contaminated by trace side effects.
+
+Re-runs on same clean b592327 binary, same fixed BIOS + MEDIA-B-D1:
+- `trace --frames 60 --event-limit 50000` (no break): first commands `82,8b,8d,8c` (GET_STATUS first) — same as iter6.
+- `trace --frames 60 --break-pc 0x2aa5c --event-limit 50000`: first commands `82,8b,8d,8c`.
+- `trace --frames 900 --event-limit 500000`: first captured command is READ `10 00:02:1a` (frame 66) — GET_STATUS/early init not present in captured window.
+- `trace --frames 900` (default event-limit 65536): first captured commands are READ_ID `83,83,83,83...`
+- `debug --frames 200 --break-pc 0x03004d08` (no event tracing): hits 0x03004d08 at frame 31 (READ path) — confirms real execution takes READ path.
+- `debug --frames 200 --break-pc 0x03004b40` (no event tracing): does not hit 0x03004b40 in 200 frames.
+
+Conclusion: `trace` command (event tracing enabled) changes execution/command-stream outcome depending on event limit/frame count. The debug (no event tracing) path is consistent with READ-first. Therefore iter6's "packet-#0 fixed" claim is **INVALID (trace artifact)**.
+
+### Post-fix command stream (best-effort, but trace-contaminated)
+Because the trace command alters behavior, a trustworthy full command-stream diff cannot be produced from `trace` runs. The debug-command evidence still shows READ-first path (`03004d08` hit frame 31). SWI remains `0xD13D1014` frame 812.
+
+### SWI (OBSERVED, debug command, no event tracing)
+Fixed BIOS + MEDIA-B-D1, `debug --frames 1500 --break-pc 0x3fa28`: frame 812, `r[0]=0xD13D1014 r[1]=0x93 r[14]=0x3 r[15]=0x3fa28 cpsr=0x20000010` usr.
+
+### Verdict
+- OBSERVED: trace command affects observed command stream (non-reproducible across trace configs).
+- OBSERVED: debug (no tracing) still takes READ-first path (03004d08 frame 31).
+- REFUTED: iter6 claim that b592327 fixed packet-#0.
+- NOT PROVEN: any post-b592327 divergence fix.
+- BLOCKER: cannot trust `trace` command command-stream evidence for this issue; need a non-tracing capture method or fix trace determinism.
