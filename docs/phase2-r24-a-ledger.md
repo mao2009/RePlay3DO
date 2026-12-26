@@ -364,3 +364,19 @@ Fixed BIOS + MEDIA-B-D1, `debug --frames 1500 --break-pc 0x3fa28`: frame 812, `r
 - REFUTED: iter6 claim that b592327 fixed packet-#0.
 - NOT PROVEN: any post-b592327 divergence fix.
 - BLOCKER: cannot trust `trace` command command-stream evidence for this issue; need a non-tracing capture method or fix trace determinism.
+
+## Iteration 8 (non-tracing capture attempt / true-baseline gate)
+
+### Non-tracing capture (OBSERVED)
+- Attempted post-hoc CDROM event capture via core Machine API example (no debugger, no instruction trace, no event ring start). `cdrom.enable_events()` did not populate `cdrom.events` (events_len=0) though `cdrom_commands` counter incremented (24 commands / 20 sectors / 60 frames) — capture method incomplete.
+- Validation baseline (non-tracing debug, fixed BIOS, MEDIA-B-D1): `debug --frames 200 --break-pc 0x03004d08` hits frame 31; `debug --frames 200 --break-pc 0x03004b40` not hit. SWI `debug --frames 1500 --break-pc 0x3fa28` => frame 812 `r0=0xD13D1014` (unchanged).
+
+### True-baseline gate (PARTIAL, non-tracing instruction trace)
+- ROM function 0x03002734 (caller of READ-path 0x03004c04 at 0x030027a8) compares BIOS/RAM struct at 0x5000 (r7=0x5000): loads [0x5008]=0x96, [0x5004]=0x4e3c4, compares (r4 < r3 => takes path leading to 03004c04 READ). Also checks [0x5000]==1 and [0x5004] nonzero. This is ROM data-structure gating, not a direct CDROM MMIO poll.
+- Full chain from reset to the 0x5000 struct population (who sets 0x5000/0x5004/0x5008 and from what hardware input) not traced.
+- 0x5818/0x5819 (iter4) are downstream of this path (0x5819 written frame 31 at 03004d00).
+
+### Verdict
+- OBSERVED: true non-tracing baseline takes READ path (03004d08 frame 31), not init path (03004990).
+- NOT PROVEN: hardware-observed input causing 0x5000-struct path selection.
+- NOT PROVEN: trace-observer effect mechanism (timing/interrupt difference) — only effect observed.
